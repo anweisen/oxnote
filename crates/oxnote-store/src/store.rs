@@ -24,7 +24,9 @@ use crate::conflict::{ConflictTracker, IdMap};
 use crate::installation::{Installation, Lock, OwnLog};
 use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, Op, OrderKey, Stamp};
 use crate::prefix::PrefixHash;
-use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
+use crate::segment::{
+  VOID, device_of, folder_device, is_void, original_of, parse_segment, segment_number, segment_path,
+};
 use crate::state::{BlockState, MetaState, PageData, State, next_turn};
 use crate::status::{AssetLooks, MissingAsset, clash_text, missing_asset};
 use crate::storage::{FileStat, MemoryStorage, Storage};
@@ -32,8 +34,8 @@ use crate::text::{TextBase, TextId, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
 /// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5; 6: deleted blocks can be
-/// restored, M12-14).
-pub const FOLDER_FORMAT: u32 = 6;
+/// restored, M12-14; 7: edits of the tree that belong together are one operation, M20).
+pub const FOLDER_FORMAT: u32 = 7;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
@@ -41,8 +43,10 @@ pub const FOLDER_FORMAT: u32 = 6;
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
-/// had not read, M12-11; 18: deleted blocks with their content, M12-14).
-pub const SNAPSHOT_FORMAT: u32 = 18;
+/// had not read, M12-11; 18: deleted blocks with their content, M12-14; 19: edits of the tree in one operation, M20).
+/// Bumped also when the folder format is: a reader that runs while the folder moves on can skip lines of the new format
+/// before it sees the new header.
+pub const SNAPSHOT_FORMAT: u32 = 19;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -53,7 +57,7 @@ const COLD_SPILL_BYTES: usize = 64 * 1024 * 1024;
 const SPILL_EVERY: usize = 512;
 /// No segment can follow this one, so a file with this number is not ours.
 const NO_SEGMENT_AFTER: u32 = 99_999_999;
-const HEADER: &str = "oxnote.json";
+pub(crate) const HEADER: &str = "oxnote.json";
 const OFFLINE: &str = "the notebook folder is not there";
 /// A folder of moved-out pages counts as left over from a crash once nothing in it was written or read for this long.
 const STALE_STAGED_SECS: u64 = 7 * 24 * 60 * 60;
@@ -76,6 +80,10 @@ pub enum StoreError {
     "this notebook has format {0}, this oxnote reads format {FOLDER_FORMAT}: open it with a matching version or import it again"
   )]
   UnsupportedFormat(u32),
+  #[error("the folder holds another notebook now: open it again")]
+  AnotherNotebook,
+  #[error("oxnote.json is missing or unreadable, edits are paused until it returns")]
+  MissingHeader,
   #[error("there already is a notebook here")]
   AlreadyExists,
   #[error("operation cannot be stored: {0}")]
@@ -90,6 +98,18 @@ pub enum StoreError {
   Cache(String),
   #[error(transparent)]
   Json(#[from] serde_json::Error),
+}
+
+impl StoreError {
+  /// Whether it is one of [`Store::pause_reason`]: nothing was written, and the same edit can go through later.
+  pub fn is_pause(&self) -> bool {
+    match self {
+      Self::ReadOnly | Self::OwnLogUnreadable | Self::MissingHeader => true,
+      Self::UnsupportedFormat(_) | Self::AnotherNotebook | Self::BadHeader(_) => true,
+      Self::Io { .. } | Self::NotANotebook | Self::AlreadyExists | Self::InvalidOp(_) => false,
+      Self::Cache(_) | Self::Json(_) => false,
+    }
+  }
 }
 
 fn io_err(path: &str) -> impl FnOnce(io::Error) -> StoreError + '_ {
@@ -128,8 +148,9 @@ struct FailedWrite {
   /// Of the first operation.
   seq: u64,
   path: String,
-  /// Where in the file the first one belongs.
+  /// Where in the file `lines` belong.
   offset: u64,
+  /// With the line that this append was to make void.
   lines: Vec<u8>,
 }
 
@@ -279,6 +300,17 @@ enum Pick {
   Nothing,
 }
 
+/// The line at the end of the own log that a failed append of this session cut off. The next append makes it void, see
+/// [`VOID`].
+struct Tail {
+  bytes: Vec<u8>,
+  /// The file it is the end of.
+  seen: Option<FileStat>,
+}
+
+/// Room for the line of a common stroke.
+const LINE: usize = 2048;
+
 /// How far [`Store::stream_replay`] came.
 enum Streamed {
   All,
@@ -381,11 +413,35 @@ pub fn notebook_id_in<S: Storage>(storage: &S) -> Result<NotebookId, StoreError>
     .read(HEADER)
     .map_err(io_err(HEADER))?
     .ok_or(StoreError::NotANotebook)?;
-  let header: Header = serde_json::from_slice(&bytes).map_err(|e| StoreError::BadHeader(e.to_string()))?;
+  parse_header(&bytes)
+}
+
+fn parse_header(bytes: &[u8]) -> Result<NotebookId, StoreError> {
+  let header: Header = serde_json::from_slice(bytes).map_err(|e| StoreError::BadHeader(e.to_string()))?;
   if header.format != FOLDER_FORMAT {
     return Err(StoreError::UnsupportedFormat(header.format));
   }
   Ok(header.notebook)
+}
+
+/// What a store that is open found in `oxnote.json`: it reads and writes nothing more until that is as it was.
+#[derive(Clone, Debug)]
+pub(crate) enum Moved {
+  Missing,
+  Format(u32),
+  Notebook,
+  Bad(String),
+}
+
+impl Moved {
+  pub(crate) fn error(&self) -> StoreError {
+    match self {
+      Moved::Missing => StoreError::MissingHeader,
+      Moved::Format(format) => StoreError::UnsupportedFormat(*format),
+      Moved::Notebook => StoreError::AnotherNotebook,
+      Moved::Bad(why) => StoreError::BadHeader(why.clone()),
+    }
+  }
 }
 
 fn page_file(dir: &str, id: PageId, hash: &ContentHash) -> String {
@@ -522,7 +578,9 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   pub(crate) conflicts: ConflictTracker,
   own_segment: u32,
   own_path: String,
+  /// Of its complete lines.
   own_size: u64,
+  own_tail: Option<Tail>,
   next_seq: u64,
   /// The bytes of an append that failed, which can have left complete lines or a torn tail. The log is read again
   /// before more sequence numbers are given out.
@@ -535,6 +593,11 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   events: Vec<Warning>,
   pub(crate) unreadable: BTreeMap<String, String>,
   pub(crate) placeholders: BTreeSet<String>,
+  /// `oxnote.json` when it last was as this store needs it.
+  header: Option<FileStat>,
+  /// The header that is back because [`Store::follow_folder`] failed, while the one in the folder is what `moved` says.
+  overtaken: Option<FileStat>,
+  pub(crate) moved: Option<Moved>,
   /// Segments that were read and are not in the folder now; what they held stays.
   away: BTreeSet<String>,
   /// The entry an edit made there because it could not look at the end of the own log: the next edit looks again.
@@ -556,6 +619,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   foreign: BTreeSet<Uuid>,
   /// Opened for writing: from now on a lock that is not free leads to another id, not to a read-only store.
   running: bool,
+  /// See [`Store::could_write`].
+  could_write: bool,
   /// The id that what is in memory was read for; nil if the installation had none.
   read_as: Option<Uuid>,
   /// What [`Store::follow_folder`] took out of the log and could not write yet.
@@ -874,6 +939,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if self.read_only || self.failed.is_some() || !self.writable() {
       return;
     }
+    if self.own_tail.is_some() {
+      // the next session does not know what cut this line off, and begins there
+      self.set_own(self.device, self.own_segment + 1);
+      self.own_size = 0;
+      self.note_written();
+    }
     let (Some(mut log), Some(installation)) = (self.written.take(), &mut self.installation) else {
       return;
     };
@@ -886,6 +957,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   pub fn is_read_only(&self) -> bool {
     self.read_only
+  }
+
+  /// Whether this store writes or did, and only pauses now: false for one that has been read-only since it was opened,
+  /// for which no edit waits.
+  pub fn could_write(&self) -> bool {
+    self.could_write
   }
 
   fn open_inner(
@@ -927,6 +1004,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn opened(&mut self) {
     self.news = 0;
     self.running = !self.read_only;
+    self.could_write = self.running;
   }
 
   /// Use `cache` for snapshots from now on (e.g. right after [`Store::create`]).
@@ -963,6 +1041,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: self.own_segment,
       own_path: self.own_path,
       own_size: self.own_size,
+      own_tail: self.own_tail,
       next_seq: self.next_seq,
       failed: self.failed,
       failed_texts: self.failed_texts,
@@ -971,6 +1050,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       events: self.events,
       unreadable: self.unreadable,
       placeholders: self.placeholders,
+      header: self.header,
+      overtaken: self.overtaken,
+      moved: self.moved,
       away: self.away,
       end_unseen: self.end_unseen,
       pages,
@@ -982,6 +1064,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       recorded: self.recorded,
       foreign: self.foreign,
       running: self.running,
+      could_write: self.could_write,
       read_as: self.read_as,
       owed: self.owed,
       split: false,
@@ -1019,6 +1102,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: 0,
       own_path: segment_path(device, 0),
       own_size: 0,
+      own_tail: None,
       next_seq: 1,
       failed: None,
       failed_texts: Vec::new(),
@@ -1027,6 +1111,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       events: Vec::new(),
       unreadable: BTreeMap::new(),
       placeholders: BTreeSet::new(),
+      header: None,
+      overtaken: None,
+      moved: None,
       away: BTreeSet::new(),
       end_unseen: None,
       pages: PageCache {
@@ -1041,6 +1128,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       recorded: false,
       foreign: BTreeSet::new(),
       running: false,
+      could_write: false,
       read_as: None,
       owed: Vec::new(),
       split: false,
@@ -1114,6 +1202,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// The last stroke of an ink block on a loaded page, also if it is erased: what is drawn next goes behind it.
   pub fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
     self.state.last_stroke(block)
+  }
+
+  /// Whether an ink block on a loaded page has or had this stroke, as far as its lookup table knows
+  /// ([`Store::ensure_stroke_index`]).
+  pub fn had_stroke(&self, block: BlockId, id: StrokeId) -> bool {
+    self.state.had_stroke(block, id)
   }
 
   /// Builds the stroke lookup table for `block` if it is loaded and large enough to benefit.
@@ -1466,6 +1560,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// or pages changed since. Always false without a cache or when read-only.
   pub fn needs_snapshot(&self) -> bool {
     self.cache.is_some()
+      && self.moved.is_none()
       && !self.read_only
       && (self.pages.stale || !self.pages.dirty.is_empty() || !self.pages.staged.is_empty())
   }
@@ -1583,40 +1678,39 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// How many of the `count` operations of `append` reached the log. To be asked before the next edit is written,
-  /// which uses the sequence numbers of the others again.
-  pub fn arrived(&self, append: &FailedAppend, count: usize) -> usize {
+  /// which uses the sequence numbers of the others again. Fails if a file cannot be read again to tell: nothing is to
+  /// be written until it can.
+  pub fn arrived(&self, append: &FailedAppend, count: usize) -> Result<usize, StoreError> {
     let write = &append.0;
     let Some(seqs) = self.applied.get(&write.device) else {
-      return 0;
+      return Ok(0);
     };
-    let count = match self.device == write.device {
-      true => count,
-      // under an id that was given up somebody else can have used the same numbers
-      false => count.min(self.lines_in_folder(write)),
-    };
-    (write.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count()
+    // somebody else can have used the same numbers: under an id that was given up, or an explicit one
+    let count = count.min(self.lines_in_folder(write)?);
+    Ok((write.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count())
   }
 
   /// How many lines of `write` were read from where it put them, in its file or in a copy of that.
-  fn lines_in_folder(&self, write: &FailedWrite) -> usize {
+  fn lines_in_folder(&self, write: &FailedWrite) -> Result<usize, StoreError> {
     let lines = |data: &[u8]| {
       let (ours, theirs) = (
         write.lines.split_inclusive(|b| *b == b'\n'),
         data.split_inclusive(|b| *b == b'\n'),
       );
-      ours.zip(theirs).take_while(|(a, b)| a == b).count()
+      let same = ours.zip(theirs).take_while(|(a, b)| a == b);
+      same.filter(|(line, _)| !is_void(line)).count()
     };
-    self
-      .segments
-      .iter()
-      .filter(|(p, s)| s.offset > write.offset && (**p == write.path || original_of(p).as_ref() == Some(&write.path)))
-      .filter_map(|(p, s)| {
-        let len = usize::try_from(s.offset - write.offset).ok()?;
-        let data = self.storage.read_from(p, write.offset).ok()??;
-        Some(lines(data.get(..len).unwrap_or(&data)))
-      })
-      .max()
-      .unwrap_or(0)
+    let mut most = 0;
+    let written = |p: &String| *p == write.path || original_of(p).as_ref() == Some(&write.path);
+    for (p, s) in self.segments.iter().filter(|(p, _)| written(p)) {
+      if s.offset > write.offset
+        && let Some(data) = self.storage.read_from(p, write.offset).map_err(io_err(p))?
+      {
+        let len = (s.offset - write.offset) as usize;
+        most = most.max(lines(data.get(..len).unwrap_or(&data)));
+      }
+    }
+    Ok(most)
   }
 
   fn read_logs(&mut self) -> Result<(), StoreError> {
@@ -1635,7 +1729,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Whether a log cannot be read right now, so that something may be missing only for the moment.
   pub fn has_unread_logs(&self) -> bool {
-    !self.unreadable.is_empty() || !self.placeholders.is_empty()
+    self.moved.is_some() || !self.unreadable.is_empty() || !self.placeholders.is_empty()
   }
 
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
@@ -1652,6 +1746,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   pub fn prepare_edit(&mut self) -> Result<(), StoreError> {
     if self.read_only {
       return Err(StoreError::ReadOnly);
+    }
+    if self.moved.is_some() {
+      // the header may be right again, and no refresh has run since: what was done meanwhile comes before what waited
+      self.check_header()?;
+      self.read_logs()?;
     }
     self.reconcile_append()?;
     self.check_own_end()?;
@@ -1685,8 +1784,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if let Err(e) = self.may_append() {
       return (0, Err(e));
     }
-    let mut buf = Vec::new();
-    let mut pending: Vec<NewOp> = Vec::new();
+    let mut buf = Vec::with_capacity(LINE);
+    let mut pending: Vec<NewOp> = Vec::with_capacity(ops.len());
     let mut applied_count = 0usize;
     let mut seen = self.new_frontier();
     let mut turns: IdMap<BlockId, u32> = IdMap::default();
@@ -1748,12 +1847,50 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  fn may_append(&self) -> Result<(), StoreError> {
-    match self.read_only {
-      true => Err(StoreError::ReadOnly),
-      false if !self.writable() => Err(StoreError::OwnLogUnreadable),
-      false => Ok(()),
+  /// Why this store writes nothing now, `None` if it can: it is read-only, the folder got another format or notebook or
+  /// lost its header, or this device's log cannot be read ([`Store::writable`]).
+  pub fn pause_reason(&self) -> Option<StoreError> {
+    match &self.moved {
+      _ if self.read_only => Some(StoreError::ReadOnly),
+      Some(moved) => Some(moved.error()),
+      None => (!self.writable()).then_some(StoreError::OwnLogUnreadable),
     }
+  }
+
+  fn may_append(&self) -> Result<(), StoreError> {
+    self.pause_reason().map_or(Ok(()), Err)
+  }
+
+  /// Looks whether the folder still holds this notebook in the format this oxnote knows: another device can have
+  /// brought it to a newer one meanwhile, whose operations this store would skip. Reads the file only if its size or
+  /// times say that it changed, or that it changed so lately that they do not tell.
+  fn check_header(&mut self) -> Result<(), StoreError> {
+    let stat = self.storage.stat(HEADER).ok().flatten();
+    match stat.is_some_and(|s| s.version.is_some()) && stat == self.header {
+      true => Ok(()),
+      false => self.read_header(stat),
+    }
+  }
+
+  /// [`Store::check_header`], whatever `stat` says: a sync client can put another header there with the size and times
+  /// of the one before ([`Storage::versions_prove`]).
+  fn read_header(&mut self, stat: Option<FileStat>) -> Result<(), StoreError> {
+    if self.overtaken.is_none() || self.overtaken != stat {
+      (self.header, self.overtaken) = (None, None);
+      if let Ok(Some(bytes)) = self.storage.read(HEADER) {
+        self.moved = match parse_header(&bytes) {
+          Ok(id) if id == self.notebook => None,
+          Ok(_) => Some(Moved::Notebook),
+          Err(StoreError::UnsupportedFormat(format)) => Some(Moved::Format(format)),
+          Err(StoreError::BadHeader(why)) => Some(Moved::Bad(why)),
+          Err(e) => return Err(e),
+        };
+        self.header = stat.filter(|_| self.moved.is_none());
+      } else {
+        self.moved = Some(Moved::Missing);
+      }
+    }
+    self.moved.as_ref().map_or(Ok(()), |m| Err(m.error()))
   }
 
   /// What the next operation names as seen, if that changed.
@@ -1779,13 +1916,23 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if buf.is_empty() {
       return Ok(());
     }
+    // last: whatever replaced the folder since the last refresh must not get these lines
+    self.check_header()?;
+    let tail = self.own_tail.as_ref();
+    if tail.is_some() {
+      buf.splice(..0, [VOID, b'\n']);
+    }
     let known = self.segments.get(&self.own_path).map(|s| FileStat {
       len: s.offset,
       version: s.version,
     });
+    let known = tail.map_or(known, |t| t.seen);
     let version = match self.storage.append_to(&self.own_path, buf, known) {
       Ok(version) => version,
       Err(e) => {
+        if let Some(tail) = tail {
+          buf.splice(..0, tail.bytes.iter().copied());
+        }
         self.failed = Some(Arc::new(FailedWrite {
           device: self.device,
           seq: self.next_seq,
@@ -1801,7 +1948,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Some(seg) => seg,
       None => self.segments.entry(self.own_path.clone()).or_default(),
     };
+    if let Some(tail) = self.own_tail.take() {
+      seg.offset += tail.bytes.len() as u64;
+      seg.hash.update(&tail.bytes);
+      seg.lines += 1;
+      seg.torn = false;
+    }
     seg.offset += buf.len() as u64;
+    let end = seg.offset;
     // unknown: the one before says nothing about these bytes
     seg.version = version;
     seg.looked = version.map(|_| FileStat {
@@ -1822,7 +1976,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.appended = true;
-    self.own_size += buf.len() as u64;
+    self.own_size = end;
     self.note_written_with(Some(&hash));
     buf.clear();
     self.apply_sorted(std::mem::take(pending), false)
@@ -1831,7 +1985,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Read what other devices wrote since the last read. Returns the number of operations read, 0 if nothing changed;
   /// those the store read by itself since the last call count too ([`Store::take_news`]). Incremental while they all
   /// sort after what is applied and the files still hold what was read of them, a full replay otherwise. Files that did
-  /// not change are not read.
+  /// not change are not read. If the folder got another format or notebook, it fails and edits pause
+  /// ([`Store::pause_reason`]).
   pub fn refresh(&mut self) -> Result<usize, StoreError> {
     let was_writable = self.writable();
     let (installation, device) = (&self.installation, self.device);
@@ -1849,7 +2004,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     // a line of another installation that has not fully arrived must not be continued
     let current = self.segments.get(&self.own_path);
-    let other_end = current.is_some_and(|s| s.torn || s.broken.is_some() || s.offset != self.own_size);
+    let other_end = current.is_some_and(|s| match &self.own_tail {
+      // the next append compares its bytes
+      Some(_) => s.offset != self.own_size,
+      None => s.torn || s.broken.is_some() || s.offset != self.own_size,
+    });
     let gone = self.away.iter().any(|p| device_of(p) == Some(self.device));
     if !was_writable || !self.writable() || self.failed.is_some() || own || other_end || gone || forgotten {
       self.settle_id()?;
@@ -1878,6 +2037,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         return Err(e);
       }
       self.running = !self.read_only;
+      self.could_write |= self.running;
     }
     Ok(!self.read_only)
   }
@@ -1891,7 +2051,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// log holds is written again, at the end of the log that is its own now.
   ///
   /// Fails with [`StoreError::OwnLogUnreadable`] and leaves everything as it was, `swap` included, if this device's log
-  /// cannot be read in the folder. After any other failure the store still has what it could not write, and does so
+  /// cannot be read in the folder. Only a header of another format or notebook, or a broken one, counts all the same:
+  /// edits pause ([`Store::pause_reason`]) until `swap` brings the next one. After any other failure the store still has what it could not write, and does so
   /// with the next refresh or edit that can.
   pub fn follow_folder(
     &mut self,
@@ -1909,7 +2070,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       if before == len {
         continue;
       }
-      let data = self.storage.read(&path).map_err(io_err(&path))?.unwrap_or_default();
+      let mut data = self.storage.read(&path).map_err(io_err(&path))?.unwrap_or_default();
+      // what a failed append left behind it is no operation
+      data.truncate(len as usize);
       if saved < len && end.is_none() {
         let (there, unsaved) = data.split_at_checked(saved as usize).unwrap_or_default();
         end = Some(OwnLog {
@@ -1923,7 +2086,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       let session = data.get(before as usize..).unwrap_or_default();
       for line in session.split_inclusive(|b| *b == b'\n') {
-        if !line.trim_ascii().is_empty() {
+        if !is_void(line) && !line.trim_ascii().is_empty() {
           let env: Envelope = serde_json::from_slice(line)?;
           owed.push(Owed {
             line: line.to_vec(),
@@ -1937,7 +2100,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     swap(&mut self.storage);
     if !self.own_log_reads() {
-      swap(&mut self.storage);
+      self.keep_header_of(&mut swap);
       return Err(StoreError::OwnLogUnreadable);
     }
     self.owed.append(&mut owed);
@@ -1951,6 +2114,27 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.may_append()?;
     }
     Ok(news)
+  }
+
+  /// Swaps back, and stays paused if the header that was there does not fit.
+  fn keep_header_of(&mut self, swap: &mut impl FnMut(&mut S)) {
+    let before = self.moved.clone();
+    let there = self.storage.stat(HEADER).ok().flatten();
+    let _ = self.read_header(there);
+    if matches!(self.moved, Some(Moved::Missing)) {
+      self.moved = before;
+    }
+    swap(&mut self.storage);
+    self.header = None;
+    self.overtaken = match self.moved {
+      Some(_) => self.storage.stat(HEADER).ok().flatten(),
+      None => None,
+    };
+  }
+
+  /// Whether operations of this device are in no file, because writing them again after [`Store::follow_folder`] failed.
+  pub fn has_unwritten_ops(&self) -> bool {
+    !self.owed.is_empty()
   }
 
   /// Whether the storage has every file of this device's log, as far as it lists them.
@@ -2055,6 +2239,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if self.read_only {
       return Err(StoreError::ReadOnly);
     }
+    self.check_header()?;
     let hash = ContentHash::of(data);
     let dest = asset_path(&hash);
     if self.storage.len(&dest).map_err(io_err(&dest))? == Some(data.len() as u64) {
@@ -2307,10 +2492,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// Write this device's snapshot into the cache (for faster opening; never the source of truth). Returns false
-  /// when the store has no cache. Copy-on-write: new page and blocks files first, `index.bin` last, then the files
+  /// when the store has no cache or the folder got another format. Copy-on-write: new page and blocks files first, `index.bin` last, then the files
   /// the new index no longer names are removed, so a crash at any point leaves a usable snapshot.
   pub fn write_snapshot(&mut self) -> Result<bool, StoreError> {
-    if self.cache.is_none() || self.read_only {
+    if self.cache.is_none() || self.read_only || self.moved.is_some() {
       return Ok(false);
     }
     if self.rebuilding_on_cache_error(|s| s.write_snapshot_inner(None))?.1 {
@@ -2710,6 +2895,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   fn replay_logs(&mut self) -> Result<(), StoreError> {
+    self.check_header()?;
     self.reset();
     let result = match self.stream_replay() {
       Ok(Streamed::All) => Ok(()),
@@ -2717,7 +2903,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         // a device's ops are not in file order, or two writers used its id: read them all, then sort
         self.reset();
         self
-          .read_new()
+          .read_new_lines()
           .and_then(|new| self.apply_sorted(new.unwrap_or_default(), true))
       }
       Err(e) => Err(e),
@@ -2871,6 +3057,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Every complete line not read yet, from all devices' segments, in total order. `None` if the files do not hold
   /// what was read of them before: then only a full replay equals what another device makes of them.
   fn read_new(&mut self) -> Result<Option<Vec<NewOp>>, StoreError> {
+    match self.storage.versions_prove() {
+      true => self.check_header()?,
+      false => {
+        let stat = self.storage.stat(HEADER).ok().flatten();
+        self.read_header(stat)?;
+      }
+    }
+    self.read_new_lines()
+  }
+
+  fn read_new_lines(&mut self) -> Result<Option<Vec<NewOp>>, StoreError> {
     let mut out = Vec::new();
     let mut news = false;
     let listed = self.list_segments()?;
@@ -3085,21 +3282,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.conflicts.seen_again();
     }
     match op {
-      NewOpBody::Op(op) => {
-        let touched = self.prepare(&op, stamp)?;
-        self
-          .conflicts
-          .observe(key, seen.as_ref(), (&op, stamp), &mut self.state);
-        let moved = self.state.apply(op, stamp);
-        self.conflicts.applied(&self.state.meta);
-        self.pages.dirty.extend(touched.iter().copied());
-        if moved.is_some() {
-          touched.into_iter().for_each(|p| self.drop_spent(p));
-        }
-        if self.cache.is_some() {
-          self.pages.pending_blocks.extend(moved);
+      NewOpBody::Op(Op::TreeEdits { edits }) => {
+        for op in edits {
+          self.apply_op(key, seen.as_ref(), stamp, op)?;
         }
       }
+      NewOpBody::Op(op) => self.apply_op(key, seen.as_ref(), stamp, op)?,
       NewOpBody::Skipped(_) => self.conflicts.note_seen(key, seen.as_ref()),
     }
     // equal ops were dropped when sorting: another op with this seq is a different one
@@ -3110,6 +3298,21 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.last = Some(self.last.map_or(key, |l| l.max(key)));
     self.pages.revision += 1;
     self.pages.stale = true;
+    Ok(())
+  }
+
+  fn apply_op(&mut self, key: OrderKey, seen: Option<&Frontier>, stamp: Stamp, op: Op) -> Result<(), StoreError> {
+    let touched = self.prepare(&op, stamp)?;
+    self.conflicts.observe(key, seen, (&op, stamp), &mut self.state);
+    let moved = self.state.apply(op, stamp);
+    self.conflicts.applied(&self.state.meta);
+    self.pages.dirty.extend(touched.iter().copied());
+    if moved.is_some() {
+      touched.into_iter().for_each(|p| self.drop_spent(p));
+    }
+    if self.cache.is_some() {
+      self.pages.pending_blocks.extend(moved);
+    }
     Ok(())
   }
 
@@ -3219,10 +3422,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// Whether this device can write: false while the `log` folder, this device's log folder, one of its segments or a
-  /// copy of them is unreadable or a cloud placeholder (its sequence numbers are unknown until it reads).
+  /// copy of them is unreadable or a cloud placeholder (its sequence numbers are unknown until it reads), and while the
+  /// folder has another format or notebook. [`Store::pause_reason`] says which.
   pub fn writable(&self) -> bool {
     let own = |p: &String| *p == "log" || device_of(p) == Some(self.device);
-    !self.unreadable.keys().any(own) && !self.placeholders.iter().any(own)
+    self.moved.is_none() && !self.unreadable.keys().any(own) && !self.placeholders.iter().any(own)
   }
 
   /// The notebook folder itself is not there (a network share), as opposed to a file in it.
@@ -3251,15 +3455,19 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// What of the own log after `log`, how far this store wrote it, is its own too.
   fn after_failed_append(&self, log: &OwnLog) -> Result<After, (String, String)> {
-    let Some(failed) = &self.failed else {
+    if self.failed.is_none() && self.own_tail.is_none() {
       return Ok(After::Nothing);
-    };
+    }
     let path = segment_path(self.device, log.segment);
     let rest = match self.storage.read_from(&path, log.len) {
       Err(e) if e.kind() != io::ErrorKind::NotFound => return Err((path, e.to_string())),
       rest => rest.ok().flatten().unwrap_or_default(),
     };
-    match failed.lines.starts_with(&rest) {
+    let ours = match (&self.failed, &self.own_tail) {
+      (Some(failed), _) => failed.lines.starts_with(&rest),
+      (None, tail) => tail.as_ref().is_some_and(|t| t.bytes == rest),
+    };
+    match ours {
       true => Ok(After::FailedAppend),
       false => Ok(After::Nothing),
     }
@@ -3539,6 +3747,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   fn set_own(&mut self, device: Uuid, segment: u32) {
     if self.device != device || self.own_segment != segment {
+      self.own_tail = None;
       self.device = device;
       self.own_segment = segment;
       self.own_path = segment_path(device, segment);
@@ -3606,10 +3815,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Ok(());
     }
     let end = match &self.written {
+      _ if self.tail_changed() => {
+        self.read_logs()?;
+        return self.settle_id();
+      }
       _ if self.installation.is_none() => Ok(None),
       None => return self.settle_id(),
       Some(log) => {
         let (segment, len) = (log.segment, log.len);
+        let tail = self.own_tail.as_ref().map_or(0, |t| t.bytes.len() as u64);
         // nothing in this one yet: an older folder shows in the one before
         let before = segment.checked_sub(1).filter(|_| len == 0);
         let before = before.and_then(|n| {
@@ -3618,13 +3832,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
           Some((n, seg.looked.map_or(0, |s| s.len).max(seg.offset)))
         });
         match before.map_or(Ok(None), |(n, len)| self.own_end(n, len)) {
-          Ok(None) => self.own_end(segment, len),
+          Ok(None) => self.own_end(segment, len + tail),
           end => end,
         }
       }
     };
     let end = match end {
-      Ok(None) if self.own_size >= self.segment_limit => self.next_segment(),
+      Ok(None) if self.own_size >= self.segment_limit && self.own_tail.is_none() => self.next_segment(),
       end => end,
     };
     match end {
@@ -3635,6 +3849,28 @@ impl<S: Storage, C: Storage> Store<S, C> {
         Ok(())
       }
     }
+  }
+
+  /// Whether something else is where [`Store::own_tail`] was.
+  fn tail_changed(&self) -> bool {
+    let there = || self.storage.read_from(&self.own_path, self.own_size).ok().flatten();
+    let tail = self.own_tail.as_ref();
+    tail.is_some_and(|t| there().is_none_or(|there| there != t.bytes))
+  }
+
+  /// The end of own segment `path`, if it is what a failed append of this session left there.
+  fn find_tail(&self, path: &str) -> Option<Tail> {
+    let seg = self.segments.get(path).filter(|s| s.torn && s.broken.is_none())?;
+    let left = match (&self.failed, &self.own_tail) {
+      (Some(f), _) if f.path == path => f
+        .lines
+        .get(usize::try_from(seg.offset.checked_sub(f.offset)?).ok()?..)?,
+      (None, Some(tail)) if self.own_path == path && self.own_size == seg.offset => &tail.bytes,
+      _ => return None,
+    };
+    let bytes = self.storage.read_from(path, seg.offset).ok().flatten()?;
+    let seen = seg.looked.filter(|s| s.len == seg.offset + bytes.len() as u64);
+    (seen.is_some() && left.starts_with(&bytes)).then_some(Tail { bytes, seen })
   }
 
   /// Goes on in the next segment, unless there is something already: then somebody else wrote it. Fails like
@@ -3770,6 +4006,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.own_size = 0;
       return Ok(());
     };
+    if let Some(tail) = self.find_tail(&path) {
+      self.set_own(self.device, n);
+      self.own_size = size - tail.bytes.len() as u64;
+      self.own_tail = Some(tail);
+      return Ok(());
+    }
+    self.own_tail = None;
     let seg = self.segments.get(&path);
     // after a crash mid-write the last line is torn; appending to it would corrupt the next line too
     let damaged = seg.is_none_or(|s| s.torn || s.broken.is_some() || s.offset != size);
@@ -3812,6 +4055,11 @@ fn check_round_trip(_line: &[u8], env: &Envelope) -> Result<(), StoreError> {
   if env.op.has_non_finite() {
     return Err(StoreError::InvalidOp(
       "does not survive serialization (NaN or infinite number?)".into(),
+    ));
+  }
+  if env.op.is_mixed() {
+    return Err(StoreError::InvalidOp(
+      "only edits of the tree can be one operation".into(),
     ));
   }
   Ok(())

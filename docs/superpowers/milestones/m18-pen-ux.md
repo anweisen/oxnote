@@ -345,7 +345,9 @@ ink and editor agree after each command, the browser test.
 
 ### M18-8 Ink gets angular when the pen lifts
 
-Status: open (user, 2026-12-25, real pen on Windows).
+Status: open (user, 2026-12-25, real pen on Windows). Also seen on an iPhone 12 mini (screenshot 2026-12-29): fast
+finger strokes in the web app have visible corners in their curves. There the samples are far apart, so check raw
+samples and thinning apart.
 
 Problem: wet ink has every sample and looks smooth. At the lift the stroke is thinned to 0.1 pt and drawn as straight pieces
 between fewer points, which is visible.
@@ -371,3 +373,37 @@ pixels and display scale, made in 1 to 91 us, the last 8 are kept while the wind
 Microsoft does not document whether a program's cursor shows under a hovering pen (`CURSOR_SUPPRESSED` says that it may
 not): `GetCursorInfo` is asked until it is shown, after 100 ms without it the canvas draws the tip as before.
 `OXNOTE_HOVER_TIP=drawn` or `cursor` sets one of them for a comparison.
+
+### M18-10 A snapped highlight covers the first and last letter fully
+
+Status: open (user, 2026-12-29).
+
+Problem: the highlighter has round ends. A snapped mark (M18-2) is inset by their radius so that it does not reach into
+the next word, and so leaves the corners of its first and last letter uncovered.
+
+Expected: a snapped mark has straight ends exactly at the edges of the text, like marked text elsewhere. A longer line
+with round ends is no fix: it would cover part of the neighbouring letters. Marks drawn freely keep their round ends.
+
+How: a stroke says whether its ends are flat, and drawing, bounds, hit tests, eraser, lasso, export and the web follow
+it. This changes the notebook format, so it goes with the next format change. Marks narrower than high no longer need
+the upright stroke. Goes together with the open point of M18-2: quick marks snap to whole words, slow ones to letters.
+
+Verify: golden tests at the first and last letter with WebGPU and WebGL, one letter, several lines, all highlighter
+widths, zoomed and resized; bench of a page full of highlights before and after.
+
+### M18-11 The highlighter marks typed text
+
+Status: open (user, 2026-12-29).
+
+Request: the highlighter snaps to text typed with the keyboard as it does to text of a PDF.
+
+Expected: the same rules for when a stroke snaps (M18-2) for text boxes, with their real lines, also wrapped ones, lists
+and different sizes. The mark becomes the highlight colour of the text itself, which text boxes already have, and no
+ink: so it stays on its words when text is typed before it, wraps anew or moves, and other devices merge it like other
+text styles. One undo step gives back what was drawn. The eraser removes such a mark where it passes.
+
+To decide in the design: how the see-through marker colours and the text's highlight colours are matched so that both
+look the same, what a second pass with the same colour does, and tables.
+
+Verify: editor tests with wrapped, mixed and moved text, the shared negative examples of M18-2, both hosts, frame and
+lift times.

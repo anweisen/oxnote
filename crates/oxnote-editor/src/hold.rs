@@ -1,7 +1,7 @@
 //! Hold to snap (M18-1): the stroke in progress, and the clean shape shown in its place while the pointer is held
 //! still. The drawn ink goes on growing underneath, so moving on gives all of it back.
 
-use oxnote_core::{InkTool, Stroke, StrokeId};
+use oxnote_core::{BlockId, InkTool, Stroke, StrokeId};
 use oxnote_ink::shape::{SegmentKind, Shape, fit};
 use oxnote_ink::{Sample, StrokeBuilder, WetStroke};
 
@@ -34,6 +34,8 @@ pub(crate) struct Finished {
   pub clean: Vec<Stroke>,
   /// Where a highlighter went, before thinning: that drops a way back along a straight line.
   pub path: Vec<[f32; 2]>,
+  /// The new layer that a try that failed was to make for it: should that arrive later, the stroke is there once.
+  pub layer: Option<BlockId>,
 }
 
 pub(crate) struct InkGesture {
@@ -152,7 +154,12 @@ impl InkGesture {
       }],
       Hold::Waiting | Hold::Refused => Vec::new(),
     };
-    Some(Finished { drawn, clean, path })
+    Some(Finished {
+      drawn,
+      clean,
+      path,
+      layer: None,
+    })
   }
 }
 

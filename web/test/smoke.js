@@ -11,7 +11,9 @@
 // and survive a reload, and that a page background (a grid set by another device's log) is drawn. The work budgets of
 // the web host (budgets.js) run on pages of their own. The notebook folder on disk is never written. Needs
 // `sh scripts/build-web.sh` first.
-// Several writers on one folder (tabs.js) run beside each other in contexts of their own; `ONLY=tabs` runs just them.
+// Several writers on one folder (tabs.js) run beside each other in contexts of their own. `ONLY` runs one part, so that
+// parts can run side by side: `shell`, `pages` or `overlays` (the page around the canvas: shell.js, pages.js with
+// dropped.js, overlays.js), `tabs`, or `canvas` for everything else.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const crypto = require("crypto");
@@ -20,6 +22,7 @@ const path = require("path");
 const { chromium } = require("playwright");
 const {
   budgetPages,
+  commandsDuringSwitch,
   deletedWhilePrepared,
   firstTouch,
   framesOfSwitch,
@@ -33,9 +36,19 @@ const {
   tipDuringSwitch,
 } = require("./budgets.js");
 const { notebookFiles, tabChecks } = require("./tabs.js");
+// for screenshots that compare the page: without the notices and scroll bars that lie over it
+const PAGE_ONLY = "#over { opacity: 0 !important }";
 
 const [repo, notebook, shots] = process.argv.slice(2);
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
+const types = {
+  ".css": "text/css",
+  ".ttf": "font/ttf",
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
 // while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
 let trapWorker = false;
 // while set, web/pkg is served without this method of Viewer, as if built before the page began to call it
@@ -116,13 +129,15 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
     },
     [files, pendingTiles],
   );
+  await expandAll(page);
   await page.waitForTimeout(2000);
 }
 
 // seeds the stubbed directory picker with every file under dir (files saved earlier stay) but those in leaveOut, plus
 // extra files ([{path, bytes, fail}], paths in the folder; fail: the file cannot be read), then opens it the way a
 // user does: the Open folder button, showDirectoryPicker, read-write so Save works
-async function pickFolder(page, dir, { leaveOut = [], extra = [] } = {}) {
+// `lose`: the open notebook has edits that cannot be saved, and the page asks about them
+async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false } = {}) {
   const base = path.join(repo, dir);
   const name = path.basename(base);
   const files = walk(base)
@@ -141,9 +156,11 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [] } = {}) {
     [files, more],
   );
   await page.click("label:has(#pick-folder)");
+  if (lose) await page.click("#ask .danger");
   await page.waitForFunction(() => /pages|trying again$/.test(document.getElementById("status").textContent), null, {
     timeout: 30000,
   });
+  await expandAll(page);
   await page.waitForTimeout(1000);
 }
 
@@ -207,10 +224,10 @@ async function penStroke(page, fx, fy) {
 
 const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
 
-// how many pixels two screenshots of one size show clearly different
-function changedPixels(page, a, b) {
+// how many pixels two screenshots of one size show clearly different, by more than `over` of 255 levels
+function changedPixels(page, a, b, over = 64) {
   return page.evaluate(
-    async (shots) => {
+    async ([over, ...shots]) => {
       const [p, q] = await Promise.all(
         shots.map(async (png) => {
           const img = new Image();
@@ -222,17 +239,18 @@ function changedPixels(page, a, b) {
         }),
       );
       let n = 0;
-      for (let i = 0; i < p.length; i += 4) n += [0, 1, 2].some((k) => Math.abs(p[i + k] - q[i + k]) > 64);
+      for (let i = 0; i < p.length; i += 4) n += [0, 1, 2].some((k) => Math.abs(p[i + k] - q[i + k]) > over);
       return n;
     },
-    [a.toString("base64"), b.toString("base64")],
+    [over, a.toString("base64"), b.toString("base64")],
   );
 }
 
 // share of canvas pixels (or of `clip`, page pixels) that are not white, from a screenshot (a WebGL canvas cannot be
 // read back after present)
 async function inked(page, clip) {
-  const shot = clip ? page.screenshot({ clip }) : page.locator("#canvas").screenshot();
+  const style = PAGE_ONLY;
+  const shot = clip ? page.screenshot({ clip, style }) : page.locator("#canvas").screenshot({ style });
   const png = (await shot).toString("base64");
   return page.evaluate(async (png) => {
     const img = new Image();
@@ -261,6 +279,15 @@ async function start(browser, errors, query = "") {
   page.on("dialog", (dialog) => {
     page.asked.push(dialog.type());
     return page.answer(dialog);
+  });
+  // what the app asks itself is recorded, and answered by the check
+  await page.addInitScript(() => {
+    window.__questions = [];
+    const show = HTMLDialogElement.prototype.showModal;
+    HTMLDialogElement.prototype.showModal = function () {
+      show.call(this);
+      if (this.id === "ask") window.__questions.push(this.innerText);
+    };
   });
   await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${query}`);
   await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
@@ -307,6 +334,9 @@ async function wheelZoom(page, fx, fy, deltaY) {
   await page.mouse.wheel(0, deltaY);
   await page.keyboard.up("Control");
 }
+
+// every page of the list has a row: a notebook opens with the branch of its first page expanded
+const expandAll = (page) => page.evaluate(async () => (await import("./tree.js")).foldAll(false));
 
 // waits until no zoom animation or fling moves the view
 async function still(page) {
@@ -378,7 +408,10 @@ async function hoverChecks(browser, errors) {
   const tip = await inked(page, clip);
   check(tip > empty + 0.005, `hover: the tip is drawn (${empty} -> ${tip})`);
   // chosen with the keyboard, the pointer rests over the page (M18-3)
-  const look = async () => (await page.waitForTimeout(100), (await page.screenshot({ clip })).toString("base64"));
+  const look = async () => {
+    await page.waitForTimeout(100);
+    return (await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
+  };
   const looks = [await look()];
   for (const kind of ["color", "width"]) {
     await page.locator(`#pen-row .${kind}:not(.on)`).last().focus();
@@ -556,7 +589,7 @@ async function markerOnFilesChecks(browser, errors) {
     const strip = async (x0, x1, y) => {
       const [[left, top], [right, bottom]] = [css(x0, y - 3), css(x1, y + 3)];
       const clip = { x: left, y: top, width: right - left, height: bottom - top };
-      const shot = (await page.screenshot({ clip })).toString("base64");
+      const shot = (await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
       return page.evaluate(async (png) => {
         const img = new Image();
         img.src = `data:image/png;base64,${png}`;
@@ -619,8 +652,17 @@ server.listen(0, async () => {
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args:["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   try {
     const errors = [];
+    const only = process.env.ONLY;
+    const around = ["shell", "pages", "overlays"];
+    for (const part of around.filter((name) => !only || only === name)) {
+      await require(`./${part}.js`)({ start: () => start(browser, errors), check, open, pickFolder, notebook, penStroke });
+    }
+    if (around.includes(only)) {
+      check(errors.length === 0, errors.join(" | ") || "no page errors");
+      return;
+    }
     const files = notebookFiles(repo, notebook);
-    const checks = tabChecks({ browser, start, penStroke, check, errors, files });
+    const checks = only === "canvas" ? [] : tabChecks({ browser, start, penStroke, check, errors, files });
     const next = async () => {
       for (let run = checks.shift(); run; run = checks.shift()) await run();
     };
@@ -661,7 +703,7 @@ server.listen(0, async () => {
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
     const build = await page.textContent("#build");
     const buildRe = /^oxnote \d+\.\d+\.\d+ \((unknown|[0-9a-f]{9})(-dirty)?, \w+\)$/;
-    check(buildRe.test(build), `footer shows the build: ${build}`);
+    check(buildRe.test(build), `the settings show the build: ${build}`);
 
     const png = await blackPng(page);
     check(await page.isDisabled("#insert-file"), "insert is disabled with no notebook");
@@ -1016,7 +1058,7 @@ server.listen(0, async () => {
     check(strayWrites.length === 0, `Ctrl+S writes nothing for it: ${strayWrites}`);
 
     // a picked folder that does not open leaves the open notebook and its save folder as they were
-    await pickFolder(page, notebook);
+    await pickFolder(page, notebook, { lose: true });
     const savedBefore = await page.evaluate(
       (name) => window.__oxnoteFs.files(name).filter((f) => /\/log\//.test(f.path)).length,
       folderName,
@@ -1147,7 +1189,7 @@ server.listen(0, async () => {
     await pickFolder(gridPage, notebook, {
       extra: [{ path: "log/00000000-0000-4000-8000-0000000000bb/00000000.jsonl", bytes: [...Buffer.from(gridLog)] }],
     });
-    const gridShot = (await gridPage.locator("#canvas").screenshot()).toString("base64");
+    const gridShot = (await gridPage.locator("#canvas").screenshot({ style: PAGE_ONLY })).toString("base64");
     const gridLines = await gridPage.evaluate(async (png) => {
       const img = new Image();
       img.src = `data:image/png;base64,${png}`;
@@ -1361,7 +1403,7 @@ server.listen(0, async () => {
         }
       }
     };
-    const holdShot = () => hold.locator("#canvas").screenshot();
+    const holdShot = () => hold.locator("#canvas").screenshot({ style: PAGE_ONLY });
     // size of the newest stroke's points as this browser's log has them last
     const pointsSize = async () => {
       const log = Object.values(await saveAndRead(hold)).join("\n");
@@ -1386,7 +1428,9 @@ server.listen(0, async () => {
       if (shots) fs.writeFileSync(path.join(shots, `web-hold-${kind}.png`), preview);
       await holdInput(kind, "up", hx, hy + 2);
       await hold.waitForTimeout(200);
-      check((await holdShot()).equals(preview), `${kind}: the stored shape looks like its preview`);
+      // where its edge falls on a pixel decides whether one is rounded another way
+      const off = await changedPixels(hold, await holdShot(), preview, 1);
+      check(off === 0, `${kind}: the stored shape looks like its preview (${off} pixels differ)`);
       const shape = await pointsSize();
       await hold.click("#undo");
       await hold.waitForTimeout(200);
@@ -1526,7 +1570,7 @@ server.listen(0, async () => {
       const strip = async () => {
         const [[x0, y0], [x1, y1]] = [css(780, y - 3), css(868, y + 3)];
         const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-        const shot = (await text.screenshot({ clip })).toString("base64");
+        const shot = (await text.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
         return text.evaluate(async (png) => {
           const img = new Image();
           img.src = `data:image/png;base64,${png}`;
@@ -1586,6 +1630,7 @@ server.listen(0, async () => {
       inkPage.evaluate(() => [...document.querySelectorAll("#pen-row .on")].map((e) => e.dataset.choice).join());
     const chosenPressure = () =>
       inkPage.evaluate(() => document.querySelector('#settings [aria-checked="true"]')?.dataset.choice ?? "");
+    const settingsOpen = () => inkPage.evaluate(() => document.getElementById("settings").open);
     const stage = () => inkPage.locator("#canvas").boundingBox();
     const penRowBox = () => inkPage.locator("#pen-row").boundingBox();
     const withPen = await stage();
@@ -1607,18 +1652,20 @@ server.listen(0, async () => {
     await inkPage.locator("#settings-button").focus();
     await inkPage.keyboard.press("Enter");
     check(
-      await inkPage.evaluate(() => !document.getElementById("settings").hidden),
+      await settingsOpen(),
       "keyboard Enter on gear button opens settings",
     );
     check(
-      await inkPage.evaluate(() => document.activeElement?.dataset?.choice === "normal"),
-      "opening settings focuses the selected pressure choice",
+      await inkPage.evaluate(() => document.activeElement?.id === "setting-search"),
+      "opening settings focuses the search",
     );
+    await inkPage.click('#categories [data-category="writing"]');
+    await inkPage.locator('#settings [data-choice="normal"]').focus();
     await inkPage.keyboard.press("ArrowDown");
     check((await chosenPressure()) === "strong", `ArrowDown selects strong: ${await chosenPressure()}`);
     await inkPage.keyboard.press("Escape");
     check(
-      await inkPage.evaluate(() => document.getElementById("settings").hidden),
+      !(await settingsOpen()),
       "Escape closes settings",
     );
     check(
@@ -1634,12 +1681,12 @@ server.listen(0, async () => {
       await ic.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: px, y: py, button: "left", buttons: 0, clickCount: 1, pointerType: "pen" });
     };
     await penClick("#settings-button");
-    check(await inkPage.evaluate(() => !document.getElementById("settings").hidden), "pen opens settings");
+    check(await settingsOpen(), "pen opens settings");
     await penClick('#settings [data-choice="off"]');
     check((await chosenPressure()) === "off", `pen selects off: ${await chosenPressure()}`);
     // click outside closes settings
-    await inkPage.mouse.click(withPen.x + 40, withPen.y + 40);
-    check(await inkPage.evaluate(() => document.getElementById("settings").hidden), "click outside closes settings");
+    await inkPage.mouse.click(30, 400);
+    check(!(await settingsOpen()), "click outside closes settings");
     // reachable by touch tap
     const touchTap = async (selector) => {
       const b = await inkPage.locator(selector).boundingBox();
@@ -1648,7 +1695,7 @@ server.listen(0, async () => {
       await ic.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     };
     await touchTap("#settings-button");
-    check(await inkPage.evaluate(() => !document.getElementById("settings").hidden), "touch opens settings");
+    check(await settingsOpen(), "touch opens settings");
     await touchTap('#settings [data-choice="strong"]');
     check((await chosenPressure()) === "strong", `touch selects strong: ${await chosenPressure()}`);
     // fit at 1280 and in a narrow viewport
@@ -1663,7 +1710,7 @@ server.listen(0, async () => {
       );
       check(
         panelBox && panelBox.x >= 0 && panelBox.x + panelBox.width <= vw + 1 && panelBox.height > 100,
-        `web settings panel fits at ${vw}x${vh}`,
+        `web settings fit at ${vw}x${vh}`,
       );
       check(rowBox.height === penRowHeight, `web pen row keeps its height at ${vw}x${vh}`);
     }
@@ -1678,7 +1725,7 @@ server.listen(0, async () => {
     if (shots) await inkPage.screenshot({ path: path.join(shots, "web-pen-row.png") });
     // red pixels of the canvas
     const redInk = async () => {
-      const shot = (await inkPage.locator("#canvas").screenshot()).toString("base64");
+      const shot = (await inkPage.locator("#canvas").screenshot({ style: PAGE_ONLY })).toString("base64");
       return inkPage.evaluate(async (png) => {
         const img = new Image();
         img.src = `data:image/png;base64,${png}`;
@@ -1766,7 +1813,7 @@ server.listen(0, async () => {
         ...(timestamp !== undefined ? { timestamp } : {}),
       });
     const taken = () => touch.evaluate(() => window.__calls.splice(0));
-    const shot = () => touch.locator("#canvas").screenshot();
+    const shot = () => touch.locator("#canvas").screenshot({ style: PAGE_ONLY });
     check((await touch.textContent("#touch")) === "Touch: draw", "without a pen, touch draws");
     await drag(tx - 100, ty - 80, 120, 30);
     let got = await taken();
@@ -2743,6 +2790,7 @@ server.listen(0, async () => {
       await placesInPauses(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
       await syncPanelWhileDrawing(budgetPage, check);
+      await commandsDuringSwitch(budgetPage, check);
       const ops = nbFiles.filter((p) => p.endsWith(".jsonl")).map((p) => fs.readFileSync(path.join(nbDir, p), "utf8"));
       const pages = [...ops, log].join("").matchAll(/"type":"create_page","id":"([^"]+)"/g);
       const steps = JSON.parse(log.split("\n").find((l) => l.includes('"Budget steps"'))).op.id;
@@ -2755,7 +2803,9 @@ server.listen(0, async () => {
     const oldPage = await browser.newPage();
     oldPage.on("pageerror", (e) => errors.push(`old pkg: ${e}`));
     await oldPage.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl`);
-    await oldPage.waitForFunction(() => document.getElementById("status").textContent !== "loading...", null, { timeout: 20000 });
+    await oldPage.waitForFunction(() => document.getElementById("status").textContent !== "Loading…", null, {
+      timeout: 20000,
+    });
     const told = await oldPage.textContent("#status");
     check(/older.*build-web\.sh/.test(told), `an outdated web/pkg is named: ${told}`);
     check(await oldPage.evaluate(() => window.oxnote === undefined), "the page does not start with it");

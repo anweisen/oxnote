@@ -32,6 +32,15 @@ pub(crate) fn folder_device(name: &str) -> Option<Uuid> {
   Uuid::parse_str(id).ok().filter(|u| u.to_string() == id)
 }
 
+/// The last byte of a line that was cut off and does not count (CAN): JSON never holds it as it is.
+pub(crate) const VOID: u8 = 0x18;
+
+/// Whether `line`, with or without its end, is one that a later append made void.
+pub(crate) fn is_void(line: &[u8]) -> bool {
+  let line = line.strip_suffix(b"\n").unwrap_or(line);
+  line.strip_suffix(b"\r").unwrap_or(line).ends_with(&[VOID])
+}
+
 /// `log/<device>/...` -> the device, also for a copy of its folder.
 pub(crate) fn device_of(path: &str) -> Option<Uuid> {
   folder_device(path.strip_prefix("log/")?.split('/').next()?)
@@ -110,7 +119,7 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
     };
     let end = start + line.len() + 1;
     let line_trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-    if line_trimmed.iter().all(u8::is_ascii_whitespace) {
+    if is_void(line) || line_trimmed.iter().all(u8::is_ascii_whitespace) {
       start = end;
       out.consumed = end;
       line_no += 1;
@@ -254,6 +263,33 @@ mod tests {
     assert_eq!(original_of(&format!("log/{id}-LAPTOP/00000003.jsonl")), Some(plain));
     assert_eq!(folder_device(&id.to_string().to_uppercase()), None);
     assert_eq!(folder_device("notes"), None);
+  }
+
+  #[test]
+  fn a_void_line_is_read_over() {
+    let half = &A[..A.len() / 2];
+    // cut off anywhere, also just before its end, and voided more than once
+    for void in [
+      half,
+      A,
+      "",
+      &format!("{half}\u{18}"),
+      "\0\0",
+      &format!("{half}\u{18}\r"),
+    ] {
+      let data = format!("{void}\u{18}\n{A}\n{void}\u{18}\n{void}\u{18}\r\n{B}\n{void}\u{18}\n");
+      let p = parse_segment(data.as_bytes(), 1);
+      let seqs: Vec<u64> = p.ops.iter().map(|o| o.seq).collect();
+      assert_eq!((seqs, p.consumed), (vec![1, 2], data.len()), "{void:?}");
+      assert!(!p.torn && p.broken.is_none() && p.skipped.is_empty(), "{void:?}");
+      let p = parse_segment(&data.as_bytes()[..data.len() - 1], 1);
+      assert!(p.torn && p.ops.len() == 2);
+    }
+    // raw it is in no valid line, and escaped it is no void
+    let title = r#"{"seq":1,"clock":1,"time":0,"op":{"type":"set_notebook","name":"\u0018"}}"#;
+    assert_eq!(parse_segment(format!("{title}\n").as_bytes(), 1).ops.len(), 1);
+    let raw = format!("{}\n{B}\n", title.replace("\\u0018", "\u{18}"));
+    assert!(parse_segment(raw.as_bytes(), 1).broken.is_some());
   }
 
   #[test]

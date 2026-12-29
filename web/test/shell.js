@@ -1,0 +1,570 @@
+const assert = require("node:assert/strict");
+
+const section = (id, label = id) => ({ id, label, depth: 0 });
+const pagesOf = (id, count) => Array.from({ length: count }, (_, i) => ({ id: id + i, label: id + i, depth: 1 }));
+
+// shows these rows, all expanded, those without children numbered as pages, and marks page `mark`
+function show(page, rows, { refresh = false, mark = -1 } = {}) {
+  let count = 0;
+  return list(page, rows.map((row) => ({ ...row, page: row.depth ? count++ : null })), { refresh, mark });
+}
+
+function list(page, rows, { refresh = false, mark = -1 } = {}) {
+  const kind = (row) => row.kind ?? (row.page === null ? "section" : "page");
+  return page.evaluate(async ([rows, refresh, mark]) => {
+    const { foldAll, outline, markPage } = await import("./tree.js");
+    outline(rows, markPage, { refresh });
+    if (!refresh) foldAll(false);
+    markPage(mark);
+  }, [rows.map((row) => ({ ...row, kind: kind(row) })), refresh, mark]);
+}
+
+const focused = (page) => page.evaluate(() => {
+  const el = document.activeElement;
+  return { id: el.id, text: el.closest("#tree") && el.textContent, top: el.getBoundingClientRect().top };
+});
+// a frame, so that what observers and scroll events do is done
+const painted = (page) => page.evaluate(() => new Promise((go) => requestAnimationFrame(() => setTimeout(go))));
+const treeTexts = (page) => page.$$eval("#tree .entry", (els) => els.map((el) => el.textContent));
+const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
+
+// each on a page of its own
+const cases = {
+  async "a refresh keeps the keyboard row, collapsed sections and the place in the list"(page) {
+    const rows = [section("a"), ...pagesOf("a", 5), section("b", "Same"), ...pagesOf("b", 5), section("c", "Same"),
+      ...pagesOf("c", 300)];
+    await show(page, rows);
+    await page.locator("#tree .heading", { hasText: "Same" }).first().click();
+    await page.locator("#tree").evaluate((el) => (el.scrollTop = 38 * el.querySelector(".entry").offsetHeight));
+    await page.locator("#tree .page", { hasText: /^c40$/ }).click();
+    const before = await focused(page);
+    assert.equal(before.text, "c40");
+    const more = [section("new", "Same"), ...pagesOf("new", 9), ...rows];
+    const less = rows.filter((row) => !/^(a\d|c1\d?)$/.test(row.id));
+    for (const [change, next] of [["inserted", more], ["removed", less], ["back", rows]]) {
+      await show(page, next, { refresh: true });
+      await painted(page);
+      assert.deepEqual(await focused(page), before, `rows ${change} above`);
+      await page.keyboard.press("Enter");
+      assert.equal(await page.textContent("#tree [aria-current]"), "c40");
+    }
+    await show(page, more, { refresh: true });
+    await page.keyboard.press("Home");
+    await painted(page);
+    const texts = await treeTexts(page);
+    assert.deepEqual(texts.slice(0, 10), ["Same", "a", ...pagesOf("a", 5).map((r) => r.id), "Same", "Same", "c0"],
+      "b is still collapsed, and what came is not expanded");
+    await page.locator("#tree .page", { hasText: /^a2$/ }).click();
+    await show(page, more.filter((row) => row.id !== "a2"), { refresh: true });
+    assert.equal((await focused(page)).text, "a3", "the next row takes the focus of one that is gone");
+  },
+
+  async "the page shown first is unchanged when rows come above it while nothing has the focus"(page) {
+    const rows = [section("a"), ...pagesOf("a", 300)];
+    await show(page, rows);
+    const top = () => page.evaluate(() => {
+      const tree = document.getElementById("tree").getBoundingClientRect();
+      const el = document.elementFromPoint(tree.left + 60, tree.top + 40).closest(".entry");
+      return [el.textContent, el.getBoundingClientRect().top];
+    });
+    await page.locator("#tree").evaluate((el) => (el.scrollTop = 1234));
+    await painted(page);
+    const before = await top();
+    await show(page, [section("new"), ...pagesOf("new", 70), ...rows], { refresh: true });
+    await painted(page);
+    assert.deepEqual(await top(), before);
+  },
+
+  async "a press that closes the drawer does not draw"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    await page.click("#t-pen");
+    // whether a drag that begins this far from the right edge of the page draws
+    const draws = async (right = 30) => {
+      const before = await ops(page);
+      const { x, y, width, height } = await page.locator("#canvas").boundingBox();
+      await page.mouse.move(x + width - right, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width - right - 40, y + height / 2 + 40, { steps: 8 });
+      await page.mouse.up();
+      await page.waitForTimeout(200);
+      return (await ops(page)) > before;
+    };
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.click("#navigation");
+    assert.equal(await draws(), false, "the drawer");
+    assert.ok(await page.isHidden("#tree"));
+    assert.ok(await draws(), "the next press draws");
+    await page.click("#navigation");
+    const before = await ops(page);
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type, ...xs) => cdp.send("Input.dispatchTouchEvent",
+      { type, touchPoints: xs.map(([x, y], id) => ({ x, y, id })) });
+    await touch("touchStart", [330, 300]);
+    await touch("touchStart", [330, 300], [330, 500]);
+    for (let i = 1; i < 8; i++) await touch("touchMove", [330 - i, 300 - 8 * i], [330 - i, 500 + 8 * i]);
+    await touch("touchEnd");
+    await page.waitForTimeout(200);
+    assert.equal(await ops(page), before, "two fingers");
+    assert.ok(await page.isHidden("#tree"));
+  },
+
+  async "the page list is a tree for screen readers"(page) {
+    const rows = [
+      { id: "s", label: "Section", depth: 0, page: null },
+      { id: "p", label: "Parent", depth: 1, page: 0 },
+      { id: "q", label: "Child", depth: 4, page: 1 },
+      { id: "r", label: "Other child", depth: 3, page: 2 },
+      { id: "t", label: "Leaf", depth: 1, page: 3 },
+      { id: "e", label: "Empty", depth: 0, page: null },
+    ];
+    await list(page, rows, { mark: 3 });
+    const item = (name, more) => page.getByRole("tree").getByRole("treeitem", { name, exact: true, ...more });
+    const is = async (name, level, place, size) => {
+      const el = item(name, { level });
+      const got = [await el.getAttribute("aria-posinset"), await el.getAttribute("aria-setsize")];
+      assert.deepEqual(got, [String(place), String(size)], name);
+    };
+    await is("Section, section", 1, 1, 2);
+    await is("Parent", 2, 1, 2);
+    await is("Child", 3, 1, 2);
+    await is("Other child", 3, 2, 2);
+    await is("Leaf", 2, 2, 2);
+    await is("Empty, section", 1, 2, 2);
+    assert.equal(await page.getByRole("tree").getByRole("button").count(), 0, "nothing but items in the tree");
+    assert.equal(await item("Leaf").getAttribute("aria-current"), "page");
+    assert.equal(await item("Leaf").getAttribute("aria-expanded"), null);
+    await page.locator("#filter").focus();
+    await page.keyboard.press("Tab");
+    assert.equal((await focused(page)).text, "Leaf", "the open page is where Tab enters the tree");
+    const keys = async (...steps) => {
+      for (const [key, text] of steps) {
+        await page.keyboard.press(key);
+        assert.equal((await focused(page)).text, text, key);
+      }
+    };
+    await keys(["ArrowRight", "Leaf"], ["ArrowLeft", "Section"], ["ArrowLeft", "Section"]);
+    assert.equal(await item("Section, section", { expanded: false }).count(), 1);
+    await keys(["ArrowLeft", "Section"], ["ArrowRight", "Section"], ["ArrowRight", "Parent"], ["ArrowRight", "Child"],
+      ["ArrowLeft", "Parent"], ["ArrowDown", "Child"], ["End", "Empty"], ["o", "Other child"], ["p", "Parent"]);
+    assert.equal(await item("Parent", { expanded: true }).count(), 1, "on the item that has the focus");
+    await page.keyboard.press(" ");
+    assert.equal(await item("Parent").getAttribute("aria-current"), "page");
+    await show(page, [section("a"), ...pagesOf("a", 300)]);
+    const numbers = async () => (await treeTexts(page)).slice(1).map((text) => Number(text.slice(1)));
+    for (const top of [4000, 0, 700, 300]) {
+      await page.locator("#tree").evaluate((el, top) => (el.scrollTop = top), top);
+      await painted(page);
+      const got = await numbers();
+      assert.ok(got.length < 100);
+      assert.deepEqual(got, got.toSorted((a, b) => a - b), "in the order on screen");
+    }
+  },
+
+  async "what the filter finds is a tree for screen readers"(page) {
+    await list(page, [
+      { id: "g", kind: "group", label: "Hit group", depth: 0, page: null },
+      { id: "s", label: "Analysis", depth: 1, page: null },
+      { id: "a", label: "Hit one", depth: 2, page: 0 },
+      { id: "b", label: "Hit below", depth: 3, page: 1 },
+      { id: "c", label: "Else", depth: 2, page: 2 },
+      { id: "t", label: "Hit section", depth: 1, page: null },
+      { id: "d", label: "Hit two", depth: 2, page: 3 },
+      { id: "u", label: "Empty hit", depth: 0, page: null },
+    ], { mark: 0 });
+    await page.fill("#filter", "hit");
+    const got = await page.$$eval("#tree .entry", (els) => els.map((el) =>
+      [el.querySelector(".label").textContent, el.ariaLevel, el.ariaPosInSet, el.ariaSetSize].join(" ")));
+    assert.deepEqual(got, ["Hit group 1 1 4", "Analysis 1 2 4", "Hit one 2 1 2", "Hit below 2 2 2",
+      "Hit section 1 3 4", "Hit two 2 1 1", "Empty hit 1 4 4"]);
+    await page.fill("#filter", "");
+    const plain = await page.$$eval("#tree .entry", (els) => els.map((el) =>
+      [el.querySelector(".label").textContent, el.ariaLevel, el.ariaPosInSet, el.ariaSetSize].join(" ")));
+    assert.deepEqual(plain, ["Hit group 1 1 2", "Analysis 2 1 2", "Hit one 3 1 2", "Hit below 4 1 1", "Else 3 2 2",
+      "Hit section 2 2 2", "Hit two 3 1 1", "Empty hit 1 2 2"]);
+  },
+
+  async "the saved theme and dock are there before the scripts run"(page) {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.evaluate(() => {
+      localStorage.setItem("oxnote-theme", "light");
+      localStorage.setItem("oxnote-dock", "left");
+    });
+    await page.route("**/shell.js", () => {});
+    const first = async () => {
+      await page.reload({ waitUntil: "commit" });
+      await page.waitForSelector("#over", { state: "attached" });
+      return page.evaluate(() => [{ ...document.documentElement.dataset },
+        getComputedStyle(document.body).backgroundColor,
+        document.querySelector('meta[name="theme-color"]')?.content]);
+    };
+    assert.deepEqual(await first(), [{ theme: "light", dock: "left" }, "rgb(255, 255, 255)", "#f4f6fa"]);
+    await page.evaluate(() => {
+      localStorage.setItem("oxnote-theme", "toString");
+      localStorage.setItem("oxnote-dock", "");
+    });
+    assert.deepEqual(await first(), [{ theme: "dark", dock: "top" }, "rgb(27, 27, 29)", "#161617"]);
+    await page.emulateMedia({ colorScheme: "light" });
+    assert.deepEqual(await first(), [{ theme: "light", dock: "top" }, "rgb(255, 255, 255)", "#f4f6fa"]);
+  },
+
+  async "without localStorage the page starts and the theme can be changed"(page) {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new DOMException("denied", "SecurityError");
+      },
+    }));
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    const data = () => page.evaluate(() => ({ ...document.documentElement.dataset }));
+    assert.deepEqual(await data(), { theme: "dark", dock: "top" });
+    await page.click("#settings-button");
+    assert.ok(await page.isChecked('[value="auto"]') && await page.isChecked('[value="top"]'));
+    await page.check('[value="light"]');
+    await page.click('[data-category="writing"]');
+    await page.check('[value="right"]');
+    assert.deepEqual(await data(), { theme: "light", dock: "right" });
+  },
+
+  async "Theme Auto is first and default, follows the system live and across tabs"(page) {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    await page.click("#settings-button");
+    const values = await page.$$eval('input[name="theme"]', (els) => els.map((e) => e.value));
+    assert.deepEqual(values, ["auto", "dark", "light"]);
+    assert.ok(await page.isChecked('input[name="theme"][value="auto"]'));
+    const read = (p) => p.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      color: document.querySelector('meta[name="theme-color"]')?.content,
+      icon: document.querySelector('link[type="image/svg+xml"]')?.getAttribute("href"),
+      checked: document.querySelector('input[name="theme"]:checked')?.value,
+    }));
+    assert.deepEqual(await read(page),
+      { theme: "dark", color: "#161617", icon: "pkg/favicon-dark.svg", checked: "auto" });
+    // Live prefers-color-scheme change updates Auto
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    assert.deepEqual(await read(page),
+      { theme: "light", color: "#f4f6fa", icon: "pkg/favicon-light.svg", checked: "auto" });
+    // Search words find Theme
+    for (const word of ["auto", "system", "automatic"]) {
+      await page.fill("#setting-search", word);
+      assert.ok(await page.locator('fieldset.setting:has(input[name="theme"])').isVisible(), word);
+    }
+    await page.fill("#setting-search", "");
+    // Second tab stays in sync when theme changes
+    const context = await page.context().browser().newContext();
+    const [tabA, tabB] = [await context.newPage(), await context.newPage()];
+    for (const p of [tabA, tabB]) {
+      await p.emulateMedia({ colorScheme: "light" });
+      await p.goto(page.url());
+      await p.waitForFunction(() => window.oxnote);
+      await p.click("#settings-button");
+    }
+    await tabA.check('input[name="theme"][value="dark"]');
+    assert.deepEqual(await read(tabA),
+      { theme: "dark", color: "#161617", icon: "pkg/favicon-light.svg", checked: "dark" });
+    await tabB.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    assert.deepEqual(await read(tabB),
+      { theme: "dark", color: "#161617", icon: "pkg/favicon-light.svg", checked: "dark" });
+    // Stored dark is kept even when system flips
+    await tabA.emulateMedia({ colorScheme: "dark" });
+    await tabA.emulateMedia({ colorScheme: "light" });
+    assert.equal((await read(tabA)).theme, "dark");
+    await tabA.reload();
+    await tabA.waitForFunction(() => window.oxnote);
+    assert.equal(await tabA.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await context.close();
+  },
+
+  async "pages are indented further than their section"(page) {
+    await show(page, [section("a"), ...pagesOf("a", 2), section("empty")]);
+    const left = (text) => page.evaluate((text) => {
+      const walker = document.createTreeWalker(document.getElementById("tree"), NodeFilter.SHOW_TEXT);
+      while (walker.nextNode().data !== text) {}
+      const range = document.createRange();
+      range.selectNode(walker.currentNode);
+      return range.getBoundingClientRect().left;
+    }, text);
+    assert.ok((await left("a0")) > (await left("a")));
+    assert.equal(await left("empty"), await left("a"), "without an arrow as with one");
+  },
+
+  async "a stylesheet cached before an update gives way to the new one"(page) {
+    const outline = () => page.evaluate(() => getComputedStyle(document.body).outlineStyle);
+    const adopted = () => page.evaluate(() => document.adoptedStyleSheets.length);
+    assert.equal(await adopted(), 0, "the same stylesheet is not applied twice");
+    let links = 0;
+    await page.route("**/shell.css", async (route) => {
+      if (route.request().resourceType() !== "stylesheet") return route.continue();
+      links++;
+      return route.fulfill({ contentType: "text/css", body: "body { outline: 7px solid; margin: 50px }" });
+    });
+    let old;
+    await page.route("**/main.js", async (route) => {
+      if (route.request().resourceType() === "script") old = await outline();
+      return route.continue();
+    });
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    assert.equal(links, 1);
+    assert.equal(await outline(), "none");
+    assert.equal(old, "none", "before main.js runs");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).display), "flex");
+  },
+
+  async "Tab leaves an empty drawer"(page) {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.click("#navigation");
+    await page.keyboard.press("Tab");
+    assert.equal((await focused(page)).id, "filter");
+  },
+
+  async "a failed keyboard cut says why the text could not be stored"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    await page.click("#t-text");
+    await page.click("#canvas", { position: { x: 300, y: 500 } });
+    await page.keyboard.type("ab");
+    await page.keyboard.press("Control+a");
+    const status = await page.evaluate(() => {
+      const viewer = window.oxnote.viewer();
+      viewer.text_cut = () => {
+        viewer.take_error = () => "could not store the text";
+      };
+      document.getElementById("text-input").dispatchEvent(new ClipboardEvent("cut"));
+      return document.getElementById("status").textContent;
+    });
+    assert.equal(status, "could not store the text");
+  },
+
+  async "a Sync panel that opens by itself leaves the focus where it is"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    await page.setViewportSize({ width: 800, height: 800 });
+    await page.click("#sync-button");
+    assert.equal((await focused(page)).id, "close-sync", "opened by the user");
+    await page.keyboard.press("Escape");
+    await page.click("#t-text");
+    await page.click("#canvas", { position: { x: 300, y: 500 } });
+    await page.keyboard.type("ab");
+    assert.equal((await focused(page)).id, "text-input");
+    await page.evaluate(() => {
+      const viewer = window.oxnote.viewer();
+      viewer.paused = viewer.take_error = () => "stubbed";
+    });
+    await page.keyboard.type("c");
+    await page.waitForSelector("#sync:not([hidden])");
+    assert.equal((await focused(page)).id, "text-input");
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.setViewportSize({ width: 800, height: 800 });
+    await painted(page);
+    assert.equal((await focused(page)).id, "text-input", "nor does a smaller window take it");
+  },
+
+  async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.evaluate(() => document.getElementById("sync-button").classList.add("warn"));
+    assert.equal(await page.getByRole("button", { name: /^Sync: \S/ }).count(), 1);
+  },
+
+  async "a notebook opened while the drawer is closed starts at its top"(page) {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await show(page, [section("a"), ...pagesOf("a", 300)], { mark: 0 });
+    await page.click("#navigation");
+    const top = () => page.locator("#tree").evaluate((el) => el.scrollTop);
+    await page.locator("#tree").evaluate((el) => (el.scrollTop = 5000));
+    await painted(page);
+    await page.click("#navigation");
+    await show(page, [section("b"), ...pagesOf("b", 300)], { mark: 0 });
+    // a wider window shows the list without a move of the focus
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await painted(page);
+    assert.equal(await top(), 0);
+    assert.ok((await treeTexts(page)).includes("b1"));
+  },
+
+  async "rows are 26 px high with a mouse and 34 px with touch"(page) {
+    await show(page, [section("a"), ...pagesOf("a", 60)]);
+    const height = async () => (await page.locator("#tree .page").first().boundingBox()).height;
+    assert.equal(await height(), 26);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "pointer", value: "coarse" }] });
+    assert.ok(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), "touch is emulated");
+    await painted(page);
+    assert.equal(await height(), 34);
+    await page.locator("#tree").evaluate((el) => (el.scrollTop = 34 * 30));
+    await painted(page);
+    assert.ok((await treeTexts(page)).includes("a40"), "the rows in view follow the new height");
+  },
+
+  async "the tree leaves keys with Alt, Ctrl or Meta alone"(page) {
+    await show(page, [section("a"), ...pagesOf("a", 5)]);
+    await page.locator("#tree .heading").focus();
+    const taken = await page.evaluate(() => ["altKey", "ctrlKey", "metaKey"].filter((modifier) => {
+      const init = { key: "ArrowLeft", bubbles: true, cancelable: true, [modifier]: true };
+      return !document.activeElement.dispatchEvent(new KeyboardEvent("keydown", init));
+    }));
+    assert.deepEqual(taken, []);
+    assert.equal(await page.locator("#tree .page").count(), 5);
+  },
+};
+
+// runs `cases` a few at a time; CASE=text runs those whose name has it
+async function runCases(cases, tools) {
+  const runs = Object.entries(cases).filter(([name]) => name.includes(process.env.CASE ?? ""));
+  const next = async () => {
+    for (let run = runs.shift(); run; run = runs.shift()) {
+      const [name, body] = run;
+      const page = await tools.start();
+      page.setDefaultTimeout(10000);
+      const failed = await body(page, tools).then(() => null, (e) => e);
+      tools.check(!failed, failed ? `${name}: ${failed.message}` : name);
+      await page.close();
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+}
+
+module.exports = (tools) => runCases({ "themes, dock positions, access and keyboard": workspaceChecks, ...cases }, tools);
+Object.assign(module.exports, { focused, list, painted, runCases, treeTexts, ops });
+
+async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) {
+  await page.emulateMedia({ colorScheme: "dark" });
+  const box = () => page.locator("#canvas").boundingBox();
+  await page.evaluate(() => {
+    localStorage.setItem("oxnote-theme", "invalid");
+    localStorage.setItem("oxnote-dock", "floating");
+  });
+  const reload = async () => {
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    return page.evaluate(() => ({ ...document.documentElement.dataset }));
+  };
+  assert.deepEqual(await reload(), { theme: "dark", dock: "top" });
+  assert.equal(await page.getAttribute("#navigation", "aria-expanded"), "true");
+  await list(page, [
+    { id: 1, depth: 0, label: "Group", page: null, kind: "group" },
+    { id: 2, depth: 1, label: "Section", page: null },
+    { id: 3, depth: 2, label: "Parent", page: 0 },
+    { id: 4, depth: 3, label: "", page: 1 },
+    { id: 5, depth: 10, label: "Long title ".repeat(40), page: 2 },
+  ], { mark: 1 });
+  const selected = page.locator("#tree [aria-current]");
+  assert.equal(await selected.textContent(), "Untitled");
+  await page.click('[title="Subpages of Parent"]');
+  assert.equal(await selected.isVisible(), false);
+  assert.equal(await page.textContent("#identity"), "Untitled");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  assert.equal(await selected.getAttribute("data-page"), "2");
+  await page.click("#navigation");
+  const closed = await box();
+  await page.click("#navigation");
+  assert.ok((await box()).width < closed.width);
+  for (const width of [1280, 640, 360]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const theme of ["dark", "light"]) {
+      for (const dock of ["top", "left", "right"]) {
+        await page.click("#settings-button");
+        await page.click('[data-category="appearance"]');
+        await page.check('[value="' + theme + '"]');
+        await page.click('[data-category="writing"]');
+        await page.check('[value="' + dock + '"]');
+        await page.keyboard.press("Escape");
+        const before = await box();
+        const hand = await page.locator("#t-hand").boundingBox();
+        await page.click("#t-pen");
+        assert.deepEqual(await box(), before);
+        assert.deepEqual(await page.locator("#t-hand").boundingBox(), hand);
+        assert.equal(await page.locator(".sample").textContent(), "0.5 mm");
+        assert.equal(await page.evaluate(() => document.body.scrollWidth), width, dock);
+        await page.click("#t-hand");
+        assert.deepEqual(await box(), before);
+      }
+    }
+  }
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  await page.click("#t-pen");
+  await page.click("#next");
+  const strip = await page.locator("#strip").boundingBox();
+  const sample = await page.locator(".sample").boundingBox();
+  assert.ok(sample.x >= strip.x && sample.x + sample.width <= strip.x + strip.width);
+  await page.click("#settings-button");
+  await page.locator('[name="dock"]:checked').focus();
+  await page.keyboard.press("Control+,");
+  assert.ok(await page.isHidden("#settings"), "the settings shortcut closes from a native radio");
+  await page.keyboard.press("Control+,");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "settings-button");
+  assert.equal(await page.evaluate(() => document.body.scrollWidth), 360);
+  assert.deepEqual(await reload(), { theme: "light", dock: "right" });
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await open(page, "testdata/onenote-rs/New Section Group");
+  assert.ok(await page.textContent("#access") === "Read-only", "OneNote is labeled read-only");
+  assert.ok(await page.isVisible("#access") && await page.isHidden("#new-page"));
+  await pickFolder(page, notebook);
+  assert.ok(await page.textContent("#access") === "Folder", "folder writeback is shown");
+  assert.ok(await page.isHidden("#access"), "without a word beside the title");
+  await penStroke(page, 0.4, 0.3);
+  assert.ok(await page.isEnabled("#save"));
+  await page.click("#sync-button");
+  await page.keyboard.press("Control+s");
+  await page.evaluate(() => window.oxnote.saves());
+  const saved = await page.isDisabled("#save");
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.keyboard.press("Shift+Tab");
+  const contained = await page.evaluate(() => document.activeElement.id === "close-sync");
+  await page.keyboard.press("Escape");
+  const restored = await page.evaluate(() => document.activeElement.id === "sync-button");
+  if (await page.isHidden("#sync")) await page.click("#sync-button");
+  await page.click("#navigation");
+  const exclusive = await page.isHidden("#sync") && await page.isVisible("#tree");
+  await page.setViewportSize({ width: 1200, height: 800 });
+  const many = (count, name) => [{ id: "s", depth: 0, label: "Section", page: null },
+    ...Array.from({ length: count }, (_, page) => ({ id: page, depth: 1, label: `${name} ${page}`, page }))];
+  await list(page, many(5000, "Page"), { mark: 0 });
+  const bounded = await page.locator("#tree .page").count() < 100;
+  assert.deepEqual({ saved, contained, restored, exclusive, bounded },
+    { saved: true, contained: true, restored: true, exclusive: true, bounded: true });
+  await page.locator('#tree [data-page="5"]').click();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.equal(await selected.getAttribute("data-page"), "6");
+  await page.locator("#tree .heading").focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  assert.equal(await selected.getAttribute("data-page"), "4999");
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await page.locator("#tree .page").count(), 0);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("End");
+  assert.equal(await selected.getAttribute("data-page"), "4999");
+  await list(page, many(5001, "Updated"), { refresh: true, mark: 4999 });
+  assert.equal(await selected.textContent(), "Updated 4999");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.equal(await selected.getAttribute("data-page"), "5000");
+  assert.ok(await page.locator("#tree .page").count() < 100);
+  await open(page, notebook, false, "Copy.oxnote");
+  assert.ok(await page.textContent("#access") === "Temporary edits", "temporary edits are labeled");
+  assert.ok(await page.isVisible("#access"));
+  await penStroke(page, 0.4, 0.3);
+  const edits = () => page.evaluate(() => window.oxnote.viewer().changed_files());
+  const pending = await edits();
+  await page.click("#settings-button");
+  await page.click('[data-category="appearance"]');
+  await page.check('[value="dark"]');
+  await page.click('[data-category="writing"]');
+  await page.check('[value="left"]');
+  await page.keyboard.press("Escape");
+  assert.ok(pending.length && String(await edits()) === String(pending) && await page.isDisabled("#save"),
+    "changing appearance keeps the unsaved files in this tab");
+  await page.click("#sync-button");
+  await page.keyboard.press("Escape");
+  assert.ok(await page.evaluate(() => document.activeElement.id === "sync-button"),
+    "Escape returns focus to Sync");
+}

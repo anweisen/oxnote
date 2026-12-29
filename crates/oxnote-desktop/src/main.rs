@@ -6,6 +6,8 @@
 mod app;
 #[cfg_attr(not(gui), allow(dead_code))]
 mod clock;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod consent;
 // the app runs the commands; without a GUI only the protocol and the listener are built and tested
 #[cfg_attr(not(gui), allow(dead_code))]
 mod automation;

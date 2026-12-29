@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use oxnote_core::{
@@ -12,7 +13,8 @@ use oxnote_ink::{
 };
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{
-  KeyError, MemoryStorage, Op, PageBefore, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook,
+  FailedAppend, KeyError, MemoryStorage, Op, PageBefore, Storage, Store, StoreError, into_ops, key_between,
+  ops_for_notebook,
 };
 
 use crate::TEXT_COMMIT_MS;
@@ -20,8 +22,10 @@ use crate::change::{Change, Placed, compact, inverse};
 use crate::geom;
 use crate::hold::{Finished, InkGesture};
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
+use held::{Erased, Lifted, Tried, Work};
 
 mod batch;
+mod held;
 mod highlight;
 mod hits;
 mod lift;
@@ -29,9 +33,11 @@ mod news;
 mod pdf;
 mod raise;
 mod shown;
+mod tree;
 pub use batch::UndoBatch;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 pub use shown::{Context, ShownBlock};
+pub use tree::{TreeEdit, TreeFacts};
 
 /// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to
 /// fit.
@@ -65,6 +71,20 @@ pub enum EditorError {
   MissingAsset(AssetId),
   #[error("the PDF document changed since the replace was planned")]
   StalePlan,
+  #[error("this page, section or group does not exist any more")]
+  NoSuchEntry(uuid::Uuid),
+  #[error("a section or group needs a name")]
+  EmptyName,
+  #[error("this page cannot be indented: the page above it is not on its level")]
+  CannotIndent,
+  #[error("this page is on the top level already")]
+  CannotOutdent,
+  #[error("groups cannot be nested any deeper")]
+  TooDeep,
+  #[error("this was changed on another device: look at it again first")]
+  Changed,
+  #[error("something that was erased or moved is not stored: the log that has it is missing")]
+  NotStored,
 }
 
 /// What the pointer does. The eraser end of a pen always erases.
@@ -129,10 +149,36 @@ enum Source<S: Storage, C: Storage> {
 
 enum Gesture {
   Ink(Box<InkGesture>),
-  Erase(Point),
+  /// With where it is.
+  Erase {
+    last: Point,
+    erased: Erased,
+    tried: Option<Tried>,
+  },
   Lasso(Vec<Point>),
-  Drag { start: Point, offset: Point },
+  Drag {
+    start: Point,
+    offset: Point,
+    items: Vec<Item>,
+  },
 }
+
+/// Input that ended without being stored because another device deleted what it was for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
+  /// Text boxes with something typed that was not written.
+  pub texts: usize,
+  pub strokes: usize,
+}
+
+impl Dropped {
+  pub fn count(&self) -> usize {
+    self.texts + self.strokes
+  }
+}
+
+/// When a touch gesture last moved or lifted, and the selection before it.
+type Touch = (u32, Vec<Item>);
 
 /// A finished touch gesture a pen arriving may take back.
 struct PalmStep {
@@ -209,20 +255,35 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   now: i64,
   undo: Vec<Vec<Change>>,
   redo: Vec<Vec<Change>>,
-  /// Changes of the eraser gesture in progress, one undo step at pointer up.
-  pending: Vec<Change>,
   /// The gesture in progress comes from touch: when it last moved or lifted, and the selection before it.
-  touch: Option<(u32, Vec<Item>)>,
+  touch: Option<Touch>,
   /// Gestures that ended with a lift.
   lifts: u64,
+  /// See [`Editor::text_edits`].
+  text_edits: u64,
   /// Touch gestures since the last action of the user's own, newest last (see [`Editor::retract_touch`]), and the
   /// redo history the first recorded one cleared.
   palm: Vec<PalmStep>,
   palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
+  /// Pages the undo history may have steps of.
+  edited: HashSet<PageId>,
   cache: Option<PageCache>,
   hits: Option<hits::Hits>,
   gesture: Option<Gesture>,
+  /// Gestures that ended and are not stored yet, oldest first.
+  waiting: Vec<Lifted>,
+  /// They are being stored, one after the other.
+  settling: bool,
+  /// See [`Editor::take_dropped`].
+  dropped: Dropped,
+  /// Undo steps that the gesture being stored became.
+  made: usize,
+  /// The last edit that failed, if some of it may be in the log.
+  failed_edit: Option<Tried>,
+  /// Why the last gesture could not be stored, as the host was told: a refresh that fails for the same reason does not
+  /// tell it again.
+  told: Option<String>,
   /// Size of a screen pixel in page points, see [`Editor::set_zoom`].
   pixel: f32,
   /// See [`Editor::set_pen_pixel`].
@@ -259,6 +320,8 @@ struct FailedText {
   change: Change,
   /// Its [`Op::TextUpdate`]s.
   updates: Vec<Vec<u8>>,
+  /// How many operations it is; `None` if it failed before anything was written.
+  append: Option<(FailedAppend, usize)>,
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
@@ -276,15 +339,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       now: 0,
       undo: Vec::new(),
       redo: Vec::new(),
-      pending: Vec::new(),
       touch: None,
       lifts: 0,
+      text_edits: 0,
       palm: Vec::new(),
       palm_redo: None,
       ink_layers: HashMap::new(),
+      edited: HashSet::new(),
       cache: None,
       hits: None,
       gesture: None,
+      waiting: Vec::new(),
+      settling: false,
+      dropped: Dropped::default(),
+      made: 0,
+      failed_edit: None,
+      told: None,
       pixel: PT_PER_PX,
       pen_pixel: None,
       selection: Vec::new(),
@@ -326,9 +396,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Ends the session: pending text is written first.
+  /// Ends the session: typed text and a gesture in progress are stored first. Fails, with what is not stored lost, if
+  /// one of them cannot be: ask [`Editor::has_pending_input`] before.
   pub fn into_store(mut self) -> Result<Option<Store<S, C>>, EditorError> {
+    let lifted = self.pointer_up();
     self.text_blur()?;
+    lifted?;
+    self.settle_waiting()?;
+    if self.has_waiting() {
+      return Err(EditorError::NotStored);
+    }
     Ok(match self.source {
       Source::Store(s) => Some(*s),
       Source::ReadOnly { .. } => None,
@@ -514,17 +591,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn tick(&mut self, now_ms: i64) -> Result<(), EditorError> {
     self.now = now_ms;
     if let Some(t) = &self.text
-      && t.dirty
       && now_ms - t.last_edit >= TEXT_COMMIT_MS
     {
-      self.commit_text(false)?;
+      self.write_typed()?;
     }
     Ok(())
   }
 
   /// Whether text waits to be written, so the host should keep calling [`Editor::tick`].
   pub fn needs_tick(&self) -> bool {
-    self.text.as_ref().is_some_and(|t| t.dirty)
+    self.text.as_ref().is_some_and(|t| t.dirty) || self.text_left()
   }
 
   pub fn page_id(&self) -> Option<PageId> {
@@ -534,15 +610,24 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Switch to a page: text is written, a stroke in progress is stored where it was drawn, the selection and any other
   /// gesture are dropped, the delta asks for a reload.
   pub fn open_page(&mut self, page: PageId) -> Result<(), EditorError> {
-    if !self.meta().pages.contains_key(&page) {
-      return Err(EditorError::NoSuchPage(page));
-    }
-    self.text_blur()?;
+    let there = |ed: &Self| match ed.meta().pages.contains_key(&page) && !ed.deleted_above(page) {
+      true => Ok(()),
+      false => Err(EditorError::NoSuchPage(page)),
+    };
+    there(self)?;
     self.end_gesture()?;
+    self.text_blur()?;
+    // that can have read that another device deleted it
+    there(self)?;
     if let Source::Store(s) = &mut self.source {
       s.pin_page(Some(page))?;
     }
-    self.page = Some(page);
+    self.switch_to(Some(page));
+    Ok(())
+  }
+
+  fn switch_to(&mut self, page: Option<PageId>) {
+    self.page = page;
     self.forget_palm();
     self.selection.clear();
     self.invalidate(true);
@@ -553,7 +638,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.delta_added.clear();
     self.delta_added_slots.clear();
     self.delta_removed.clear();
-    Ok(())
   }
 
   /// The open page as it is now, including text typed but not yet written.
@@ -658,10 +742,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Leaving the text tool writes and closes the text box; leaving lasso ends any active selection drag.
+  /// Leaving the text tool writes and closes the text box; leaving lasso ends any active selection drag. The tool is
+  /// chosen also if this fails: then the text is not written yet, is kept and shown without a caret, and is written with
+  /// the next [`Editor::tick`], [`Editor::refresh`] or edit that can.
   pub fn set_tool(&mut self, tool: Tool) -> Result<(), EditorError> {
-    if tool != Tool::Text {
-      self.text_blur()?;
+    let left = match tool {
+      Tool::Text => Ok(()),
+      _ => self.leave_text(),
+    };
+    if let Err(e) = &left {
+      self.told = Some(cause(e));
     }
     if tool != Tool::Lasso {
       self.cancel_drag();
@@ -669,7 +759,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     // choosing a tool, also the one already set (the hand keeps the pen's tool), is the user's own action
     self.forget_palm();
     self.tool = tool;
-    Ok(())
+    left
   }
 
   pub fn style(&self, tool: InkTool) -> InkStyle {
@@ -741,9 +831,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Read what other devices wrote; returns the number of new operations, also of those the store read by itself since
   /// the last call. The page is reloaded or the changed blocks are, and a text box or selection whose block disappeared
-  /// is dropped. The open text box writes its pending edits first and then shows the merged text, so typing on never
+  /// is dropped. A page that the tree no longer shows is closed: none is open then, and what was not written yet on it is
+  /// dropped. The open text box writes its pending edits first and then shows the merged text, so typing on never
   /// overwrites what other devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they
-  /// stay in the box, on top of what others wrote, until a refresh ends the pause.
+  /// stay in the box, on top of what others wrote, until a refresh ends the pause. Gestures that could not be stored
+  /// ([`Editor::has_waiting`]) are tried again; why that fails is an error once, not with every refresh.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
     self.refresh_with(Store::refresh)
   }
@@ -756,14 +848,43 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   ) -> Result<usize, EditorError> {
     let unwritten = |ed: &Self| ed.text.as_ref().is_some_and(|t| t.stored && t.dirty);
     // twice: the first try may fail after it reached the log, which the second one notices
-    if unwritten(self) && self.commit_text(false).is_err() {
-      let _ = self.commit_text(false);
+    let waiting = self.waiting.len();
+    if unwritten(self) && self.write_typed().is_err() {
+      let _ = self.write_typed();
     }
     self.read_logs(read)?;
-    if unwritten(self) && self.store_writable() {
-      self.commit_text(false)?;
+    if self.store_writable() {
+      let mut written = self.settle_waiting();
+      if written.is_ok() && unwritten(self) {
+        written = self.write_typed();
+      }
+      if self.waiting.len() < waiting {
+        // the host shows the page again
+        self.news += 1;
+      }
+      if let Err(e) = written
+        && !(self.can_wait(&e) && self.is_told(&e))
+      {
+        self.told = Some(cause(&e));
+        return Err(e);
+      }
     }
+    self.forget_told();
     Ok(std::mem::take(&mut self.news))
+  }
+
+  /// What was typed or drawn and is gone since the last call, because another device deleted its text box or page before
+  /// it was stored. No call fails for it. An erase or a move ends with its target too and does not count: nothing of it
+  /// is missed. It happens whenever the folder is read, by [`Editor::refresh`] or by an edit, and is kept until asked.
+  pub fn take_dropped(&mut self) -> Dropped {
+    std::mem::take(&mut self.dropped)
+  }
+
+  /// The text box is gone, and what was typed with it unless that is `stored`.
+  pub(super) fn drop_text(&mut self, stored: bool) {
+    let text = self.text.take();
+    self.failed_text = None;
+    self.dropped.texts += usize::from(text.is_some_and(|t| t.dirty) && !stored);
   }
 
   fn read_logs<E: Into<EditorError>>(
@@ -776,23 +897,31 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
       let before = if n > 0 { s.page_before() } else { None };
       s.watch_page(None);
-      self.settle_failed_steps();
+      let settled = self.settle_failed_steps();
       self.take_in(n, before);
       read.map_err(Into::into)?;
+      settled?;
     }
     Ok(())
   }
 
-  /// Settles the store before an edit is worked out from what it holds, and takes in what that read.
+  /// Settles the store before an edit is worked out from what it holds, and stores what came before that edit.
   fn look(&mut self) -> Result<(), EditorError> {
+    self.read_ahead()?;
+    self.settle_waiting()
+  }
+
+  /// Settles the store and takes in what that read.
+  fn read_ahead(&mut self) -> Result<(), EditorError> {
     let Source::Store(s) = &mut self.source else {
       return Err(EditorError::ReadOnly);
     };
     let ready = s.prepare_edit();
     let n = s.take_news();
-    self.settle_failed_steps();
+    let settled = self.settle_failed_steps();
     self.take_in(n, None);
-    Ok(ready?)
+    ready?;
+    settled
   }
 
   /// The store read `n` operations: the page, the open text box and the selection follow, and the next
@@ -809,6 +938,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Some(changed) => self.delta.changed_blocks.extend(changed.blocks),
       None => self.delta.reload = true,
     }
+    self.leave_gone_pages();
     // while the box is being written, that merges it; if its page cannot be loaded, its next write does or fails
     if !self.writing_text {
       let _ = self.merge_text();
@@ -817,11 +947,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn store_writable(&self) -> bool {
-    self.store().is_some_and(Store::writable)
+    self.store().is_some_and(|s| s.pause_reason().is_none())
   }
 
   /// Brings the open text box up to what its block holds now: what was typed and not written yet goes on top.
   fn merge_text(&mut self) -> Result<(), EditorError> {
+    let typed_is_stored = self.typed_is_stored();
     self.settle_failed_text();
     let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source) else {
       return Ok(());
@@ -832,11 +963,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let Some(now) = s.text_base(id)? else {
       // not deleted: the log that created it is away, or this is an older copy of the folder
-      let lost = (t.dirty || s.has_unread_logs()) && !s.meta().deleted.contains(&id.0);
+      let lost = !s.meta().deleted.contains(&id.0);
       let stored = t.stored;
       // no longer text: a stale copy would overwrite the other device's content as a whole
       if self.any_block(id).is_some() || (stored && !lost) {
-        self.text = None;
+        self.drop_text(typed_is_stored);
+        self.text_waits_no_more();
         self.selection_rect = None;
         self.delta.changed_blocks.push(id);
       }
@@ -892,7 +1024,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.delta.changed_blocks.push(t.block);
     }
     self.delta.changed_blocks.push(id);
-    self.record(vec![change]);
+    self.record_text(change);
     let ink = self.page.is_some_and(|p| self.carry_ink(p, &[(id, false)]));
     self.invalidate(ink);
     self.bounds.remove(&id);
@@ -1063,21 +1195,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn remap_all(&mut self, map: &HashMap<BlockId, BlockId>) {
     self.selection_rect = None;
-    for c in self
-      .undo
-      .iter_mut()
-      .chain(&mut self.redo)
-      .flatten()
-      .chain(&mut self.pending)
-    {
-      c.remap(map);
-    }
+    let (waiting, moved) = Self::waiting_parts(&mut self.waiting);
+    let steps = self.undo.iter_mut().chain(&mut self.redo).flatten();
+    steps.chain(waiting).for_each(|c| c.remap(map));
     for b in self.ink_layers.values_mut() {
       if let Some(n) = map.get(b) {
         *b = *n;
       }
     }
-    for item in &mut self.selection {
+    for item in self.selection.iter_mut().chain(moved) {
       match item {
         Item::Block(b) | Item::Stroke(b, _) => {
           if let Some(n) = map.get(b) {
@@ -1096,15 +1222,25 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn record(&mut self, mut applied: Vec<Change>) {
-    // undo leaves a new layer there, empty: another device may have put other ink into it, which would go with it
-    let empty = |p: &Placed| matches!(&p.block.content, BlockContent::Ink(ink) if ink.strokes.is_empty());
-    applied.retain(|c| !matches!(c, Change::Block { from: None, to: Some(p), .. } if empty(p)));
+    self.without_new_layers(&mut applied);
     if !applied.is_empty() {
       compact(&mut applied);
+      self.edited.extend(self.page);
+      self.edited.extend(applied.iter().filter_map(|c| match c {
+        Change::Block { page, .. } => Some(*page),
+        _ => None,
+      }));
       self.undo.push(applied);
+      self.made += 1;
       self.redo.clear();
       self.forget_palm();
     }
+  }
+
+  /// Undo leaves a new layer there, empty: another device may have put other ink into it, which would go with it.
+  fn without_new_layers(&self, changes: &mut Vec<Change>) {
+    let empty = |p: &Placed| matches!(&p.block.content, BlockContent::Ink(ink) if ink.strokes.is_empty());
+    changes.retain(|c| !matches!(c, Change::Block { from: None, to: Some(p), .. } if empty(p)));
   }
 
   /// An action of the user's own (a mouse press, a touch mode change): touch strokes before it are no longer taken
@@ -1116,6 +1252,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn forget_palm(&mut self) {
     self.palm.clear();
     self.palm_redo = None;
+    self.waiting.iter_mut().for_each(|l| l.touch = None);
   }
 
   /// Takes back the touch gestures that lifted at or after `since_ms` (the clock of [`Sample::t_ms`]): a palm that drew
@@ -1123,15 +1260,30 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// redo history they cleared comes back. Gestures before an action of the user's own stay. A step whose removal
   /// fails stays on the undo history. Returns whether anything changed.
   pub fn retract_touch(&mut self, since_ms: f64) -> Result<bool, EditorError> {
-    let mut changed = false;
-    let mut selection = None;
+    let (waited, taken_back) = self.retract_waiting(since_ms);
+    let mut changed = waited.is_some();
+    let (waited_end, mut selection) = waited.unzip();
+    if self.palm.iter().any(|s| s.steps > 0 && f64::from(s.end) >= since_ms) {
+      // what else waits is no step of these; if it fails, so does what follows
+      let _ = self.look();
+    }
     while let Some(step) = self.palm.last()
       && f64::from(step.end) >= since_ms
     {
       while self.palm.last().is_some_and(|s| s.steps > 0)
         && let Some(group) = self.undo.last()
       {
-        match self.run(inverse(group), true) {
+        let back = inverse(group);
+        if self.back_is_away(&back) {
+          changed = true;
+          self.hold_back(back);
+          self.undo.pop();
+          if let Some(step) = self.palm.last_mut() {
+            step.steps -= 1;
+          }
+          continue;
+        }
+        match self.run(back, true) {
           Ok(applied) => changed |= !applied.is_empty(),
           // the step stays, and undoing it later skips what is gone because the write reached the log all the same; the
           // steps after it are taken back, their selection too
@@ -1149,7 +1301,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           step.steps -= 1;
         }
       }
-      selection = self.palm.pop().map(|s| s.selection);
+      if let Some(step) = self.palm.pop()
+        && waited_end.is_none_or(|end| step.end <= end)
+      {
+        selection = Some(step.selection);
+      }
     }
     if let Some(selection) = selection {
       changed |= selection != self.selection;
@@ -1169,6 +1325,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.prune_selection();
       self.trim()?;
     }
+    taken_back?;
     Ok(changed)
   }
 
@@ -1190,11 +1347,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   // ---- undo
 
   pub fn can_undo(&self) -> bool {
-    !self.undo.is_empty() || self.text.as_ref().is_some_and(|t| t.dirty)
+    !self.undo.is_empty() || self.undoes_waiting()
+  }
+
+  /// Whether what an undo takes back first is not stored yet: that needs no store, so it works while edits are paused.
+  pub fn undoes_waiting(&self) -> bool {
+    self.text.as_ref().is_some_and(|t| t.dirty) || self.newest_waiting().is_some()
   }
 
   pub fn can_redo(&self) -> bool {
-    !self.redo.is_empty()
+    !self.redo.is_empty() && self.newest_waiting().is_none()
   }
 
   /// Number of recorded steps currently on the undo stack (excluding any uncommitted open text box).
@@ -1225,7 +1387,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   // ---- pointer
 
-  /// Starts a gesture with the current tool (or the eraser for [`PointerKind::Eraser`]).
+  /// Starts a gesture with the current tool (or the eraser for [`PointerKind::Eraser`]). Fails, and nothing begins, if
+  /// a gesture before it still cannot be stored; text that cannot does not keep one from beginning, but another text
+  /// box. An eraser that is refused goes on ([`Editor::in_gesture`]).
   pub fn pointer_down(&mut self, kind: PointerKind, sample: Sample) -> Result<(), EditorError> {
     // still there: its lift got lost
     self.end_gesture()?;
@@ -1240,9 +1404,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     } else {
       self.tool
     };
-    if tool != Tool::Text {
-      self.text_blur()?;
+    if tool != Tool::Text
+      && let Err(e) = self.leave_text()
+      && !self.can_wait(&e)
+    {
+      return Err(e);
     }
+    // writing the text can have read that another device deleted it
+    self.page.ok_or(EditorError::NoPage)?;
     match tool {
       Tool::Pen | Tool::Pencil | Tool::Highlighter => {
         self.writable()?;
@@ -1255,7 +1424,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       Tool::Eraser => {
         self.writable()?;
-        self.gesture = Some(Gesture::Erase(p));
+        self.gesture = Some(Gesture::Erase {
+          last: p,
+          erased: Erased::default(),
+          tried: None,
+        });
         self.reach_hits(&[p, p], self.eraser_radius)?;
         self.erase(&[p, p])?;
       }
@@ -1264,6 +1437,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           self.gesture = Some(Gesture::Drag {
             start: p,
             offset: Point::ZERO,
+            items: self.selection.clone(),
           });
         } else {
           self.clear_selection();
@@ -1287,19 +1461,26 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     match &mut self.gesture {
       None => {}
       Some(Gesture::Ink(ink)) => ink.push(samples, self.pixel),
-      Some(Gesture::Erase(last)) => {
+      Some(Gesture::Erase { last, .. }) => {
         let samples = samples.iter().filter(|s| !s.predicted);
         let path: Vec<Point> = std::iter::once(*last)
           .chain(samples.map(|s| Point::new(s.x, s.y)))
           .collect();
         self.reach_hits(&path, self.eraser_radius)?;
+        let mut result = Ok(());
         for i in 1..path.len() {
-          self.gesture = Some(Gesture::Erase(path[i]));
-          self.erase(&path[i - 1..])?;
+          // it ends if the page is gone
+          let Some(Gesture::Erase { last, .. }) = &mut self.gesture else {
+            break;
+          };
+          *last = path[i];
+          // one that is refused does not end it: the first error tells
+          result = result.and(self.erase(&path[i - 1..]));
         }
+        return result;
       }
       Some(Gesture::Lasso(path)) => path.extend(samples.iter().filter(|s| !s.predicted).map(|s| Point::new(s.x, s.y))),
-      Some(Gesture::Drag { start, offset }) => {
+      Some(Gesture::Drag { start, offset, .. }) => {
         if let Some(s) = samples.iter().rev().find(|s| !s.predicted) {
           *offset = Point::new(s.x - start.x, s.y - start.y);
         }
@@ -1336,19 +1517,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// one undo away), closes the erase step, selects what the lasso holds, moves a dragged selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
     self.lifts += u64::from(self.gesture.is_some());
-    let Some((end, selection)) = self.touch.take() else {
-      return self.gesture_up();
+    let (work, tried) = match self.gesture.take() {
+      None if self.touch.is_none() => return Ok(()),
+      None => (Work::Nothing, None),
+      Some(Gesture::Ink(ink)) => match ink.finish(StrokeId::new()) {
+        Some(stroke) => (Work::Ink(stroke, None), None),
+        None => (Work::Nothing, None),
+      },
+      Some(Gesture::Erase { erased, tried, .. }) => (Work::Erase(erased), tried),
+      Some(Gesture::Lasso(path)) => (Work::Lasso(path), None),
+      Some(Gesture::Drag { offset, items, .. }) => (Work::Drag(offset, items), None),
     };
-    let (palm, palm_redo) = (std::mem::take(&mut self.palm), self.palm_redo.take());
-    let cleared = palm_redo.is_none().then(|| self.redo.clone());
-    let steps = self.undo.len();
-    let result = self.gesture_up();
-    if let Some(steps) = self.undo.len().checked_sub(steps) {
-      self.palm = palm;
-      self.palm.push(PalmStep { end, steps, selection });
-      self.palm_redo = if steps > 0 { palm_redo.or(cleared) } else { palm_redo };
-    }
-    result
+    self.lift(work, tried)
   }
 
   /// [`Editor::pointer_up`] for a pointer that lifted at `t_ms` (the clock of [`Sample::t_ms`]), which may be later
@@ -1364,38 +1544,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.pointer_up()
   }
 
-  fn gesture_up(&mut self) -> Result<(), EditorError> {
-    match self.gesture.take() {
-      None => Ok(()),
-      Some(Gesture::Ink(ink)) => match ink.finish(StrokeId::new()) {
-        Some(mut finished) => {
-          // judged by the drawn ink, also when it was held and is a straight line by now
-          if let Some(first) = finished.drawn.points.first()
-            && finished.drawn.tool == InkTool::Highlighter
-            && let Some((block, page)) = self.pdf_page_at(Point::new(first.x, first.y))?
-          {
-            // on a picture that lies on the page, its text is not what is marked
-            if !self.picture_above(block, Point::new(first.x, first.y))? {
-              let marks = self.text_marks(block, page, &finished)?;
-              if !marks.is_empty() {
-                finished.clean = marks;
-              }
-            }
-          }
-          self.add_finished(finished)
-        }
-        None => Ok(()),
-      },
-      Some(Gesture::Erase(_)) => {
-        let pending = std::mem::take(&mut self.pending);
-        self.record(pending);
-        Ok(())
-      }
-      Some(Gesture::Lasso(path)) => self.lasso(&path),
-      Some(Gesture::Drag { offset, .. }) => match offset == Point::ZERO {
-        true => Ok(()),
-        false => self.move_selection(offset.x, offset.y),
-      },
+  /// The strokes on PDF text that a highlighter stroke becomes, none if it stays as drawn.
+  fn marks_for(&mut self, finished: &Finished) -> Result<Vec<Stroke>, EditorError> {
+    // judged by the drawn ink, also when it was held and is a straight line by now
+    let Some(first) = finished.drawn.points.first() else {
+      return Ok(Vec::new());
+    };
+    let first = Point::new(first.x, first.y);
+    if finished.drawn.tool != InkTool::Highlighter {
+      return Ok(Vec::new());
+    }
+    match self.pdf_page_at(first)? {
+      // on a picture that lies on the page, its text is not what is marked
+      Some((block, page)) if !self.picture_above(block, first)? => self.text_marks(block, page, finished),
+      _ => Ok(Vec::new()),
     }
   }
 
@@ -1406,28 +1568,32 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Ends the gesture for something else than its lift: ink that shows is stored, the others are cancelled.
+  /// Ends the gesture for something else than its lift: ink that shows is stored, the others are cancelled. Fails if a
+  /// gesture before it still cannot be stored, but not if only text cannot.
   fn end_gesture(&mut self) -> Result<(), EditorError> {
     match self.gesture {
-      Some(Gesture::Ink(_)) => self.pointer_up(),
-      _ => self.pointer_cancel(),
+      Some(Gesture::Ink(_)) => self.pointer_up()?,
+      _ => self.pointer_cancel()?,
+    }
+    match self.settle_waiting() {
+      Err(e) if !self.gesture_refused() && self.can_wait(&e) => Ok(()),
+      settled => settled,
     }
   }
 
-  /// Drops the gesture without effect (what an eraser already removed stays removed, as one undo step).
+  /// Drops the gesture without effect (what an eraser went over is erased, as one undo step).
   pub fn pointer_cancel(&mut self) -> Result<(), EditorError> {
     self.touch = None;
-    if let Some(Gesture::Erase(_)) = self.gesture {
-      let pending = std::mem::take(&mut self.pending);
-      self.record(pending);
+    match self.gesture.take() {
+      Some(Gesture::Erase { erased, tried, .. }) => self.lift(Work::Erase(erased), tried),
+      _ => Ok(()),
     }
-    self.gesture = None;
-    Ok(())
   }
 
   /// Drops a touch gesture in progress as if it never happened (a palm or the first of two fingers,
   /// [`crate::route::Palm::cancel`]): what its eraser removed comes back without an undo step, the selection is as
-  /// before it and a text box with nothing in it closes. Other gestures cancel as with [`Editor::pointer_cancel`].
+  /// before it and a text box with nothing in it closes. While edits are paused, what it removed comes back after that.
+  /// Other gestures cancel as with [`Editor::pointer_cancel`].
   pub fn palm_cancel(&mut self) -> Result<(), EditorError> {
     if self.text.as_ref().is_some_and(|t| !t.stored && t.is_empty()) {
       self.text_blur()?;
@@ -1435,24 +1601,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let Some((_, selection)) = self.touch.take() else {
       return self.pointer_cancel();
     };
-    if let Some(Gesture::Erase(_)) = self.gesture.take() {
-      let pending = std::mem::take(&mut self.pending);
-      if let Err(e) = self.run(inverse(&pending), true) {
-        // what could not come back stays undoable
-        self.record(pending);
-        return Err(e);
-      }
-    }
+    let taken_back = match self.gesture.take() {
+      Some(Gesture::Erase { erased, tried, .. }) => self.take_back(Work::Erase(erased), tried),
+      _ => Ok(()),
+    };
     self.select(selection);
     self.selection_rect = None;
-    Ok(())
+    taken_back
   }
 
-  /// The stroke being drawn or the shape it snapped to, in page coordinates.
+  /// The stroke being drawn or the shape it snapped to, in page coordinates; after its lift, for as long as it waits to
+  /// be stored ([`Editor::has_waiting`]).
   pub fn wet(&self) -> Option<&WetStroke> {
     match &self.gesture {
       Some(Gesture::Ink(ink)) => Some(ink.wet()),
-      _ => None,
+      _ => self.waiting_wet(),
     }
   }
 
@@ -1480,7 +1643,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Whether an erase gesture is currently running.
   pub fn erasing(&self) -> bool {
-    matches!(self.gesture, Some(Gesture::Erase(_)))
+    matches!(self.gesture, Some(Gesture::Erase { .. }))
   }
 
   pub fn lasso_path(&self) -> Option<&[Point]> {
@@ -1490,24 +1653,40 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// How far the selection is being dragged (draw it moved by this; it is stored at pointer up).
+  /// How far the selection is being dragged (draw it moved by this; it is stored at pointer up, or later if it has to
+  /// wait: [`Editor::has_waiting`]).
   pub fn drag_offset(&self) -> Option<Point> {
     match &self.gesture {
       Some(Gesture::Drag { offset, .. }) => Some(*offset),
-      _ => None,
+      _ => self.waiting_drag(),
     }
   }
 
   /// Stores a finished stroke (page coordinates) in the page's ink layer, creating the layer on first use.
   pub fn add_stroke(&mut self, stroke: Stroke) -> Result<(), EditorError> {
-    self.add_finished(Finished {
+    self.add_finished(&Finished {
       drawn: stroke,
       clean: Vec::new(),
       path: Vec::new(),
+      layer: None,
     })
   }
 
-  fn add_finished(&mut self, stroke: Finished) -> Result<(), EditorError> {
+  /// Whether something would be lost if the editor were dropped now, which is how a host tells what is kept and tried
+  /// again from what is gone: after an error of a `pointer_` or `text_` call, [`Editor::palm_cancel`],
+  /// [`Editor::set_tool`], [`Editor::tick`] or [`Editor::refresh`] it is `true` if what they were about is kept. An edit
+  /// that fails in any other call is not done and not kept. It counts typed text that is not written, a stroke or drag in
+  /// progress, and gestures that are not stored ([`Editor::has_waiting`]).
+  pub fn has_pending_input(&self) -> bool {
+    let running = match &self.gesture {
+      Some(Gesture::Ink(_) | Gesture::Drag { .. }) => true,
+      Some(Gesture::Erase { erased, .. }) => !erased.missed.is_empty(),
+      Some(Gesture::Lasso(_)) | None => false,
+    };
+    running || self.needs_tick() || self.has_waiting()
+  }
+
+  fn add_finished(&mut self, stroke: &Finished) -> Result<(), EditorError> {
     self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     // a shape goes where the pen came down, like the ink it replaces
@@ -1521,14 +1700,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       |b| matches!(self.loaded(*b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))),
     );
     if let Some(id) = layer
-      && self.hidden_in(id, &stroke)?
+      && self.hidden_in(id, stroke)?
     {
       layer = None;
     }
     let (layer, last) = match layer {
       Some(id) => (id, self.last_stroke(id)),
       None => {
-        let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+        let block = self.layer_for(stroke);
         let id = block.id;
         changes.push(Change::Block {
           id,
@@ -1548,6 +1727,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       false => Point::ZERO,
     };
     self.commit_stroke(changes, layer, origin, last, stroke)
+  }
+
+  fn layer_for(&self, stroke: &Finished) -> Block {
+    let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+    let free = |id: &BlockId| self.any_block(*id).is_none() && !self.meta().deleted.contains(&id.0);
+    block.id = stroke.layer.filter(free).unwrap_or(block.id);
+    block
   }
 
   /// Whether a picture or PDF page above block `layer` would hide some of `stroke` (page coordinates) there, as drawn
@@ -1572,25 +1758,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
   /// if needed. Its clean strokes are written alone and get a second undo step, back to the ink as drawn: that has the
   /// id of the first one, and [`Editor::swap_in_batch`] keeps the two from ever being side by side.
+  /// [`Editor::add_finished`] has looked for all of this, a second look would only make the pen lift slower.
   fn commit_stroke(
     &mut self,
     mut changes: Vec<Change>,
     block: BlockId,
     origin: Point,
     anchor: Option<StrokeId>,
-    stroke: Finished,
+    stroke: &Finished,
   ) -> Result<(), EditorError> {
-    let local = |mut s: Stroke| {
-      s.points.translate(-origin.x, -origin.y);
-      s.canonicalize();
-      s
+    let stored = match stroke.clean.is_empty() {
+      true => std::slice::from_ref(&stroke.drawn),
+      false => &stroke.clean,
     };
-    let id = stroke.drawn.id;
-    let (stored, drawn) = match stroke.clean.is_empty() {
-      true => (vec![stroke.drawn], None),
-      false => (stroke.clean, Some(local(stroke.drawn))),
-    };
-    let count = stored.len();
     let mut after = anchor;
     for s in stored {
       let id = s.id;
@@ -1598,14 +1778,28 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         block,
         id,
         from: None,
-        to: Some(local(s)),
+        to: Some(local(s.clone(), origin)),
         anchor: after,
       });
       after = Some(id);
     }
-    self.commit(changes)?;
-    if let Some(drawn) = drawn
-      && let Some(step) = self.undo.last_mut()
+    let applied = self.run_looked(changes, false, self.reads)?;
+    self.record_stroke(applied, stroke)
+  }
+
+  /// `applied`: what [`Editor::commit_stroke`] did for `stroke`.
+  fn record_stroke(&mut self, applied: Vec<Change>, stroke: &Finished) -> Result<(), EditorError> {
+    let place = applied.iter().find_map(|c| match c {
+      Change::Stroke { block, anchor, .. } => Some((*block, *anchor)),
+      _ => None,
+    });
+    self.record(applied);
+    let (Some((block, anchor)), count @ 1..) = (place, stroke.clean.len()) else {
+      return Ok(());
+    };
+    let drawn = local(stroke.drawn.clone(), self.origin(block)?);
+    let id = drawn.id;
+    if let Some(step) = self.undo.last_mut()
       && let Some(first) = step.len().checked_sub(count)
     {
       let mut clean = step.split_off(first);
@@ -1620,6 +1814,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         });
       }
       self.undo.push(vec![Change::Swap(clean)]);
+      self.made += 1;
     }
     Ok(())
   }
@@ -1634,15 +1829,37 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if hits.is_empty() {
       return Ok(());
     }
-    let changes = self.removals(&hits)?;
-    let applied = self.run(changes, false)?;
-    self.pending.extend(applied);
-    Ok(())
+    if let Some(Gesture::Erase { erased, .. }) = &mut self.gesture
+      && !erased.missed.is_empty()
+    {
+      erased.missed.extend(hits);
+      return Ok(());
+    }
+    self.failed_edit = None;
+    let applied = self.removals(&hits).and_then(|changes| self.run(changes, false));
+    let waits = applied.as_ref().is_err_and(|e| self.can_wait(e));
+    if let Some(Gesture::Erase { erased, tried, .. }) = &mut self.gesture {
+      match &applied {
+        Ok(_) => {}
+        Err(_) if waits => {
+          erased.missed.extend(hits);
+          *tried = self.failed_edit.take();
+          self.told = applied.as_ref().err().map(cause);
+        }
+        Err(_) => {}
+      }
+      erased.done.extend(applied?);
+      return Ok(());
+    }
+    applied.map(drop)
   }
 
   /// Removal changes for `strokes`, per block in list order, each anchored to its nearest neighbour that stays. Blocks
   /// of pages not in memory are read from the store.
-  fn removals(&self, strokes: &[(BlockId, StrokeId)]) -> Result<Vec<Change>, EditorError> {
+  fn removals<'a>(
+    &self,
+    strokes: impl IntoIterator<Item = &'a (BlockId, StrokeId)>,
+  ) -> Result<Vec<Change>, EditorError> {
     let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
     for (b, s) in strokes {
       by_block.entry(*b).or_default().insert(*s);
@@ -1690,14 +1907,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     self.selection = items
-      .into_iter()
+      .iter()
+      .copied()
       .filter(|i| match *i {
         Item::Block(b) => self.loaded(b).is_some_and(|s| Some(s.page) == self.page),
         Item::Stroke(b, s) => self.stroke_of(b, s).is_some(),
       })
       .collect();
-    if self.selection.len() != before {
-      self.cancel_drag();
+    if self.selection.len() != before && matches!(self.gesture, Some(Gesture::Drag { .. })) {
+      let kept: HashSet<Item> = self.selection.iter().copied().collect();
+      // what is only away for the moment is moved when it is back
+      if items.iter().any(|i| !kept.contains(i) && !self.is_away(*i)) {
+        self.cancel_drag();
+      }
     }
   }
 
@@ -1973,6 +2195,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let mut blocks: HashSet<_> = selected.iter().chain(&annotations).copied().collect();
     strokes.retain(|(b, _)| !blocks.contains(b));
     let mut changes = self.removals(&strokes)?;
+    let selection = self.selection.clone();
     self.clear_selection();
     for b in annotations.into_iter().chain(selected) {
       if blocks.remove(&b)
@@ -1986,7 +2209,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         });
       }
     }
-    self.commit(changes)
+    self.commit(changes).inspect_err(|_| self.select(selection))
   }
 
   // ---- images
@@ -2004,9 +2227,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   ) -> Result<BlockId, EditorError> {
     self.writable()?;
     self.cancel_drag();
-    let page = self.page.ok_or(EditorError::NoPage)?;
+    let open = Some(self.page.ok_or(EditorError::NoPage)?);
     self.text_blur()?;
     self.look()?;
+    let page = self.still_open(open)?.ok_or(EditorError::NoPage)?;
     let Source::Store(store) = &mut self.source else {
       return Err(EditorError::ReadOnly);
     };
@@ -2055,10 +2279,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// box at `p` (written to the store with its first pause in typing; an empty new box is never written).
   pub fn text_click(&mut self, p: Point) -> Result<(), EditorError> {
     self.writable()?;
+    if self.gesture.is_some() {
+      // text the user left is not written before it ends
+      self.end_gesture()?;
+    }
     let page = self.page.ok_or(EditorError::NoPage)?;
     if let Some(id) = self.text.as_ref().map(|t| t.block)
       && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p))
     {
+      self.text_waits_no_more();
       return Ok(());
     }
     self.text_blur()?;
@@ -2096,9 +2325,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
+  /// The text box that takes what is typed.
+  fn typing(&self) -> Option<&TextBox> {
+    self.text.as_ref().filter(|_| !self.text_left())
+  }
+
   /// Caret, selection and typing style of the open text box.
   pub fn text_caret(&self) -> Option<TextCaret> {
-    self.text.as_ref().map(|t| TextCaret {
+    self.typing().map(|t| TextCaret {
       block: t.block,
       caret: t.caret,
       anchor: t.anchor,
@@ -2106,10 +2340,28 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     })
   }
 
+  /// Another number once the open text box is another one, or its text or selection is: for a host that asks somebody
+  /// (the clipboard) before it goes on with an edit.
+  pub fn text_revision(&self) -> Option<u64> {
+    let t = self.typing()?;
+    let mut hash = DefaultHasher::new();
+    format!("{:?}", (t.block, &t.caret, &t.anchor, &t.content)).hash(&mut hash);
+    Some(hash.finish())
+  }
+
+  /// How many changes to text were accepted: typing, deleting, cutting, pasting, styles. It only grows, whatever becomes
+  /// of the text box, so a host that asked whether unsaved work may be lost sees by it that some was added since.
+  /// Moving the caret and undo do not count.
+  pub fn text_edits(&self) -> u64 {
+    self.text_edits
+  }
+
   fn edit_text(&mut self, f: impl FnOnce(&mut TextBox)) -> Result<(), EditorError> {
     let now = self.now;
+    self.typing().ok_or(EditorError::NoText)?;
     let t = self.text.as_mut().ok_or(EditorError::NoText)?;
     f(t);
+    self.text_edits += 1;
     let first = t.stored && !t.dirty;
     t.dirty = true;
     t.last_edit = now;
@@ -2122,8 +2374,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn with_text<R>(&mut self, f: impl FnOnce(&mut TextBox) -> R) -> Result<R, EditorError> {
-    let t = self.text.as_mut().ok_or(EditorError::NoText)?;
-    Ok(f(t))
+    self.typing().ok_or(EditorError::NoText)?;
+    Ok(f(self.text.as_mut().ok_or(EditorError::NoText)?))
   }
 
   /// Typed or IME-committed text; `\n` starts a new paragraph.
@@ -2155,7 +2407,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// The selected text, paragraphs separated by `\n`.
   pub fn text_copy(&self) -> Option<String> {
-    self.text.as_ref()?.selected_text()
+    self.typing()?.selected_text()
   }
 
   pub fn text_cut(&mut self) -> Result<Option<String>, EditorError> {
@@ -2180,9 +2432,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.edit_text(|t| t.toggle(|s: &TextStyle| s.italic, |s, v| s.italic = v))
   }
 
-  /// The text box loses focus: pending edits are written; a box left empty is deleted.
+  /// The text box loses focus: pending edits are written; a box left empty is deleted. If that fails, it stays open.
   pub fn text_blur(&mut self) -> Result<(), EditorError> {
-    self.commit_text(true)
+    match self.text_left() {
+      true => self.settle_waiting(),
+      false => self.commit_text(true),
+    }
+  }
+
+  /// Writes what was typed. The box stays open unless the user left it.
+  fn write_typed(&mut self) -> Result<(), EditorError> {
+    match self.text_left() {
+      true => self.settle_waiting(),
+      false => self.commit_text(false),
+    }
   }
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
@@ -2194,6 +2457,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.delta.changed_blocks.push(t.block);
       self.selection_rect = None;
     }
+    self.forget_told();
     Ok(())
   }
 
@@ -2205,7 +2469,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .as_ref()
         .is_some_and(|t| t.stored && ed.any_block(t.block).is_none())
     };
-    if missing(self) && self.store().is_some_and(Store::has_unread_logs) {
+    if missing(self) {
       // what created it may only be away for the moment
       if !closing {
         return Ok(());
@@ -2320,6 +2584,39 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       state: Box::new(State::from_ops(into_ops(notebook))),
       notebook: id,
     })
+  }
+}
+
+/// Why something was not stored: without the file, which another try may change.
+fn cause(e: &EditorError) -> String {
+  match e {
+    EditorError::Store(StoreError::Io { source, .. }) => source.to_string(),
+    e => e.to_string(),
+  }
+}
+
+/// `stroke` in the coordinates of a block at `origin`.
+fn local(mut stroke: Stroke, origin: Point) -> Stroke {
+  stroke.points.translate(-origin.x, -origin.y);
+  stroke.canonicalize();
+  stroke
+}
+
+/// What shows of a finished stroke: the shape it snapped to, or the ink as drawn if it became several.
+fn wet_of(finished: &Finished, style: InkStyle) -> WetStroke {
+  let shown = match &finished.clean[..] {
+    [shape] => shape,
+    _ => &finished.drawn,
+  };
+  let points: Vec<_> = shown.points.iter().collect();
+  WetStroke {
+    style: InkStyle {
+      width: shown.width,
+      color: shown.color,
+      ..style
+    },
+    committed: points.len(),
+    points,
   }
 }
 

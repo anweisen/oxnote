@@ -86,6 +86,9 @@ pub trait Host {
   fn step_touchpad(&mut self) -> bool {
     false
   }
+  /// Pretends that such a gesture goes on.
+  #[cfg(gui_test)]
+  fn set_touchpad(&mut self, _more: bool) {}
   /// The last paint could not show its frame yet: paint again with the next one.
   fn owes_frame(&self) -> bool {
     false

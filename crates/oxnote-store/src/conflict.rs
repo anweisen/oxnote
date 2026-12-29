@@ -1423,7 +1423,8 @@ impl ConflictTracker {
           }
         }
       }
-      Op::AddAsset { .. } | Op::PutDocument { .. } => {}
+      // of `TreeEdits` each edit is observed
+      Op::AddAsset { .. } | Op::PutDocument { .. } | Op::TreeEdits { .. } => {}
     }
   }
 
@@ -2493,8 +2494,13 @@ mod tests {
         frontier
       });
       let kind = if step < 3 { [2, 5, 9][step] } else { r.below(40) };
-      let (op, stamp) = random_op(&mut r, kind, of, &mut texts);
-      let what = format!("seed {seed}, step {step}: {key:?} {op:?} {stamp:?}");
+      let mut ops = vec![random_op(&mut r, kind, of, &mut texts)];
+      // edits of an `Op::TreeEdits` share their key
+      while matches!(kind, 1..=8 | 14..=17) && r.one_in(3) {
+        let kind = [1, 2, 3, 4, 5, 7, 14][r.below(7)];
+        ops.push(random_op(&mut r, kind, of, &mut texts));
+      }
+      let what = format!("seed {seed}, step {step}: {key:?} {ops:?}");
       let (skipped, finish, restart) = (r.one_in(25), !batches || r.one_in(6), r.one_in(30));
       for (t, state) in &mut both {
         if clash && seen.is_some() {
@@ -2504,9 +2510,11 @@ mod tests {
           t.note_seen(key, seen.as_ref());
           continue;
         }
-        t.observe(key, seen.as_ref(), (&op, stamp), state);
-        state.apply(op.clone(), stamp);
-        t.applied(&state.meta);
+        for (op, stamp) in &ops {
+          t.observe(key, seen.as_ref(), (op, *stamp), state);
+          state.apply(op.clone(), *stamp);
+          t.applied(&state.meta);
+        }
         if finish {
           t.finish(state);
         }

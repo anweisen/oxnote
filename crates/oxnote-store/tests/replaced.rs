@@ -330,10 +330,15 @@ fn a_refresh_with_checks_apart_reads_only_what_is_new() {
     start.no_versions = no_versions;
     let mut store = open(start, device(1));
     store.set_checks_apart(true);
+    // without versions nothing else tells whether the folder still has this format
+    let header = match no_versions {
+      true => store.storage().len("oxnote.json").unwrap().unwrap(),
+      false => 0,
+    };
     let refresh = |store: &mut Reader| {
       store.storage_mut().read.set(0);
       store.refresh().unwrap();
-      store.storage().read.get()
+      store.storage().read.get() - header
     };
     for title in ["mine", "more"] {
       own_page(&mut store, title).unwrap();

@@ -21,6 +21,8 @@ pub struct ReadbackHost {
   /// `OXNOTE_PEN_INPUT=1`: automation pens and fingers come in like those of the Windows child window, for tests.
   pen: Option<Rc<PenInput>>,
   hover: Rc<Hover>,
+  #[cfg(gui_test)]
+  touchpad: bool,
 }
 
 impl Default for ReadbackHost {
@@ -32,6 +34,8 @@ impl Default for ReadbackHost {
       size: (0, 0),
       pen: pen.then(Rc::default),
       hover: Rc::default(),
+      #[cfg(gui_test)]
+      touchpad: false,
     }
   }
 }
@@ -49,6 +53,16 @@ impl ReadbackHost {
 impl Host for ReadbackHost {
   fn name(&self) -> &'static str {
     "readback"
+  }
+
+  #[cfg(gui_test)]
+  fn step_touchpad(&mut self) -> bool {
+    self.touchpad
+  }
+
+  #[cfg(gui_test)]
+  fn set_touchpad(&mut self, more: bool) {
+    self.touchpad = more;
   }
 
   fn preparer(&mut self, _: &mut Window) -> PagePreparer {

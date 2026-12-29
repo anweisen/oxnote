@@ -85,7 +85,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>, made: &mut Vec<BlockId
   } else {
     None
   };
-  match rng.below(17) {
+  match rng.below(18) {
     0 => Op::SetNotebook {
       name: Some(name),
       color: rng.chance(50).then(|| Some(Color::rgb(n as u8, 0, 0))),
@@ -231,11 +231,32 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>, made: &mut Vec<BlockId
         },
       }
     }
+    17 => {
+      let edits = (0..12).map(|_| random_op(rng, store, made));
+      let edits = edits.filter(edits_the_tree).collect();
+      Op::together(edits).unwrap_or(Op::SetNotebook {
+        name: None,
+        color: None,
+      })
+    }
     _ => Op::SetNotebook {
       name: Some(name),
       color: None,
     },
   }
+}
+
+fn edits_the_tree(op: &Op) -> bool {
+  matches!(
+    op,
+    Op::CreateGroup { .. }
+      | Op::CreateSection { .. }
+      | Op::UpdateEntry { .. }
+      | Op::DeleteEntry { .. }
+      | Op::CreatePage { .. }
+      | Op::UpdatePage { .. }
+      | Op::DeletePage { .. }
+  )
 }
 
 /// Copy a random part of what `from` has: some files not at all, some only up to a random byte (torn tail).

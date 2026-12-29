@@ -253,7 +253,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     &mut self,
     target: BlockId,
     page_ref: PdfPageRef,
-    stroke: Finished,
+    stroke: &Finished,
   ) -> Result<(), EditorError> {
     let page = self.page.ok_or(EditorError::NoPage)?;
     let order = self.cache()?.order.clone();
@@ -264,14 +264,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let anchor = printout_anchor(first, target, page_ref);
     let top = self.read_page(page)?.and_then(|data| layers_in(&data, anchor).pop());
     let layer = match top {
-      Some(id) if !self.hidden_in(id, &stroke)? => Some(id),
+      Some(id) if !self.hidden_in(id, stroke)? => Some(id),
       _ => None,
     };
     let mut changes = Vec::new();
     let (layer, last, origin) = match layer {
       Some(id) => (id, self.last_stroke(id), self.origin(id)?),
       None => {
-        let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+        let mut block = self.layer_for(stroke);
         block.anchor = Some(anchor);
         let id = block.id;
         changes.push(Change::Block {
@@ -322,9 +322,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// (with its text, for search) stacked from `at` downwards. One undo step.
   pub fn insert_pdf(&mut self, bytes: &[u8], at: Point, options: PdfInsert) -> Result<PdfInserted, EditorError> {
     self.writable()?;
-    let page = self.page.ok_or(EditorError::NoPage)?;
+    let open = Some(self.page.ok_or(EditorError::NoPage)?);
     self.text_blur()?;
     self.look()?;
+    let page = self.still_open(open)?.ok_or(EditorError::NoPage)?;
     let file = oxnote_pdf::open(bytes.to_vec()).map_err(pdf_err)?;
     let count = file.page_count();
     let range = options.pages.clone().unwrap_or(0..count);
@@ -420,8 +421,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn apply_replace(&mut self, plan: &PdfReplacePlan, insert_new: bool) -> Result<(), EditorError> {
     self.writable()?;
     self.cancel_drag();
+    let open = self.page;
     self.text_blur()?;
     self.look()?;
+    self.still_open(open)?;
     if self.document(plan.document) != Some(&plan.base) {
       return Err(EditorError::StalePlan);
     }
@@ -455,8 +458,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn delete_pdf_pages(&mut self, document: DocumentId, pages: Range<u32>) -> Result<(), EditorError> {
     self.writable()?;
     self.cancel_drag();
+    let open = self.page;
     self.text_blur()?;
     self.look()?;
+    self.still_open(open)?;
     let base = self
       .document(document)
       .cloned()

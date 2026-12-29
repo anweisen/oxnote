@@ -6,8 +6,8 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use oxnote_core::{BlockId, Notebook, Point};
-use oxnote_editor::{Editor, Motion, PdfInsert, TextPos, Tool};
+use oxnote_core::{BlockContent, BlockId, Notebook, Point};
+use oxnote_editor::{Editor, Motion, PdfInsert, PointerKind, Sample, TextPos, Tool};
 use oxnote_pdf::testpdf;
 use oxnote_store::local::LocalInstallation;
 use oxnote_store::{Installation, MemoryInstallation, MemoryStorage, Op, Store};
@@ -309,7 +309,7 @@ fn a_failed_undo_past_seg_offset_does_not_count() {
   // Now append our undo line to the copy AFTER refresh, without refreshing again.
   folder(&mut mine2).files.put(&copy, ours);
   assert_eq!(
-    mine2.store().unwrap().arrived(&failed, 1),
+    mine2.store().unwrap().arrived(&failed, 1).unwrap(),
     0,
     "bytes appended past seg.offset after refresh must not count as applied"
   );
@@ -432,7 +432,7 @@ fn a_box_lost_with_an_older_folder_is_written_as_a_new_one() {
   mine.text_move(Motion::End, false).unwrap();
   mine.text_insert(" typed").unwrap();
   let before: Vec<BlockId> = mine.text_caret().iter().map(|c| c.block).collect();
-  folder(&mut mine).files = old;
+  folder(&mut mine).files = old.into();
   mine.refresh().unwrap();
   mine.text_blur().unwrap();
   assert_eq!(read_elsewhere(&mine), ["mine typed", "shared"]);
@@ -458,9 +458,9 @@ fn text_still_open_is_not_doubled_when_the_lost_log_returns() {
     let mut mine = open(old.clone(), me);
     type_at_end(&mut mine, " one");
     mine.tick(60_000).unwrap();
-    let newer = mine.store().unwrap().storage().files.files()[&own_log()].clone();
+    let newer = files(&mine).files()[&own_log()].clone();
     mine.text_insert(" two").unwrap();
-    folder(&mut mine).files = old.clone();
+    folder(&mut mine).files = old.clone().into();
     if merged {
       let mut b = open(old, MemoryInstallation::new(device(2)));
       write_in_front(&mut b, "B: ");
@@ -490,7 +490,7 @@ fn an_open_box_stays_while_the_log_that_created_it_is_away() {
   type_at_end(&mut mine, " one");
   mine.tick(60_000).unwrap();
   mine.text_insert(" two").unwrap();
-  folder(&mut mine).files = start;
+  folder(&mut mine).files = start.into();
   folder(&mut mine).away = Some(format!("log/{}", device(1)));
   mine.tick(120_000).unwrap();
   assert_ne!(mine.store().unwrap().device(), device(2));
@@ -569,4 +569,101 @@ fn a_pdf_is_not_written_into_the_log_of_a_clone() {
   let theirs = |ed: &Ed| files(ed).files()[&own_log()].clone();
   assert_eq!(theirs(&ed), theirs(&clone));
   assert_eq!(texts(&ed.notebook()), ["shared theirs"]);
+}
+
+fn draw_until_lift(ed: &mut Ed, y: f32) {
+  let at = |i: u32| Sample::with_pressure(100.0 + i as f32 * 5.0, y, 0.5, i);
+  ed.pointer_down(PointerKind::Pen, at(0)).unwrap();
+  ed.pointer_move(&(1..12).map(at).collect::<Vec<_>>()).unwrap();
+}
+
+/// The strokes of the page by the height they were drawn at.
+fn heights(notebook: &Notebook) -> Vec<i32> {
+  let pages = notebook.entries.iter().flat_map(|e| match e {
+    oxnote_core::SectionEntry::Section(s) => s.pages.iter(),
+    _ => [].iter(),
+  });
+  let mut heights = Vec::new();
+  for b in pages.flat_map(|p| &p.blocks) {
+    if let BlockContent::Ink(ink) = &b.content {
+      heights.extend(
+        ink
+          .strokes
+          .iter()
+          .map(|s| (s.points.first().unwrap().y + b.position.y).round() as i32),
+      );
+    }
+  }
+  heights.sort_unstable();
+  heights
+}
+
+/// Between the pen going down and its lift the log of this device gets longer by what a clone wrote, and nothing but
+/// the lift itself looks: it writes under a new id, over nothing, and on what the clone left there.
+#[test]
+fn a_lift_notices_what_a_clone_wrote_during_the_stroke() {
+  type Act = fn(&mut Ed);
+  let draws: Act = |clone| {
+    draw_until_lift(clone, 200.0);
+    clone.pointer_up().unwrap();
+  };
+  let deletes_the_layer: Act = |clone| {
+    let blocks = clone.page().unwrap().blocks;
+    let ink = blocks.iter().find(|b| matches!(b.content, BlockContent::Ink(_)));
+    let id = ink.unwrap().id;
+    clone
+      .store_mut()
+      .unwrap()
+      .apply(vec![Op::DeleteBlock { id }], 0)
+      .unwrap();
+  };
+  let deletes_the_page: Act = |clone| {
+    let op = Op::DeletePage { id: PAGE };
+    clone.store_mut().unwrap().apply(vec![op], 0).unwrap();
+  };
+  let cases: [(Act, &[i32]); 3] = [
+    (draws, &[100, 200, 300]),
+    (deletes_the_layer, &[300]),
+    (deletes_the_page, &[]),
+  ];
+  for (i, (act, expected)) in cases.into_iter().enumerate() {
+    let me = MemoryInstallation::new(device(1));
+    let mut mine = open(written(me.clone()), me.clone());
+    mine.set_tool(Tool::Pen).unwrap();
+    draw_until_lift(&mut mine, 100.0);
+    mine.pointer_up().unwrap();
+    let mut clone = open(files(&mine), copy_of(&me));
+    clone.set_tool(Tool::Pen).unwrap();
+    act(&mut clone);
+
+    draw_until_lift(&mut mine, 300.0);
+    deliver(&clone, device(1), &mut mine);
+    let theirs = files(&clone).files().clone();
+    assert_eq!(mine.store().unwrap().device(), device(1), "{i}: not noticed yet");
+    mine.pointer_up().unwrap();
+    let lost = usize::from(expected.is_empty());
+    assert_eq!(mine.take_dropped().strokes, lost, "{i}: told if the page is gone");
+    assert_ne!(mine.store().unwrap().device(), device(1), "{i}");
+    let own = format!("log/{}/", device(1));
+    for (path, data) in theirs.iter().filter(|(p, _)| p.starts_with(&own)) {
+      assert_eq!(&files(&mine).files()[path], data, "{i}: {path} is the clone's");
+    }
+    let elsewhere: Store<MemoryStorage> = Store::open(files(&mine), device(99)).unwrap();
+    assert_eq!(heights(&elsewhere.notebook()), expected, "{i}");
+    assert_eq!(heights(&mine.store().unwrap().notebook()), expected, "{i}");
+  }
+}
+
+/// Each look at the folder costs time at the pen lift: one at the log, one at the header, then the append.
+#[test]
+fn a_lift_looks_at_the_log_once() {
+  let me = MemoryInstallation::new(device(1));
+  let mut ed = open(written(me.clone()), me);
+  ed.set_tool(Tool::Pen).unwrap();
+  draw_until_lift(&mut ed, 100.0);
+  ed.pointer_up().unwrap();
+  draw_until_lift(&mut ed, 200.0);
+  folder(&mut ed).fail_in.set(1000);
+  ed.pointer_up().unwrap();
+  assert_eq!(1000 - folder(&mut ed).fail_in.get(), 3);
 }

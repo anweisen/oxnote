@@ -8,24 +8,56 @@ use std::thread::JoinHandle;
 use oxnote_editor::Settings;
 use oxnote_store::{FsStorage, Storage};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dock {
+  Left,
+  Right,
+  #[default]
+  #[serde(other)]
+  Top,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+  pub light: bool,
+  pub dock: Dock,
+}
+
 /// Without a path (no config directory) the settings last until the app closes.
 pub struct SettingsFile {
+  pub appearance: Appearance,
   path: Option<PathBuf>,
   writer: Option<(Sender<String>, JoinHandle<()>)>,
 }
 
 impl SettingsFile {
   pub fn new(path: Option<PathBuf>) -> Self {
-    Self { path, writer: None }
+    Self {
+      path,
+      writer: None,
+      appearance: Appearance::default(),
+    }
   }
 
   /// The stored settings; what cannot be read is logged and gets the defaults.
-  pub fn load(&self) -> Settings {
+  pub fn load(&mut self) -> Settings {
     let Some(path) = &self.path else {
       return Settings::default();
     };
     match std::fs::read(path) {
-      Ok(bytes) => Settings::parse(&String::from_utf8_lossy(&bytes)),
+      Ok(bytes) => {
+        #[derive(Default, serde::Deserialize)]
+        struct Preferences {
+          #[serde(default)]
+          appearance: Appearance,
+        }
+        self.appearance = serde_json::from_slice::<Preferences>(&bytes)
+          .unwrap_or_default()
+          .appearance;
+        Settings::parse(&String::from_utf8_lossy(&bytes))
+      }
       Err(e) => {
         if e.kind() != ErrorKind::NotFound {
           eprintln!("settings not read, using the defaults: {}: {e}", path.display());
@@ -43,7 +75,17 @@ impl SettingsFile {
       let path = path.clone();
       (tx, std::thread::spawn(move || write_all(&path, &rx)))
     });
-    let _ = tx.send(settings.to_json());
+    #[derive(serde::Serialize)]
+    struct Preferences<'a> {
+      #[serde(flatten)]
+      settings: &'a Settings,
+      appearance: Appearance,
+    }
+    let data = Preferences {
+      settings,
+      appearance: self.appearance,
+    };
+    let _ = tx.send(serde_json::to_string_pretty(&data).expect("plain settings"));
   }
 
   /// Waits until everything saved is written: before the app exits.
@@ -77,6 +119,32 @@ mod tests {
 
   fn temp() -> PathBuf {
     std::env::temp_dir().join(format!("oxnote-settings-{}", uuid::Uuid::new_v4().simple()))
+  }
+
+  #[test]
+  fn appearance_is_local_and_tolerates_unknown_docks() {
+    let dir = temp();
+    let path = dir.join("settings.json");
+    let mut file = SettingsFile::new(Some(path.clone()));
+    assert_eq!(file.appearance, Appearance::default());
+    for dock in [Dock::Left, Dock::Right, Dock::Top] {
+      file.appearance = Appearance { light: true, dock };
+      file.save(&Settings::default());
+      file.finish();
+      let mut reopened = SettingsFile::new(Some(path.clone()));
+      assert_eq!(reopened.load(), Settings::default());
+      assert_eq!(reopened.appearance, file.appearance);
+    }
+    std::fs::write(&path, r#"{"appearance":{"dock":"unknown","light":true}}"#).unwrap();
+    file.load();
+    assert_eq!(
+      file.appearance,
+      Appearance {
+        light: true,
+        dock: Dock::Top
+      }
+    );
+    std::fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]
@@ -122,7 +190,8 @@ mod tests {
     file.save(&Settings::default());
     file.finish();
     let mut none = SettingsFile::new(None);
-    none.save(&none.load());
+    let defaults = none.load();
+    none.save(&defaults);
     none.finish();
     std::fs::remove_dir_all(&dir).unwrap();
   }

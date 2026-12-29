@@ -528,3 +528,45 @@ fn shared_device_ids_converge_in_any_order() {
     assert!(readers[0].notebook() == readers[1].notebook(), "round {round}");
   }
 }
+
+#[test]
+fn copies_with_a_torn_end_are_never_hidden_or_deleted() {
+  let uuid_copy = format!("log/{}/00000000-failed-{}.jsonl", device(1), Uuid::new_v4());
+  let line3 = page_line(3, 3, 12, "from-copy");
+  let line4 = page_line(4, 4, 13, "torn-tail");
+  let with_tail = format!("{line3}\n{}", &line4[..30]).into_bytes();
+
+  let mut inner = folder(&[(seg(0), base())]);
+  inner.put(&uuid_copy, with_tail);
+  let mut store = Store::open(inner, device(1)).unwrap();
+  assert!(titles(&store).contains(&"from-copy".to_string()));
+  assert!(store.storage().files().contains_key(&uuid_copy));
+  assert!(
+    store.sync_status().devices.iter().any(|d| d.torn.contains(&uuid_copy)),
+    "torn tail after complete line was hidden"
+  );
+  store.refresh().unwrap();
+  assert!(store.storage().files().contains_key(&uuid_copy));
+
+  for path in [copy(0, " (1)"), copy(0, "-failed")] {
+    let mut inner = folder(&[(seg(0), base())]);
+    inner.put(&path, line3.as_bytes()[..30].to_vec());
+    let mut store = Store::open(inner, device(1)).unwrap();
+    store.refresh().unwrap();
+    assert!(store.storage().files().contains_key(&path), "{path} was deleted");
+    assert!(
+      store.sync_status().devices.iter().any(|d| d.torn.contains(&path)),
+      "{path} was hidden from torn"
+    );
+  }
+
+  // Another device that sees a half-delivered -failed-<uuid>.jsonl still reads it once the rest arrives.
+  let late_copy = format!("log/{}/00000000-failed-{}.jsonl", device(1), Uuid::new_v4());
+  let mut inner = folder(&[(seg(0), base())]);
+  inner.put(&late_copy, line3.as_bytes()[..30].to_vec());
+  let mut other = Store::open(inner, device(3)).unwrap();
+  assert_eq!(titles(&other), ["base"]);
+  other.storage_mut().put(&late_copy, bytes(&[line3]));
+  other.refresh().unwrap();
+  assert_eq!(titles(&other), ["base", "from-copy"]);
+}

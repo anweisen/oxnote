@@ -10,24 +10,27 @@ use oxnote_canvas::{
   View,
 };
 use oxnote_core::{
-  AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageResources, Point, Rect, Stroke, StrokeId,
+  AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageId, PageResources, Point, Rect, Stroke, StrokeId,
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
 use oxnote_editor::{
-  CommandHost, CommandQueue, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings, TextCaret,
-  TextPos, Tool, ToolSettings, UndoBatch,
+  CommandHost, CommandQueue, Dropped, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings,
+  TextCaret, TextPos, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_pdf::PageLines;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 use web_sys::js_sys::{Uint8Array, Uint8ClampedArray};
 
+use crate::how::{How, Kept as KeptHow, tool_named};
 use crate::keys::{TextKey, text_key};
 use crate::lazy::{LazyAssets, Next};
 use crate::notebook::{
-  AssetFetch, FolderNews, HeldLocks, Inserted, Opened, PageStorage, lock_candidates, open_files, tree_from_index,
+  AssetFetch, FolderNews, HeldLocks, Inserted, Opened, PageStorage, TreeRefusal, lock_candidates, open_files,
+  tree_from_index,
 };
+use crate::scroll;
 use crate::tiles::{Rendering, Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
@@ -70,6 +73,14 @@ fn pointer_kind(name: &str) -> PointerKind {
   }
 }
 
+fn device_named(pointer_type: &str) -> Device {
+  match pointer_type {
+    "pen" => Device::Pen,
+    "touch" => Device::Touch,
+    _ => Device::Mouse,
+  }
+}
+
 fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
 }
@@ -92,6 +103,13 @@ extern "C" {
   fn to_locale_time_string(this: &Date, locales: &JsValue, options: &JsValue) -> String;
   #[wasm_bindgen(js_namespace = JSON, js_name = parse)]
   fn json_parse(text: &str) -> JsValue;
+
+  #[wasm_bindgen(js_name = Error)]
+  type CodedError;
+  #[wasm_bindgen(constructor, js_class = "Error")]
+  fn new(message: &str) -> CodedError;
+  #[wasm_bindgen(method, setter)]
+  fn set_code(this: &CodedError, code: &str);
 }
 
 /// The page header's date in the browser's locale and time zone: the long date and the short time.
@@ -103,6 +121,15 @@ fn format_header_date(created_ms: i64) -> HeaderDate {
     date: date.to_locale_date_string(&JsValue::UNDEFINED, &long),
     time: date.to_locale_time_string(&JsValue::UNDEFINED, &short),
   }
+}
+
+/// An `Error` with a `code` if there is one ([`TreeRefusal::code`]).
+fn refusal(why: TreeRefusal) -> JsValue {
+  let error = CodedError::new(&why.message);
+  if let Some(code) = why.code {
+    error.set_code(code);
+  }
+  error.into()
 }
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -141,6 +168,8 @@ pub struct Viewer {
   tiles_inline: u32,
   /// `None`: the hand.
   tool: Option<Tool>,
+  /// What the last `pointer_down` draws with.
+  how: How,
   error: Option<String>,
   /// The selection is being dragged: its strokes are lifted on the canvas.
   dragging: bool,
@@ -149,6 +178,7 @@ pub struct Viewer {
   settings: Settings,
   /// Scroll bounds, the wheel zoom animation and the touch fling.
   nav: Navigator,
+  version: scroll::ViewVersion,
   /// The mouse pointer dragging the view (`Route::Pan`): its moves never fling.
   mouse_pan: Option<u32>,
   /// Assets of the notebook to open, listed by size (`add_asset_meta`): their bytes are read when needed.
@@ -171,6 +201,10 @@ pub struct Viewer {
   /// Whether `frame()` drained queued commands (the page then refreshes toolbar/status/focus).
   commands_ran: bool,
   preparing: Option<Preparing>,
+  /// Oldest first, all for the page that is open.
+  held: Vec<Held>,
+  /// See [`Viewer::take_dropped`]; without what the editor has.
+  dropped: Dropped,
 }
 
 /// The open page while it is laid out in short steps ([`Viewer::prepare_some`]), and the edits it does not have.
@@ -191,6 +225,8 @@ struct Preparing {
   typing: bool,
   /// Whether any kept action edits the notebook (not navigation, focus or repeat cancellation).
   has_edits: bool,
+  /// What of it would be missed.
+  made: Dropped,
 }
 
 /// Input for the page that is being opened.
@@ -201,6 +237,15 @@ enum Kept {
   Tool(Option<Tool>),
   Settings(Settings),
   Do(Box<dyn FnOnce(&mut Viewer)>),
+}
+
+/// What was drawn and typed for a page while it was being opened, if edits were paused when it was there: done once they
+/// go on, seen through the view it was made for.
+struct Held {
+  page: PageId,
+  view: View,
+  kept: Vec<Kept>,
+  made: Dropped,
 }
 
 /// A pointer as the page gives it ([`Viewer::pointer_down`]), in canvas pixels.
@@ -307,9 +352,14 @@ impl Viewer {
       pdf_worker: false,
       tiles_inline: 0,
       tool: None,
+      how: How {
+        tool: Tool::Pen,
+        settings: Settings::default(),
+      },
       router: InputRouter::default(),
       settings: Settings::default(),
       nav: Navigator::default(),
+      version: scroll::ViewVersion::default(),
       mouse_pan: None,
       error: None,
       dragging: false,
@@ -325,6 +375,8 @@ impl Viewer {
       commands: CommandQueue::new(),
       commands_ran: false,
       preparing: None,
+      held: Vec::new(),
+      dropped: Dropped::default(),
     })
   }
 
@@ -492,8 +544,10 @@ impl Viewer {
   }
 
   /// Takes the news as what changed in the folder of the open notebook ([`Opened::follow`]); not while a pointer
-  /// draws. Returns JSON `{rows, page, installation}`: the tree, the index of the open page in it, and what to store
-  /// if that changed.
+  /// draws. Returns JSON `{rows, page, page_away, installation}`: the tree, the index of the open page in it, whether that
+  /// page stays open although the tree does not have it now (the canvas keeps showing it, and what is typed and drawn is
+  /// kept), and what to store if that changed. A page that is deleted closes. The news needs `oxnote.json` too: with
+  /// another format or notebook in it, this throws and edits pause until it is as before.
   pub fn follow(&mut self, stored: Option<String>) -> Result<String, JsValue> {
     let news = std::mem::take(&mut self.news);
     self.flush_commands(None);
@@ -505,9 +559,86 @@ impl Viewer {
     let page = opened.editor.page_id();
     self.pages = pages;
     self.apply_delta();
-    let page = self.pages.iter().position(|p| Some(*p) == page);
-    let json = serde_json::json!({ "rows": rows, "page": page, "installation": installation? });
+    self.do_held();
+    let (page, away) = self.place(page);
+    let json = serde_json::json!({ "rows": rows, "page": page, "page_away": away, "installation": installation? });
     Ok(json.to_string())
+  }
+
+  /// Creates, renames, moves or deletes a page, section or group (`command`: JSON, see `TreeCommand`). Returns JSON
+  /// `{rows, page, id}`: the tree, the index of the page that is open now, and the entry that was created or changed. A
+  /// new page is not opened; the neighbour of a deleted open page is. Text and a stroke in progress are stored first, also
+  /// those for a page that is still being opened; if that fails or edits are paused, the command is not done. `page_away`
+  /// as in [`Self::follow`]. Throws an `Error`, with `code` "changed" for a delete whose `expect` is not what
+  /// [`Self::tree_facts`] says now: nothing was deleted then, but text and a stroke are stored.
+  pub fn tree_edit(&mut self, command: &str) -> Result<String, JsValue> {
+    self.before_tree().map_err(|why| refusal(why.into()))?;
+    let Some(opened) = &mut self.opened else {
+      return Err(js_err("no notebook is open"));
+    };
+    let before = opened.editor.page_id();
+    let done = opened.tree_edit(command, wall_ms());
+    let page = opened.editor.page_id();
+    let tree = done.map(|id| (id, tree_from_index(&opened.editor.index())));
+    let tree = tree.map(|(id, (rows, pages))| {
+      self.pages = pages;
+      (id, rows)
+    });
+    if page.is_some() && page != before {
+      self.page_opened();
+    } else {
+      // also after a refusal: the text box may be closed
+      self.apply_delta();
+    }
+    let (id, rows) = tree.map_err(refusal)?;
+    let (page, away) = self.place(page);
+    Ok(serde_json::json!({ "rows": rows, "page": page, "page_away": away, "id": id }).to_string())
+  }
+
+  /// The index of the open page in the tree, and whether it is open although the tree does not have it: a file of
+  /// another device is away for the moment, or groups were moved into each other.
+  fn place(&self, open: Option<PageId>) -> (Option<usize>, bool) {
+    let page = self.pages.iter().position(|p| Some(*p) == open);
+    (page, page.is_none() && open.is_some())
+  }
+
+  /// Has what was typed and drawn done, which a command on the tree comes after. Fails, with what waits left waiting,
+  /// while edits are paused.
+  fn before_tree(&mut self) -> Result<(), String> {
+    match self.paused() {
+      Some(why) => Err(why),
+      None => self.settle_input(false),
+    }
+  }
+
+  /// What deleting a page, section or group takes away, itself included: JSON `{pages, strokes, sections, revision}`,
+  /// `revision` being the `expect` of the delete. Text and a stroke in progress are stored first, as for
+  /// [`Self::tree_edit`]. Reads no page.
+  pub fn tree_facts(&mut self, id: &str) -> Result<String, JsValue> {
+    self.before_tree().map_err(js_err)?;
+    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?;
+    let facts = opened.tree_facts(id, wall_ms()).map_err(js_err);
+    self.apply_delta();
+    facts
+  }
+
+  /// Whether the page, section or group with this id or something around it was deleted. `false` if nothing is known of
+  /// it, or if it is only missing for the moment.
+  pub fn entry_deleted(&self, id: &str) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.entry_deleted(id))
+  }
+
+  /// How many strokes and texts are gone since the last call although they were made while edits were possible: another
+  /// device deleted their text box or page before they could be stored. Nothing else tells it. To be asked after each
+  /// [`Self::follow`], also one that throws. Erases and moves whose target is gone do not count.
+  pub fn take_dropped(&mut self) -> usize {
+    let editor = self.opened.as_mut().map(|o| o.editor.take_dropped());
+    std::mem::take(&mut self.dropped).count() + editor.unwrap_or_default().count()
+  }
+
+  /// Whether [`Self::tree_edit`] can write now ([`Opened::tree_writable`]).
+  pub fn tree_writable(&self) -> bool {
+    self.opened.as_ref().is_some_and(Opened::tree_writable)
   }
 
   /// To be stored after `open` if the notebook can be saved.
@@ -532,7 +663,8 @@ impl Viewer {
     self.opened.as_mut()?.remembered_after_saving(stored)
   }
 
-  /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
+  /// Opens the added files and shows the first page; returns the tree as JSON (`[{id, kind, depth, label,
+  /// page, color}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
@@ -555,6 +687,8 @@ impl Viewer {
     self.strips = None;
     self.canvas.clear_notebook();
     self.preparing = None;
+    self.held.clear();
+    self.dropped = Dropped::default();
     self.lazy = LazyAssets::default();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
@@ -569,16 +703,42 @@ impl Viewer {
     self.opened.as_ref().map_or(0, |o| o.warnings.len())
   }
 
-  pub fn show_page(&mut self, index: usize) {
+  /// Whether the page at `index` is the open one, also while it is being laid out.
+  pub fn page_is_open(&self, index: usize) -> bool {
+    let open = self.opened.as_ref().and_then(|o| o.editor.page_id());
+    open.is_some() && open == self.pages.get(index).copied()
+  }
+
+  /// What was drawn or typed for a page that is still being opened is stored there first.
+  /// Returns whether that page is open now; if not, [`Self::take_error`] says why: something on the page before could not
+  /// be stored and would be lost.
+  pub fn show_page(&mut self, index: usize) -> bool {
+    if self.preparing.as_ref().is_some_and(|p| p.has_edits) {
+      self.finish_switch();
+    }
     self.flush_commands(None);
     let (Some(opened), Some(id)) = (&mut self.opened, self.pages.get(index)) else {
-      return;
+      return false;
     };
-    if opened.editor.open_page(*id).is_err() {
-      return;
+    // what is held is for the page that is open
+    let held = !self.held.is_empty() && opened.editor.page_id().is_some_and(|open| open != *id);
+    let why = match held.then(|| opened.edit_refusal()).flatten() {
+      Some(why) => Err(why),
+      None => opened.editor.open_page(*id).map_err(|e| e.to_string()),
+    };
+    match why {
+      Ok(()) => self.page_opened(),
+      Err(why) => self.note_error(why),
     }
-    // it asks for what is done below
-    opened.editor.take_delta();
+    self.opened.as_ref().and_then(|o| o.editor.page_id()) == self.pages.get(index).copied()
+  }
+
+  /// The editor has another page open: lays it out and shows it.
+  fn page_opened(&mut self) {
+    if let Some(opened) = &mut self.opened {
+      // it asks for what is done below
+      opened.editor.take_delta();
+    }
     self.drop_preparing();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
@@ -602,6 +762,7 @@ impl Viewer {
         _ => Ok(()),
       };
     }
+    self.drop_made(dropped.made);
     // the page asks again whether a text box is open
     self.commands_ran |= !dropped.kept.is_empty();
   }
@@ -698,15 +859,7 @@ impl Viewer {
   /// `hand`, `pen`, `pencil`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
   /// keeps writing with the last other tool, the pen tool after the text tool).
   pub fn set_tool(&mut self, name: &str) {
-    let tool = match name {
-      "pen" => Some(Tool::Pen),
-      "pencil" => Some(Tool::Pencil),
-      "marker" => Some(Tool::Highlighter),
-      "eraser" => Some(Tool::Eraser),
-      "lasso" => Some(Tool::Lasso),
-      "text" => Some(Tool::Text),
-      _ => None,
-    };
+    let tool = tool_named(name);
     self.tool = tool;
     match &mut self.preparing {
       Some(p) if p.switch => {
@@ -752,10 +905,81 @@ impl Viewer {
       t_ms,
     };
     let (kind, tool, now) = (pointer_kind(kind), self.tool, now_ms());
+    self.how = How {
+      tool: match kind {
+        PointerKind::Eraser => Tool::Eraser,
+        _ => tool.unwrap_or_else(|| self.writing_tool()),
+      },
+      settings: self.settings,
+    };
     let types = tool == Some(Tool::Text) && kind != PointerKind::Eraser && self.editable();
     let edits = self.paused().is_none();
+    let draws = kind != PointerKind::Eraser && tool.is_some_and(|t| t.ink().is_some());
+    if edits
+      && draws
+      && let Some(p) = self.preparing.as_mut().filter(|p| p.switch)
+    {
+      p.made.strokes += 1;
+    }
     if !self.keep(edits, Some(types), move |v| v.press(kind, tool, at, now)) {
       self.press(kind, tool, at, now);
+    }
+  }
+
+  /// What the stroke in progress draws with, for [`Viewer::pointer_on`] once it has ended.
+  pub fn pointer_how(&self) -> String {
+    let opening = self.preparing.as_ref().is_some_and(|p| p.switch);
+    let editor = self.opened.as_ref().filter(|_| !opening).map(|o| &o.editor);
+    serde_json::to_string(&KeptHow::new(&self.how, editor)).unwrap_or_default()
+  }
+
+  /// A stroke that was ended too early goes on, as a new one, from (`x`, `y`): with the tool, colour and width in `how`
+  /// ([`Viewer::pointer_how`]), whatever is selected by now. The rest as for `pointer_down`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn pointer_on(
+    &mut self,
+    kind: &str,
+    how: &str,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    tilt: f32,
+    azimuth: f32,
+    t_ms: f64,
+  ) {
+    let Ok(kept) = serde_json::from_str::<KeptHow>(how) else {
+      return;
+    };
+    let at = PointerAt {
+      x,
+      y,
+      pressure,
+      tilt,
+      azimuth,
+      t_ms,
+    };
+    let (kind, now) = (pointer_kind(kind), now_ms());
+    self.how = kept.how();
+    let ink = self.how.tool.ink().is_some();
+    if let Some(p) = self.preparing.as_mut().filter(|p| p.switch && ink) {
+      p.made.strokes += 1;
+    }
+    let go_on = move |v: &mut Viewer| {
+      v.flush_commands(None);
+      if v.refuse_paused() {
+        return;
+      }
+      let s = v.sample(&at);
+      v.sampled = now;
+      let (pixel, settings) = (1.0 / v.view.px_per_pt(), v.settings);
+      if let Some(o) = &mut v.opened {
+        o.editor.set_pen_pixel(Some(pixel));
+      }
+      v.edit(|e| kept.go_on(e, kind, s, &settings));
+    };
+    match self.preparing.as_ref().is_some_and(|p| p.switch) {
+      true => drop(self.keep(true, None, go_on)),
+      false => go_on(self),
     }
   }
 
@@ -822,6 +1046,7 @@ impl Viewer {
   /// Drops the stroke in progress (the browser cancelled the pointer).
   pub fn pointer_cancel(&mut self) {
     if self.keep(false, None, |v| v.pointer_cancel()) {
+      self.keeps_one_less();
       return;
     }
     self.edit(|e| e.pointer_cancel());
@@ -830,6 +1055,7 @@ impl Viewer {
   /// Drops the touch gesture in progress as if it never happened (a palm, or the first of two fingers).
   fn palm_cancel(&mut self) {
     if self.keep(false, None, |v| v.palm_cancel()) {
+      self.keeps_one_less();
       return;
     }
     self.edit(|e| e.palm_cancel());
@@ -1011,8 +1237,9 @@ impl Viewer {
     }
     if let Some(since) = palm.retract_since {
       let retract = move |v: &mut Viewer| v.edit(|e| e.retract_touch(since).map(drop));
-      if !self.keep(true, None, retract) {
-        retract(self);
+      match self.keep(true, None, retract) {
+        true => self.keeps_one_less(),
+        false => retract(self),
       }
     }
     palm
@@ -1043,11 +1270,7 @@ impl Viewer {
     width: f32,
     height: f32,
   ) -> String {
-    let device = match pointer_type {
-      "pen" => Device::Pen,
-      "touch" => Device::Touch,
-      _ => Device::Mouse,
-    };
+    let device = device_named(pointer_type);
     let button = match button {
       1 => Button::Middle,
       2..=4 => Button::Secondary,
@@ -1059,21 +1282,35 @@ impl Viewer {
       ctrl,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
     };
-    if device == Device::Mouse {
-      self.keep_touch_strokes();
+    self.route(id, device, (x, y), t_ms, press)
+  }
+
+  /// `route_down` for a pointer whose stroke goes on ([`Viewer::pointer_on`]): it draws, whatever is selected by now.
+  #[allow(clippy::too_many_arguments)]
+  pub fn route_on(
+    &mut self,
+    id: u32,
+    pointer_type: &str,
+    x: f32,
+    y: f32,
+    t_ms: f64,
+    width: f32,
+    height: f32,
+  ) -> String {
+    let device = device_named(pointer_type);
+    let press = Press {
+      contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
+      ..Default::default()
+    };
+    let mode = self.router.mode();
+    if device == Device::Touch && !self.router.touch_draws() {
+      self.router.set_mode(TouchMode::Draw);
     }
-    let route = self.router.down(id, device, (x, y), t_ms, press);
-    // the touch stroke a pen takes over from is a palm: dropped before earlier ones are taken back
-    if route == Route::CancelThenPointer {
-      self.palm_cancel();
+    let route = self.route(id, device, (x, y), t_ms, press);
+    if self.router.mode() != mode {
+      self.router.set_mode(mode);
     }
-    self.apply_palm();
-    match route {
-      Route::Pan => self.mouse_pan = Some(id),
-      Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => self.mouse_pan = None,
-      _ => {}
-    }
-    route_name(route).into()
+    route
   }
 
   /// A pointer moves at `t_ms` (`PointerEvent.timeStamp`): `pointer`, `ignore`, or `view` when a touch gesture or
@@ -1173,18 +1410,65 @@ impl Viewer {
     .to_string()
   }
 
+  /// Another number whenever [`Self::view_state`] or [`Self::view_extent`] would say something else.
+  pub fn view_version(&mut self) -> u32 {
+    self.version.of(&self.view, self.bounds, self.nav.animating())
+  }
+
+  /// The visible area and how far the page scrolls, for scroll bars: [`crate::scroll::view_extent`].
+  pub fn view_extent(&self) -> String {
+    scroll::view_extent(&self.view, self.bounds)
+  }
+
+  /// Puts the top left of the view at page point (`x`, `y`), as far as the page scrolls. False, with nothing done or kept
+  /// for later, during a stroke and while another page is being opened: the bar still shows the one before.
+  pub fn scroll_to(&mut self, x: f32, y: f32) -> bool {
+    if self.opening() || self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
+      return false;
+    }
+    self.nav.stop();
+    scroll::scroll_to(&mut self.view, self.bounds, Point::new(x, y));
+    true
+  }
+
+  /// Whether `delete_selection` has something to delete.
+  pub fn has_selection(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| !o.editor.selection().is_empty())
+  }
+
+  pub fn can_undo(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.can_undo())
+  }
+
+  pub fn can_redo(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.can_redo())
+  }
+
+  /// Selects all of the open text box, if there is one.
+  pub fn text_select_all(&mut self) {
+    if self.keep(false, None, |v| v.text_select_all()) {
+      return;
+    }
+    self.flush_commands(None);
+    if self.editing_text() {
+      self.edit(|e| {
+        e.text_move(Motion::DocStart, false)?;
+        e.text_move(Motion::DocEnd, true)
+      });
+    }
+  }
+
   pub fn undo(&mut self) {
     if self.keep(true, Some(false), |v| v.undo()) {
       return;
     }
     self.flush_commands(None);
-    if self.refuse_paused() {
-      return;
+    let Some(o) = &mut self.opened else { return };
+    self.commands.pressed(&o.editor);
+    if let Err(why) = o.undo(wall_ms()) {
+      self.note_error(why);
     }
-    if let Some(o) = &self.opened {
-      self.commands.pressed(&o.editor);
-    }
-    self.edit(|e| e.undo().map(|_| ()));
+    self.apply_delta();
   }
 
   pub fn redo(&mut self) {
@@ -1288,6 +1572,9 @@ impl Viewer {
     }
     if self.opening() {
       self.keep(true, None, move |v| v.queue_text_input(&s, repeat));
+      if let Some(p) = &mut self.preparing {
+        p.made.texts = 1;
+      }
       return;
     }
     self.commands.push_text_insert(&s, repeat);
@@ -1427,11 +1714,32 @@ impl Viewer {
     self.opened.as_ref()?.editor.text_copy()
   }
 
-  /// Removes the selected text of the open box and returns it, for the clipboard.
-  pub fn text_cut(&mut self) -> Option<String> {
-    self.flush_commands(None);
+  /// What a cut or paste asked for now is for, to be given to it once the clipboard answered; `None` without a text box
+  /// and if what was typed before could not be written ([`Self::take_error`] says why).
+  pub fn text_target(&mut self) -> Option<String> {
+    if !self.settled() {
+      return None;
+    }
+    self.opened.as_ref()?.text_target()
+  }
+
+  /// Whether the open text box, its text and its selection are still what [`Self::text_target`] said.
+  fn is_target(&mut self, target: Option<String>) -> bool {
+    target.is_none_or(|t| self.text_target() == Some(t))
+  }
+
+  /// Removes the selected text of the open box and returns it, for the clipboard. False, with nothing changed, if
+  /// `target` ([`Self::text_target`]) is not what is there any more.
+  pub fn text_cut(&mut self, target: Option<String>) -> JsValue {
+    if !self.is_target(target) {
+      return JsValue::FALSE;
+    }
+    self.cut().map_or(JsValue::UNDEFINED, |s| JsValue::from_str(&s))
+  }
+
+  fn cut(&mut self) -> Option<String> {
     let mut cut = None;
-    if self.refuse_paused() {
+    if !self.settled() || self.refuse_paused() {
       return None;
     }
     self.edit(|e| {
@@ -1441,18 +1749,22 @@ impl Viewer {
     cut
   }
 
-  pub fn text_paste(&mut self, s: &str) {
+  /// False, with nothing changed, if `target` ([`Self::text_target`]) is not what is there any more.
+  pub fn text_paste(&mut self, s: &str, target: Option<String>) -> bool {
+    if !self.is_target(target) {
+      return false;
+    }
     if self.opening() {
       let edits = !s.is_empty();
       let s = s.to_owned();
-      self.keep(edits, None, move |v| v.text_paste(&s));
-      return;
+      return self.keep(edits, None, move |v| _ = v.text_paste(&s, None));
     }
     self.flush_commands(None);
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
     if !s.is_empty() && self.editing_text() && !self.refuse_paused() {
       self.edit(|e| e.text_paste(&s));
     }
+    true
   }
 
   /// Closes the open text box, writing what was typed (Save does this first).
@@ -1484,11 +1796,19 @@ impl Viewer {
     self.opened.as_ref().map_or_else(Vec::new, |o| o.changed_files())
   }
 
-  /// Whether edits would be lost with this page: what is not in the folder ([`Opened::unsaved`]), and queued editing
-  /// input that is not an edit yet. A stroke that is being drawn is not counted.
+  /// Whether edits would be lost with this page: what is not in the folder, and queued editing input that is not an edit
+  /// yet ([`Opened::unsaved`]).
   pub fn unsaved(&self) -> bool {
-    let waiting = self.commands.has_edits() || self.preparing.as_ref().is_some_and(|p| p.has_edits);
-    self.opened.as_ref().is_some_and(|o| o.unsaved()) || (waiting && self.editable() && self.paused().is_none())
+    let queued =
+      self.commands.has_edits() || self.preparing.as_ref().is_some_and(|p| p.has_edits) || !self.held.is_empty();
+    self.opened.as_ref().is_some_and(|o| o.unsaved(queued))
+  }
+
+  /// How many changes to text the user made ([`oxnote_editor::Editor::text_edits`]), those that wait for the page being
+  /// opened among them: another number after a question than before it means that the answer was not about all of them.
+  pub fn text_edits(&mut self) -> f64 {
+    self.settled();
+    self.opened.as_ref().map_or(0.0, |o| o.editor.text_edits() as f64)
   }
 
   /// The page wrote the first `len` bytes of `path` (from `changed_files`, bytes from `file_bytes`) into the folder.
@@ -1688,7 +2008,7 @@ impl Viewer {
   /// True (and the reason is the next `take_error`) while edits are paused: an edit started now could not be saved.
   fn refuse_paused(&mut self) -> bool {
     let Some(why) = self.paused() else { return false };
-    self.error = Some(why);
+    self.note_error(why);
     true
   }
 
@@ -1701,6 +2021,37 @@ impl Viewer {
     s
   }
 
+  fn route(&mut self, id: u32, device: Device, at: (f32, f32), t_ms: f64, press: Press) -> String {
+    if device == Device::Mouse {
+      self.keep_touch_strokes();
+    }
+    let route = self.router.down(id, device, at, t_ms, press);
+    // the touch stroke a pen takes over from is a palm: dropped before earlier ones are taken back
+    if route == Route::CancelThenPointer {
+      self.palm_cancel();
+    }
+    self.apply_palm();
+    match route {
+      Route::Pan => self.mouse_pan = Some(id),
+      Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => self.mouse_pan = None,
+      _ => {}
+    }
+    route_name(route).into()
+  }
+
+  /// What a pen writes with while the hand is selected: also what was chosen while the page is being opened.
+  fn writing_tool(&self) -> Tool {
+    let kept = self.preparing.iter().flat_map(|p| p.kept.iter().rev());
+    let chosen = kept.filter_map(|k| match k {
+      Kept::Tool(tool) => *tool,
+      _ => None,
+    });
+    match chosen.chain(self.opened.iter().map(|o| o.editor.tool())).next() {
+      None | Some(Tool::Text) => Tool::Pen,
+      Some(tool) => tool,
+    }
+  }
+
   /// Keeps what the user does for the page that is being opened; false: there is none, it is to be done now. `edits`:
   /// whether it can change the notebook. `types`: whether a text box is open after it, `None` for as before.
   fn keep(&mut self, edits: bool, types: Option<bool>, f: impl FnOnce(&mut Viewer) + 'static) -> bool {
@@ -1711,6 +2062,18 @@ impl Viewer {
     p.typing = types.unwrap_or(p.typing);
     p.kept.push(Kept::Do(Box::new(f)));
     true
+  }
+
+  /// The last stroke that is kept was no stroke.
+  fn keeps_one_less(&mut self) {
+    if let Some(p) = &mut self.preparing {
+      p.made.strokes = p.made.strokes.saturating_sub(1);
+    }
+  }
+
+  fn drop_made(&mut self, made: Dropped) {
+    self.dropped.texts += made.texts;
+    self.dropped.strokes += made.strokes;
   }
 
   fn do_kept(&mut self, kept: Kept) {
@@ -1779,17 +2142,11 @@ impl Viewer {
 
   /// Lays the open page out as the editor has it, or once more after the one on its way.
   fn prepare(&mut self) {
-    let gone = |o: &Opened| {
-      let page = o.editor.page_id();
-      page.is_none_or(|p| !o.editor.meta().pages.contains_key(&p))
-    };
-    if self.opened.as_ref().is_some_and(gone) {
-      // deleted by another device; the one before stays on screen until the page opens another, if there is one
+    if self.opened.as_ref().is_some_and(|o| o.editor.page_id().is_none()) {
+      // deleted, or by another device
       self.drop_preparing();
-      if self.pages.is_empty() {
-        self.canvas.clear_page();
-        self.set_bounds();
-      }
+      self.canvas.clear_page();
+      self.set_bounds();
       return;
     }
     match &mut self.preparing {
@@ -1825,6 +2182,7 @@ impl Viewer {
       kept: Vec::new(),
       typing: false,
       has_edits: false,
+      made: Dropped::default(),
     });
   }
 
@@ -1833,6 +2191,32 @@ impl Viewer {
     while self.opening() {
       self.prepare_some(f64::INFINITY);
     }
+  }
+
+  /// Has everything done that was typed or drawn until now, also for a page that is still being opened, or says why
+  /// something of it could not be. That page has to be laid out for it, at once, so without `caret` only for what edits
+  /// it; with it also for what opens a text box or moves in it.
+  fn settle_input(&mut self, caret: bool) -> Result<(), String> {
+    let before = self.error.take();
+    let waits = |p: &Preparing| p.has_edits || caret && !p.kept.is_empty();
+    if self.preparing.as_ref().is_some_and(waits) {
+      self.finish_switch();
+    }
+    self.flush_commands(None);
+    std::mem::replace(&mut self.error, before).map_or(Ok(()), Err)
+  }
+
+  /// [`Self::settle_input`] for the caret; a failure is there for [`Self::take_error`].
+  fn settled(&mut self) -> bool {
+    let done = self.settle_input(true);
+    let settled = done.is_ok();
+    done.unwrap_or_else(|why| self.note_error(why));
+    settled
+  }
+
+  /// For [`Self::take_error`], which gets the first of several: the others can come from it.
+  fn note_error(&mut self, why: String) {
+    self.error.get_or_insert(why);
   }
 
   /// Shows strokes that came or went, at their places.
@@ -1874,9 +2258,58 @@ impl Viewer {
     }
     // the page updates its toolbar and focus
     self.commands_ran |= !p.kept.is_empty();
+    if p.has_edits
+      && self.opened.as_ref().is_some_and(|o| o.stores_edits())
+      && let Some(why) = self.paused()
+      && let Some(page) = self.opened.as_ref().and_then(|o| o.editor.page_id())
+    {
+      self.note_error(why);
+      let view = self.view;
+      self.held.push(Held {
+        page,
+        view,
+        kept: p.kept,
+        made: p.made,
+      });
+      self.use_toolbar();
+      return;
+    }
     for kept in p.kept {
       self.do_kept(kept);
     }
+  }
+
+  /// Does what [`Held`] has, unless edits are still paused.
+  fn do_held(&mut self) {
+    if self.opening() || self.paused().is_some() {
+      return;
+    }
+    if self.held.is_empty() {
+      return;
+    }
+    for held in std::mem::take(&mut self.held) {
+      if self.opened.as_ref().and_then(|o| o.editor.page_id()) != Some(held.page) {
+        self.drop_made(held.made);
+        continue;
+      }
+      let view = std::mem::replace(&mut self.view, held.view);
+      for kept in held.kept {
+        self.do_kept(kept);
+      }
+      self.flush_commands(None);
+      self.view = view;
+    }
+    // chosen since then
+    self.use_toolbar();
+    self.commands_ran = true;
+  }
+
+  /// Gives the editor the tool and the settings that the toolbar shows.
+  fn use_toolbar(&mut self) {
+    if let Some(o) = &mut self.opened {
+      self.settings.apply(&mut o.editor);
+    }
+    self.use_tool(self.tool);
   }
 
   /// Whether the open page has an image waiting for the bytes of `path` (as picked) to be laid out.
@@ -1985,6 +2418,7 @@ impl Viewer {
 
   /// Drains queued repeatable commands in one coalesced batch (at most one canvas update / prepare per frame).
   fn flush_commands(&mut self, budget_ms: Option<f64>) {
+    self.do_held();
     if self.commands.is_empty() {
       return;
     }
@@ -2008,8 +2442,8 @@ impl Viewer {
     let Some(opened) = &mut self.opened else { return };
     let now = wall_ms();
     opened.editor.set_zoom(self.view.zoom);
-    if let Err(e) = opened.editor.tick(now).and_then(|_| f(&mut opened.editor)) {
-      self.error = Some(e.to_string());
+    if let Err(e) = opened.edit(now, f) {
+      self.note_error(e.to_string());
     }
   }
 
@@ -2496,6 +2930,10 @@ impl CommandHost for WebCommandHost<'_> {
     self.viewer.refuse_paused()
   }
 
+  fn undoes_waiting(&self) -> bool {
+    self.viewer.opened.as_ref().is_some_and(|o| o.editor.undoes_waiting())
+  }
+
   fn undo_many(
     &mut self,
     count: usize,
@@ -2504,12 +2942,7 @@ impl CommandHost for WebCommandHost<'_> {
     let opened = self.viewer.opened.as_mut()?;
     let now = wall_ms();
     opened.editor.set_zoom(self.viewer.view.zoom);
-    Some(
-      opened
-        .editor
-        .tick(now)
-        .and_then(|_| opened.editor.undo_many_budget(count, remaining_budget_us)),
-    )
+    Some(opened.step(now, |e| e.undo_many_budget(count, remaining_budget_us)))
   }
 
   fn redo_many(
@@ -2520,12 +2953,7 @@ impl CommandHost for WebCommandHost<'_> {
     let opened = self.viewer.opened.as_mut()?;
     let now = wall_ms();
     opened.editor.set_zoom(self.viewer.view.zoom);
-    Some(
-      opened
-        .editor
-        .tick(now)
-        .and_then(|_| opened.editor.redo_many_budget(count, remaining_budget_us)),
-    )
+    Some(opened.step(now, |e| e.redo_many_budget(count, remaining_budget_us)))
   }
 
   fn delete_selection(&mut self) -> bool {
@@ -2616,7 +3044,7 @@ impl CommandHost for WebCommandHost<'_> {
 
   fn record_result(&mut self, res: Result<(), EditorError>) {
     if let Err(e) = res {
-      self.viewer.error = Some(e.to_string());
+      self.viewer.note_error(e.to_string());
     }
   }
 }

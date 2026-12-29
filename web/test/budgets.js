@@ -3,6 +3,8 @@
 // `crates/oxnote-canvas/tests/budgets.rs` has the canvas on every kind of page.
 
 const crypto = require("node:crypto");
+// for screenshots that compare the page: without the notices and scroll bars that lie over it
+const PAGE_ONLY = "#over { opacity: 0 !important }";
 
 const PICTURE = { x: 330, y: 120, width: 100, height: 60 };
 const LARGE_COPIES = 60;
@@ -273,7 +275,7 @@ async function preparedInSteps(page, check, picture) {
   const box = await page.locator("#canvas").boundingBox();
   // below the inserted picture, which stays selected
   const clip = { x: box.x, y: box.y + 130, width: 600, height: 370 };
-  const shot = async () => (await page.screenshot({ clip })).toString("base64");
+  const shot = async () => (await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
   const before = await shot();
   await page.evaluate(() => window.oxnote.setTool("pen"));
   const preparing = await page.evaluate((bytes) => {
@@ -345,7 +347,7 @@ async function deletedWhilePrepared(page, check, ids, shown) {
   await quiet(page);
   const box = await page.locator("#canvas").boundingBox();
   const clip = { x: box.x, y: box.y, width: 700, height: 600 };
-  const shot = async () => (await page.screenshot({ clip })).toString("base64");
+  const shot = async () => (await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
   const drawn = await shot();
   const c = await page.evaluate(([ids, shown]) => {
     const v = window.oxnote.viewer();
@@ -391,7 +393,7 @@ async function inputDuringSwitch(page, check) {
   const box = await page.locator("#canvas").boundingBox();
   const shot = async () => {
     await quiet(page);
-    return (await page.screenshot({ clip: { x: box.x, y: box.y, width: 700, height: 600 } })).toString("base64");
+    return (await page.screenshot({ clip: { x: box.x, y: box.y, width: 700, height: 600 }, style: PAGE_ONLY })).toString("base64");
   };
   const open = async (name) => {
     await row("Budget large").click();
@@ -539,9 +541,70 @@ async function inputDuringSwitch(page, check) {
     return opening;
   }, index);
   await quiet(page);
-  const same = (await saved()) === bytes;
-  check(opening && same, "another page opened meanwhile: nothing is written");
-  check((await open("Budget steps")) === clean, "and nothing shows later");
+  const more = (await saved()) - bytes;
+  const numbers = JSON.stringify({ opening, more });
+  check(opening && more > 0, `another page opened meanwhile: what was done is kept: ${numbers}`);
+  check((await open("Budget small")) === small, "and is on no other page");
+  check((await open("Budget steps")) !== clean, "but where it was done");
+  const undone = async () => {
+    await page.evaluate(() => window.oxnote.setTool("hand"));
+    let now = await shot();
+    for (let i = 0; i < 12 && now !== clean; i++) {
+      await page.keyboard.press("Control+z");
+      now = await shot();
+    }
+    return now === clean;
+  };
+  check(await undone(), "until it is undone");
+
+  // a page is created, then deleted, while another one is still being opened and was drawn on
+  const steps = await row("Budget steps").evaluate((el) => el.item.id);
+  const strokesOn = (id) => page.evaluate((id) => JSON.parse(window.oxnote.viewer().tree_facts(id)).strokes, id);
+  const start = await strokesOn(steps);
+  let made = null;
+  for (const [i, what] of ["created", "deleted"].entries()) {
+    await row("Budget small").click();
+    await quiet(page);
+    const c = await page.evaluate(async ([index, made]) => {
+      const v = window.oxnote.viewer();
+      const edit = v.tree_edit;
+      const told = new Promise((go) => {
+        v.tree_edit = (command) => {
+          delete v.tree_edit;
+          const done = edit.call(v, command);
+          go(JSON.parse(done).id);
+          return done;
+        };
+      });
+      const press = (el, init) =>
+        el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+      document.querySelector(`#tree .page[data-page="${index}"]`).click();
+      window.oxnote.setTool("pen");
+      window.__acts.stroke();
+      const opening = v.opening();
+      if (made) {
+        const el = [...document.querySelectorAll("#tree .page")].find((el) => el.item.id === made);
+        el.focus();
+        press(el, { key: "Delete" });
+        while (!document.getElementById("ask").open) await null;
+        document.querySelector("#ask .danger").click();
+      } else press(document.body, { key: "n", code: "KeyN", ctrlKey: true, altKey: true });
+      return { opening, id: await told };
+    }, [index, made]);
+    if (!made) {
+      await page.keyboard.press("Escape");
+      made = c.id;
+    }
+    await quiet(page);
+    const now = await strokesOn(steps);
+    check(
+      c.opening && now === start + i + 1 && (what === "deleted" || (await strokesOn(made)) === 0),
+      `a page ${what} while the page drawn on is being opened: the ink is on that one: ${start} -> ${now} strokes, ` +
+        `${JSON.stringify(c)}`,
+    );
+  }
+  check((await open("Budget steps")) !== clean, "and is shown there");
+  check(await undone(), "until it is undone");
 }
 
 // opening a page draws nothing before it is there, and ink that the view does not need is sent without drawing again
@@ -586,7 +649,7 @@ async function framesOfSwitch(page, check) {
     await page.mouse.move(box.x + 400, box.y + 300);
     await page.mouse.wheel(0, 5000);
     await quiet(page);
-    shots.push((await page.screenshot({ clip })).toString("base64"));
+    shots.push((await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64"));
   }
   check(shots[0] === shots[1], "ink sent without a frame is there when the view gets to it");
 }
@@ -655,7 +718,7 @@ async function firstTouch(page, check) {
   const clip = { x: box.x, y: box.y, width: 700, height: 600 };
   const shot = async () => {
     await quiet(page);
-    return (await page.screenshot({ clip })).toString("base64");
+    return (await page.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
   };
   await page.evaluate(() => {
     document.getElementById("stage").setPointerCapture = () => {};
@@ -1036,8 +1099,87 @@ async function placesInPauses(page, check) {
   check(c.waits && !c.other.left && c.other.prepares === 1, `another page takes its place: ${calls}`);
 }
 
+// A command with no waiting input must leave the large page to its own layout tasks.
+async function commandsDuringSwitch(page, check) {
+  const c = await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const rows = [...document.querySelectorAll("#tree .page")];
+    const row = (title) => rows.find((el) => el.textContent === title);
+    const large = row("Budget steps");
+    const small = row("Budget small");
+    const other = row("Budget large").item.id;
+    const finish = () => {
+      while (v.preparing()) v.prepare_some(1000);
+    };
+    const open = () => {
+      v.show_page(Number(small.dataset.page));
+      finish();
+      v.show_page(Number(large.dataset.page));
+      if (!v.opening()) throw Error("the page did not need layout");
+    };
+    open();
+    const ignored = !v.scroll_to(0, 900);
+    finish();
+    const before = JSON.parse(v.view_state()).y;
+    const scroll = ignored && before < 100 && v.scroll_to(0, 900) && JSON.parse(v.view_state()).y > 500;
+    const canvas = document.getElementById("canvas");
+    const view = () => [v.view_version(), v.view_state(), v.view_extent()];
+    v.resize(1200, 800, 1);
+    const once = view();
+    v.resize(2400, 1600, 2);
+    const twice = view();
+    v.resize(2000, 1600, 2);
+    const scale = String(once) === String(twice) && v.view_version() !== twice[0];
+    v.resize(canvas.width, canvas.height, devicePixelRatio);
+    const facts = () => v.tree_facts(other);
+    const rename = (name) => v.tree_edit(JSON.stringify({ do: "rename", id: other, name }));
+    const times = { facts: [], rename: [], target: [] };
+    let deferred = true;
+    for (let i = 0; i < 7; i++) {
+      const name = i === 6 ? "Budget large" : `Test ${i}`;
+      const actions = { facts, rename: () => rename(name), target: () => v.text_target() };
+      for (const [name, run] of Object.entries(actions)) {
+        open();
+        const start = performance.now();
+        run();
+        times[name].push(performance.now() - start);
+        deferred &&= v.opening();
+        finish();
+      }
+    }
+    const medians = Object.values(times).map((a) => Number(a.sort((x, y) => x - y)[3].toFixed(2)));
+    const count = () => JSON.parse(v.tree_facts(large.item.id)).strokes;
+    const strokes = count();
+    open();
+    v.set_tool("pen");
+    v.pointer_down("mouse", 500, 40, -1, NaN, NaN, performance.now());
+    v.pointer_move(600, 70, -1, NaN, NaN, performance.now());
+    v.pointer_up(performance.now());
+    v.pause("no folder");
+    const refused = (run) => {
+      try {
+        run();
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const blocked = refused(facts) && refused(() => rename("blocked"));
+    const waiting = v.unsaved() && v.opening();
+    v.follow(undefined);
+    finish();
+    const kept = count() === strokes + 1;
+    return { scroll, scale, deferred, medians, blocked, waiting, kept };
+  });
+  check(c.scroll, "the scroll bar works only once the page is there");
+  check(c.scale, "twice the pixels at twice the scale leaves the view and its version alone");
+  check(c.deferred && Math.max(...c.medians) < 20, `layout waits for facts, rename and text target (ms): ${c.medians}`);
+  check(c.blocked && c.waiting && c.kept, `paused tree commands keep the queued stroke: ${JSON.stringify(c)}`);
+}
+
 module.exports = {
   budgetPages,
+  commandsDuringSwitch,
   deletedWhilePrepared,
   firstTouch,
   framesOfSwitch,

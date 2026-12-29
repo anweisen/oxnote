@@ -1,0 +1,960 @@
+use super::*;
+use gpui::WindowControlArea;
+
+/// Room for the thickest stroke sample and its outline: the dock keeps its size whatever the pen is.
+pub(super) const SAMPLE_HEIGHT: f32 = 13.;
+
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+  pub panel: u32,
+  pub rail: u32,
+  pub text: u32,
+  pub muted: u32,
+  pub hover: u32,
+  pub line: u32,
+  pub accent: u32,
+  pub selected: u32,
+  pub warning: u32,
+}
+
+/// A piece of the window that is built again only when its state changes, else shown as it was. What it draws comes
+/// from that state alone; focus and the pointer reach it by themselves.
+pub(super) struct Part<S> {
+  view: gpui::Entity<PartView>,
+  shown: Option<S>,
+  /// What it was last built from.
+  #[cfg(gui_test)]
+  pub drawn: Option<S>,
+  #[cfg(gui_test)]
+  pub built: u64,
+}
+
+type Draw = fn(&mut Viewer, &mut Window, &mut Context<Viewer>) -> gpui::AnyElement;
+
+struct PartView {
+  viewer: gpui::WeakEntity<Viewer>,
+  draw: Draw,
+}
+
+impl Render for PartView {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let drawn = self.viewer.update(cx, |viewer, cx| {
+      viewer.chrome_built += 1;
+      (self.draw)(viewer, window, cx)
+    });
+    drawn.unwrap_or_else(|_| div().into_any_element())
+  }
+}
+
+/// Built again only when GPUI draws the whole window without its caches, as after a change of the focus or when the
+/// pointer enters: what the pieces are built for then is no fault of theirs.
+#[cfg(gui_test)]
+pub(super) struct Refreshes(pub u64);
+
+#[cfg(gui_test)]
+impl Refreshes {
+  pub fn size() -> gpui::StyleRefinement {
+    gpui::StyleRefinement::default().absolute().size_0()
+  }
+}
+
+#[cfg(gui_test)]
+impl Render for Refreshes {
+  fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    self.0 += 1;
+    div()
+  }
+}
+
+pub(super) trait PartState: Clone + PartialEq + 'static {
+  /// The size of what is drawn: it is laid out without being built.
+  fn size(&self) -> gpui::StyleRefinement;
+}
+
+impl<S: PartState> Part<S> {
+  pub fn new(draw: Draw, cx: &mut Context<Viewer>) -> Self {
+    let viewer = cx.weak_entity();
+    Self {
+      view: cx.new(|_| PartView { viewer, draw }),
+      shown: None,
+      #[cfg(gui_test)]
+      drawn: None,
+      #[cfg(gui_test)]
+      built: 0,
+    }
+  }
+
+  pub fn show(&mut self, state: S, window: &Window) -> gpui::AnyElement {
+    // GPUI collects the accessibility tree while building: a piece that is not built is missing in it
+    let same = self.shown.as_ref() == Some(&state) && !window.is_a11y_active();
+    let size = state.size();
+    self.shown = Some(state);
+    match same {
+      true => self.view.clone().cached(size).into_any_element(),
+      // a frame has begun, too late for a notify: without the cache it is built in any case
+      false => self.view.clone().into_any_element(),
+    }
+  }
+
+  /// Built again in the next frame.
+  pub fn notify(&self, cx: &mut App) {
+    self.view.update(cx, |_, cx| cx.notify());
+  }
+
+  fn state(&mut self) -> Option<S> {
+    #[cfg(gui_test)]
+    {
+      self.drawn.clone_from(&self.shown);
+      self.built += 1;
+    }
+    self.shown.clone()
+  }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SyncButton {
+  label: &'static str,
+  summary: SharedString,
+  warns: bool,
+}
+
+impl SyncButton {
+  /// `None` is a OneNote import. A lost edit is no problem of the folder, but the panel may be closed when it happens.
+  pub fn of(status: Option<&SyncStatus>) -> Self {
+    let (label, warns) = match status {
+      None => ("Read-only", false),
+      Some(s) if s.problems() > 0 => ("Sync !", true),
+      Some(s) if s.conflict_count > s.merged_count => ("Sync: lost edits", true),
+      Some(_) => ("Sync", false),
+    };
+    Self {
+      label,
+      summary: sync_panel::label(status).into(),
+      warns,
+    }
+  }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TitleState {
+  light: bool,
+  nav: bool,
+  compact: bool,
+  more: bool,
+  /// For the commands: whether a finger draws, where that can be chosen.
+  touch_draws: Option<bool>,
+  name: SharedString,
+  sync: Option<SyncButton>,
+  sync_open: bool,
+  settings_open: bool,
+  gear_focused: bool,
+  fullscreen: bool,
+  maximized: bool,
+  /// The app draws the window's buttons.
+  controls: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TreeState {
+  light: bool,
+  width: f32,
+  open: bool,
+  /// Which tree, and what it was changed to last.
+  revision: u64,
+  rows: usize,
+  cursor: usize,
+  focused: bool,
+  selected: Option<PageId>,
+  /// Which load is on its way.
+  loading: Option<u64>,
+  status: SharedString,
+  zoom_percent: i32,
+  last_switch_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DockState {
+  pub light: bool,
+  pub place: Dock,
+  pub width: f32,
+  pub tool: Option<Tool>,
+  pub shown: Option<Tool>,
+  pub pen: Option<(InkTool, ToolSettings)>,
+}
+
+const TITLE_HEIGHT: f32 = 36.;
+
+/// The rest of the title bar moves the window.
+const CAPTION: [WindowControlArea; 4] = [
+  WindowControlArea::Drag,
+  WindowControlArea::Min,
+  WindowControlArea::Max,
+  WindowControlArea::Close,
+];
+
+fn tree_width(window: f32) -> f32 {
+  (window * 0.32).clamp(156., 240.)
+}
+
+impl PartState for TitleState {
+  fn size(&self) -> gpui::StyleRefinement {
+    gpui::StyleRefinement::default()
+      .flex_none()
+      .w_full()
+      .h(px(TITLE_HEIGHT))
+  }
+}
+
+impl PartState for TreeState {
+  fn size(&self) -> gpui::StyleRefinement {
+    gpui::StyleRefinement::default()
+      .flex_none()
+      .h_full()
+      .w(px(tree_width(self.width)))
+  }
+}
+
+impl DockState {
+  /// Its width beside the canvas, its height above it.
+  pub fn thickness(&self) -> f32 {
+    match self.place {
+      Dock::Top if self.width < 1050. => 78.,
+      Dock::Top => 40.,
+      _ => 96.,
+    }
+  }
+}
+
+impl PartState for DockState {
+  fn size(&self) -> gpui::StyleRefinement {
+    let size = gpui::StyleRefinement::default().flex_none();
+    match self.place {
+      Dock::Top => size.w_full().h(px(self.thickness())),
+      _ => size.h_full().w(px(self.thickness())),
+    }
+  }
+}
+
+fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
+  macro_rules! path { ($d:literal)=>{concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d=""#,$d,r#""/></svg>"#)}; }
+  let data = match id {
+    "navigation" => path!("M3 4H21V20H3ZM9 4V20"),
+    "t-hand" => path!(
+      "M6 13V6Q7.5 3 9 6V11 4Q10.5 1 12 4V11 5Q13.5 2 15 5V11 7Q17 5 18 7L19 14Q19 21 13 21H11Q8 21 6 18L2 12Q3 10 6 13Z"
+    ),
+    "t-pen" => {
+      path!("M3 21 6 9 14 6 18 10 15 18ZM3 21 9 15M9 13a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M13 5 16 2 22 8 19 11Z")
+    }
+    "t-pencil" => path!("M3 21 4 16 17 3Q18 2 20 4T21 7L8 20ZM4 16 8 20M14 6 18 10"),
+    "t-marker" => path!("M3 21H10M5 18 8 15 6 13 16 3 22 9 12 19 10 17 8 19ZM9 10 15 16"),
+    "t-eraser" => path!("M8 20 2 14 13 3 21 11 12 20ZM7 9 15 17M12 20H22"),
+    "t-lasso" => {
+      path!("M9 17C15 19 22 15 22 10S16 3 12 3 2 6 2 10Q2 14 5 15M5 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 18Q10 24 16 20")
+    }
+    "t-text" => path!("M4 7V4H20V7M12 4V20M8 20H16"),
+    "undo" => path!("M3 10 9 4M3 10 9 16M3 10H14Q21 10 21 19"),
+    "redo" => path!("M21 10 15 4M21 10 15 16M21 10H10Q3 10 3 19"),
+    "fit" => path!("M3 4V20M21 4V20M6 12H18M9 9 6 12 9 15M15 9 18 12 15 15"),
+    "open-folder" => path!("M2 19V5H9L11 8H22V19ZM2 10H22"),
+    "open-file" => path!("M5 3H14L19 8V21H5ZM14 3V8H19M8 12H16M8 16H14"),
+    "sync" => path!("M7 18H6A4.5 4.5 0 0 1 5 9A7 7 0 0 1 18.5 10A4 4 0 0 1 18 18H17M9 15 11.5 17.5 16 13"),
+    "insert" => path!("M4 12H20M12 4V20"),
+    "minimize" => path!("M4 12H20"),
+    "maximize" => path!("M4 4H20V20H4Z"),
+    "close" => path!("M5 5 19 19M19 5 5 19"),
+    _ => return None,
+  };
+  Some(
+    svg()
+      .text_color(rgb(color))
+      .data(data.as_bytes())
+      .size(px(17.))
+      .flex_none(),
+  )
+}
+
+impl Palette {
+  pub fn new(light: bool) -> Self {
+    if light {
+      Self {
+        panel: 0xffffff,
+        rail: 0xf4f6fa,
+        text: 0x20293b,
+        muted: 0x566479,
+        hover: 0xe6ebf3,
+        line: 0xdce1ea,
+        accent: 0x2456b8,
+        selected: 0xdae7ff,
+        warning: 0x97410e,
+      }
+    } else {
+      Self {
+        panel: 0x202632,
+        rail: 0x181d25,
+        text: 0xedf2fa,
+        muted: 0xafbbcc,
+        hover: 0x313b4a,
+        line: 0x394352,
+        accent: 0xb4d2ff,
+        selected: 0x284776,
+        warning: 0xffc893,
+      }
+    }
+  }
+  pub fn button(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    self.control(id, label, false)
+  }
+  /// The fill of a control and the one under the pointer, which rests on it after a tap: it must look selected there
+  /// too.
+  pub fn fills(self, selected: bool) -> [gpui::Rgba; 2] {
+    match selected {
+      true => [rgb(self.selected); 2],
+      false => [rgba(0), rgb(self.hover)],
+    }
+  }
+
+  /// Fill and glyph of a window button under the pointer and pressed, as Windows 11 has them.
+  fn caption_fills(self, close: bool) -> [[gpui::Rgba; 2]; 2] {
+    match close {
+      true => [[rgb(0xc42b1c), rgb(0xffffff)], [rgba(0xc42b1ce6), rgba(0xffffffb3)]],
+      false => [
+        [rgb(self.hover), rgb(self.text)],
+        [rgba(self.hover << 8 | 0x99), rgb(self.muted)],
+      ],
+    }
+  }
+
+  /// A stroke as the pen would draw it now, outlined because any ink colour can be close to that of the dock.
+  pub fn stroke_sample(self, color: Color, width_mm: f32) -> gpui::Div {
+    div()
+      .rounded_full()
+      .w(px(42.))
+      .h(px((width_mm * 3.78).clamp(1., SAMPLE_HEIGHT - 2.) + 2.))
+      .border_1()
+      .border_color(rgb(self.muted))
+      .bg(rgb(u32::from_be_bytes([0, color.r, color.g, color.b])))
+  }
+
+  fn control(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    let [base, hover] = self.fills(selected);
+    div()
+      .id(id)
+      .role(gpui::Role::Button)
+      .aria_label(label)
+      .tab_index(10)
+      .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .h(px(32.))
+      .px(px(7.))
+      .whitespace_nowrap()
+      .rounded(px(5.))
+      .cursor_pointer()
+      .border_2()
+      .border_color(rgba(0))
+      .bg(base)
+      .hover(move |d| d.bg(hover))
+      .active(move |d| d.bg(rgb(self.selected)))
+      .focus_visible(move |s| s.border_color(rgb(self.accent)))
+      .gap(px(5.))
+      .children(icon(id, if selected { self.accent } else { self.text }))
+      .when(id != "navigation" && !label.is_empty(), |d| d.child(label))
+  }
+  /// What happened, below the canvas, until it is dismissed.
+  pub fn banner(
+    self,
+    [id, dismiss]: [&'static str; 2],
+    Message { text, more }: Message,
+    bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    on_dismiss: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+  ) -> gpui::Div {
+    div()
+      .flex()
+      .flex_none()
+      .items_start()
+      .gap_2()
+      .px_2()
+      .child(
+        div()
+          .id(id)
+          .role(gpui::Role::Alert)
+          .aria_label(text.clone())
+          .relative()
+          .flex_1()
+          .min_w_0()
+          .py(px(7.))
+          .text_color(rgb(self.warning))
+          .child(text)
+          .child(bounds_probe(bounds)),
+      )
+      .when(!more.is_empty(), |d| {
+        d.child(div().flex_none().py(px(7.)).text_color(rgb(self.muted)).child(more))
+      })
+      .child(self.button(dismiss, "Dismiss").on_click(on_dismiss))
+  }
+
+  pub fn toggle(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    self
+      .control(id, label, selected)
+      .aria_selected(selected)
+      .when(selected, |d| {
+        d.text_color(rgb(self.accent))
+          .relative()
+          .child(div().absolute().bottom_0().h(px(2.)).w(px(14.)).bg(rgb(self.accent)))
+      })
+  }
+}
+
+impl Viewer {
+  pub(super) fn title_state(&self, nav: bool, compact: bool, window: &Window) -> TitleState {
+    let fullscreen = window.is_fullscreen();
+    #[cfg_attr(not(gui_test), allow(unused_mut, reason = "tests ask for the buttons"))]
+    let mut client = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
+    #[cfg(gui_test)]
+    {
+      client |= std::env::var_os("OXNOTE_CAPTION").is_some();
+    }
+    TitleState {
+      light: self.settings_file.appearance.light,
+      nav,
+      compact,
+      more: self.more,
+      touch_draws: self.host.pen_input().map(|pen| pen.router.borrow().touch_draws()),
+      name: match &self.doc {
+        Some(d) => d.title.clone(),
+        None => SharedString::new_static("oxnote"),
+      },
+      sync: self.doc.is_some().then(|| self.sync_label.clone()),
+      sync_open: self.sync_open,
+      settings_open: self.settings_open,
+      gear_focused: self.settings_button_focus.is_focused(window),
+      fullscreen,
+      maximized: window.is_maximized(),
+      controls: !fullscreen && (cfg!(windows) || client && cfg!(target_os = "linux")),
+    }
+  }
+
+  pub(super) fn tree_state(&self, width: f32, window: &Window) -> TreeState {
+    let tree = self.doc.as_ref().map(|d| &d.tree);
+    TreeState {
+      light: self.settings_file.appearance.light,
+      width,
+      open: tree.is_some(),
+      revision: tree.map_or(0, |t| t.revision()),
+      rows: tree.map_or(0, |t| t.visible.len()),
+      cursor: tree.map_or(0, |t| t.cursor),
+      focused: self.tree_focus.is_focused(window),
+      selected: self.selected,
+      loading: self.loading.current(),
+      status: self.status(),
+      zoom_percent: (self.view.zoom * 100.0).round() as i32,
+      last_switch_ms: self.last_switch_ms,
+    }
+  }
+
+  pub(super) fn dock_state(&self, width: f32) -> DockState {
+    let pen = self.tool.and_then(Tool::ink);
+    DockState {
+      light: self.settings_file.appearance.light,
+      place: self.settings_file.appearance.dock,
+      width,
+      tool: self.tool,
+      shown: self.shown_tool(),
+      pen: pen.map(|t| (t, *self.settings.tool(t))),
+    }
+  }
+
+  pub(super) fn draw_title_bar(&mut self, _: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    let Some(s) = self.title_bar.state() else {
+      return div().into_any_element();
+    };
+    let p = Palette::new(s.light);
+    let s = &s;
+    div()
+      .w_full()
+      .h(px(TITLE_HEIGHT))
+      .flex()
+      .flex_none()
+      .items_center()
+      .bg(rgb(p.rail))
+      .border_b_1()
+      .border_color(rgb(p.line))
+      .pl(px(if cfg!(target_os = "macos") && !s.fullscreen {
+        82.
+      } else {
+        6.
+      }))
+      .child(
+        p.toggle("navigation", "Notebook navigation", s.nav)
+          .relative()
+          .track_focus(&self.nav_focus)
+          .child(bounds_probe(self.nav_button.clone()))
+          .aria_expanded(s.nav)
+          .on_click(cx.listener(|this, _, window, cx| this.toggle_navigation(window, cx))),
+      )
+      .when(s.compact, |d| {
+        d.child(
+          p.toggle("more", "More", s.more)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_more(window, cx))),
+        )
+      })
+      .when(!s.compact, |d| d.child(self.commands(cx)))
+      .child(self.drag_area(&s.name))
+      .when_some(s.sync.as_ref(), |d, sync| {
+        d.child(
+          p.toggle("sync", sync.label, s.sync_open)
+            .relative()
+            .child(bounds_probe(self.sync_button.clone()))
+            .aria_label(sync.summary.clone())
+            .when(sync.warns, |b| b.text_color(rgb(p.warning)))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sync(window, cx))),
+        )
+      })
+      .child({
+        let gear_bounds = self.settings_button.clone();
+        p.toggle("settings", "", s.settings_open)
+          .relative()
+          .track_focus(&self.settings_button_focus)
+          .size(px(28.0))
+          .px_0()
+          .when(s.gear_focused, |d| d.border_color(rgb(p.accent)))
+          .aria_label("Settings")
+          .aria_expanded(s.settings_open)
+          .child(bounds_probe(gear_bounds))
+          .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(p.text)))
+          .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)))
+      })
+      .child(self.caption(s, cx))
+      .into_any_element()
+  }
+
+  pub(super) fn draw_tree_pane(&mut self, _: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    let Some(s) = self.tree_pane.state() else {
+      return div().into_any_element();
+    };
+    let p = Palette::new(s.light);
+    let switch = s.last_switch_ms.map(|ms| format!(" | page switch {ms:.1} ms"));
+    let info = format!(
+      "{} | {} | zoom {}%{}",
+      s.status,
+      self.host.name(),
+      s.zoom_percent,
+      switch.unwrap_or_default()
+    );
+    div()
+      .id("navigation-pane")
+      .bg(rgb(p.rail))
+      .when(s.rows > 0, |d| {
+        d.track_focus(&self.tree_focus)
+          .role(gpui::Role::Tree)
+          .aria_label("Notebook")
+          .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+      })
+      .flex()
+      .flex_col()
+      .relative()
+      .w(px(tree_width(s.width)))
+      .flex_none()
+      .h_full()
+      .border_r_1()
+      .border_color(rgb(p.line))
+      .py_1()
+      .px_1()
+      .when(s.open, |d| {
+        d.child(div().px_2().py_1().truncate().text_color(rgb(p.muted)).child(info))
+      })
+      // builds only the rows in view: a frame must not cost more in a larger notebook
+      .child(
+        uniform_list(
+          "tree",
+          s.rows,
+          cx.processor(|this, range: std::ops::Range<usize>, window, cx| this.rows(range, window, cx)),
+        )
+        .track_scroll(&self.tree_scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full(),
+      )
+      .when(s.rows == 0, |d| {
+        let hint = match self.loading.path().filter(|_| s.loading.is_some()) {
+          Some(path) => format!(
+            "Loading {}...",
+            path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
+          ),
+          None if s.open => "This notebook has no pages.".to_string(),
+          None => {
+            "Open a .oxnote folder, a .one or .onetoc2 file or a folder of them (Ctrl+O, Ctrl+Shift+O)".to_string()
+          }
+        };
+        d.child(
+          div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .p_3()
+            .text_color(rgb(p.muted))
+            .child(hint),
+        )
+      })
+      .into_any_element()
+  }
+
+  pub(super) fn draw_dock(&mut self, _: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    match self.dock.state() {
+      Some(s) => self.pen_row(&s, cx).into_any_element(),
+      None => div().into_any_element(),
+    }
+  }
+
+  pub(super) fn palette(&self) -> Palette {
+    Palette::new(self.settings_file.appearance.light)
+  }
+
+  pub(super) fn appearance_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let p = self.palette();
+    let prefs = self.settings_file.appearance;
+    div()
+      .flex()
+      .flex_col()
+      .flex_none()
+      .gap_2()
+      .child("Appearance")
+      .child(
+        div()
+          .flex()
+          .gap_1()
+          .children([("Dark", false), ("Light", true)].map(|(label, light)| {
+            p.toggle(label, label, prefs.light == light)
+              .relative()
+              .child(bounds_probe(self.choices[usize::from(light)].clone()))
+              .tab_index(5)
+              .flex_1()
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings_file.appearance.light = light;
+                this.settings_file.save(&this.settings);
+                cx.notify();
+              }))
+          })),
+      )
+      .child(div().mt_2().child("Pen dock"))
+      .child(
+        div()
+          .flex()
+          .gap_1()
+          .children(
+            [("Top", Dock::Top), ("Left", Dock::Left), ("Right", Dock::Right)].map(|(label, dock)| {
+              p.toggle(label, label, prefs.dock == dock)
+                .relative()
+                .child(bounds_probe(
+                  self.choices[match dock {
+                    Dock::Top => 2,
+                    Dock::Left => 3,
+                    Dock::Right => 4,
+                  }]
+                  .clone(),
+                ))
+                .tab_index(6)
+                .flex_1()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                  this.lay_out_by(window, cx, move |this, _, cx| {
+                    this.settings_file.appearance.dock = dock;
+                    this.settings_file.save(&this.settings);
+                    this.redraw = true;
+                    cx.notify();
+                  })
+                }))
+            }),
+          ),
+      )
+  }
+  fn caption(&self, s: &TitleState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let (p, maximized) = (Palette::new(s.light), s.maximized);
+    div().flex().items_center().flex_none().h_full().when(s.controls, |d| {
+      d.children(
+        [
+          ("minimize", "−", 1),
+          ("maximize", if maximized { "❐" } else { "□" }, 2),
+          ("close", "×", 3),
+        ]
+        .map(|(id, label, i)| {
+          let [hover, pressed] = p.caption_fills(id == "close");
+          let look = |[fill, text]: [gpui::Rgba; 2]| move |s: gpui::StyleRefinement| s.bg(fill).text_color(text);
+          let glyph = |[_, text]: [gpui::Rgba; 2]| move |s: gpui::StyleRefinement| s.text_color(text);
+          div()
+            .id(id)
+            .group(id)
+            .role(gpui::Role::Button)
+            .aria_label(id)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w(px(38.))
+            .h_full()
+            .text_size(px(16.))
+            .relative()
+            .child(bounds_probe(self.caption[i].clone()))
+            .hover(look(hover))
+            .active(look(pressed))
+            .when(!cfg!(windows), |d| {
+              d.on_click(cx.listener(move |this, _, w, cx| match id {
+                "minimize" => w.minimize_window(),
+                "maximize" => w.zoom_window(),
+                _ => {
+                  this.try_shutdown(w, cx);
+                }
+              }))
+            })
+            .map(|d| {
+              if id == "maximize" && maximized {
+                d.child(label)
+              } else {
+                let svg = icon(id, p.text).map(|svg| {
+                  svg
+                    .id("glyph")
+                    .group_hover(id, glyph(hover))
+                    .group_active(id, glyph(pressed))
+                });
+                d.children(svg)
+              }
+            })
+        }),
+      )
+    })
+  }
+  /// Tells GPUI which parts of the window Windows takes for its title bar and its buttons. GPUI forgets that with every
+  /// frame and does not repeat it for a view it keeps, so it cannot be part of the title bar.
+  pub(super) fn caption_areas(&self, _cx: &Context<Self>) -> impl IntoElement + use<> {
+    let buttons = self.title_bar.shown.as_ref().is_some_and(|s| s.controls);
+    let n = if buttons { CAPTION.len() } else { 1 };
+    let slots = self.caption.clone();
+    #[cfg(gui_test)]
+    let viewer = _cx.entity();
+    canvas(
+      move |_, window, _| {
+        std::array::from_fn::<_, 4, _>(|i| {
+          let bounds = (*slots[i].borrow()).filter(|_| i < n)?;
+          Some((CAPTION[i], window.insert_hitbox(bounds, HitboxBehavior::Normal)))
+        })
+      },
+      move |_, told, window, _cx| {
+        #[cfg(gui_test)]
+        viewer.update(_cx, |this, _| {
+          this.caption_told = told.iter().flatten().cloned().collect()
+        });
+        for (area, hitbox) in told.into_iter().flatten() {
+          window.insert_window_control_hitbox(area, hitbox);
+        }
+      },
+    )
+    .absolute()
+    .size_0()
+  }
+
+  fn drag_area(&self, name: &str) -> impl IntoElement + use<> {
+    let name = name.to_owned();
+    div()
+      .id("drag")
+      .flex_1()
+      .min_w(px(44.))
+      .h_full()
+      .flex()
+      .items_center()
+      .justify_center()
+      .overflow_hidden()
+      .relative()
+      .child(bounds_probe(self.caption[0].clone()))
+      .when(!cfg!(windows), |d| {
+        let dragging = self.title_drag.clone();
+        let pressed = dragging.clone();
+        let released = dragging.clone();
+        d.on_mouse_up(MouseButton::Left, move |_, _, _| released.set(false))
+          .on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true))
+          .on_mouse_move(move |e, w, _| {
+            if dragging.replace(false) && e.pressed_button == Some(MouseButton::Left) {
+              w.start_window_move()
+            }
+          })
+          .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position))
+          .on_click(|e, w, _| {
+            if e.click_count() == 2 {
+              if cfg!(target_os = "macos") {
+                w.titlebar_double_click()
+              } else {
+                w.zoom_window()
+              }
+            }
+          })
+      })
+      .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+  }
+}
+
+pub(super) fn resize_edges(window: &Window) -> Vec<gpui::Div> {
+  use gpui::ResizeEdge::*;
+  if !cfg!(target_os = "linux")
+    || window.is_maximized()
+    || window.is_fullscreen()
+    || !matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+  {
+    return Vec::new();
+  }
+  [Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight]
+    .into_iter()
+    .map(|edge| {
+      let d = div()
+        .absolute()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, w, _| w.start_window_resize(edge));
+      let corner = px(8.);
+      let thickness = px(4.);
+      match edge {
+        Top => d
+          .top_0()
+          .left_0()
+          .w_full()
+          .h(thickness)
+          .cursor(CursorStyle::ResizeUpDown),
+        Bottom => d
+          .bottom_0()
+          .left_0()
+          .w_full()
+          .h(thickness)
+          .cursor(CursorStyle::ResizeUpDown),
+        Left => d
+          .left_0()
+          .top_0()
+          .h_full()
+          .w(thickness)
+          .cursor(CursorStyle::ResizeLeftRight),
+        Right => d
+          .right_0()
+          .top_0()
+          .h_full()
+          .w(thickness)
+          .cursor(CursorStyle::ResizeLeftRight),
+        TopLeft => d
+          .top_0()
+          .left_0()
+          .size(corner)
+          .cursor(CursorStyle::ResizeUpLeftDownRight),
+        TopRight => d
+          .top_0()
+          .right_0()
+          .size(corner)
+          .cursor(CursorStyle::ResizeUpRightDownLeft),
+        BottomLeft => d
+          .bottom_0()
+          .left_0()
+          .size(corner)
+          .cursor(CursorStyle::ResizeUpRightDownLeft),
+        BottomRight => d
+          .bottom_0()
+          .right_0()
+          .size(corner)
+          .cursor(CursorStyle::ResizeUpLeftDownRight),
+      }
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use gpui::{AbsoluteLength, DefiniteLength, Length};
+
+  use super::*;
+
+  #[test]
+  fn window_buttons_look_pressed_and_the_cross_shows_on_red() {
+    for light in [false, true] {
+      let p = Palette::new(light);
+      for close in [false, true] {
+        let [hover, pressed] = p.caption_fills(close);
+        assert_ne!(hover, pressed);
+        for [fill, glyph] in [hover, pressed] {
+          let luma = |c: gpui::Rgba| 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+          assert!((luma(fill) - luma(glyph)).abs() > 0.4, "light: {light}, close: {close}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn the_sync_button_warns_of_lost_edits_but_not_of_merged_ones() {
+    use oxnote_store::MemoryStorage;
+    let nb = oxnote_core::Notebook::new("N");
+    let store = Store::create(MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    let mut status = store.sync_status();
+    let button = |s: &SyncStatus| {
+      let b = SyncButton::of(Some(s));
+      (b.label, b.warns)
+    };
+    assert_eq!(button(&status), ("Sync", false));
+    (status.conflict_count, status.merged_count) = (2, 2);
+    assert_eq!(button(&status), ("Sync", false));
+    status.conflict_count = 3;
+    assert_eq!(button(&status), ("Sync: lost edits", true));
+    assert!(
+      SyncButton::of(Some(&status))
+        .summary
+        .contains("1 conflict with lost edits")
+    );
+    status.writable = false;
+    assert_eq!(button(&status), ("Sync !", true));
+    assert_eq!(SyncButton::of(None).label, "Read-only");
+  }
+
+  fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f32 {
+    let light = |c: gpui::Rgba| {
+      let [r, g, b] = [c.r, c.g, c.b].map(|v| match v <= 0.04045 {
+        true => v / 12.92,
+        false => ((v + 0.055) / 1.055).powf(2.4),
+      });
+      0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+  }
+
+  #[test]
+  fn a_selected_control_looks_selected_under_the_pointer() {
+    for p in [true, false].map(Palette::new) {
+      let ([_, hovered], [selected, selected_hovered]) = (p.fills(false), p.fills(true));
+      assert_eq!(selected_hovered, selected);
+      assert_ne!(selected_hovered, hovered);
+      for behind in [p.panel, p.rail] {
+        assert_ne!(selected, rgb(behind));
+      }
+    }
+  }
+
+  #[test]
+  fn the_stroke_sample_shows_in_every_colour_and_keeps_its_place() {
+    for p in [true, false].map(Palette::new) {
+      for tool in [InkTool::Pen, InkTool::Pencil, InkTool::Highlighter] {
+        let presets = Presets::of(tool);
+        for (color, width) in (presets.colors.iter()).flat_map(|c| presets.widths_mm.iter().map(move |w| (c, *w))) {
+          let mut sample = p.stroke_sample(color.color, width);
+          let style = sample.style();
+          let fill = style
+            .background
+            .as_ref()
+            .and_then(gpui::Fill::color)
+            .and_then(|b| b.as_solid());
+          let edge = style.border_color.or(fill).unwrap();
+          let seen = contrast(edge.into(), rgb(p.panel));
+          assert!(seen >= 3.0, "{} at {seen:.2}:1", color.name);
+          let Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(height)))) = style.size.height
+          else {
+            panic!("a fixed height");
+          };
+          assert!(height <= px(SAMPLE_HEIGHT), "{width} mm: {height:?}");
+        }
+      }
+    }
+  }
+}

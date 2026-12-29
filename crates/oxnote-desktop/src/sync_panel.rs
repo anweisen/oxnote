@@ -1,30 +1,6 @@
 //! What the sync panel shows: the header button's label and one colored row per status line.
 
-use oxnote_store::{Level, Storage, Store, StoreError, SyncStatus};
-
-pub struct PanelRow {
-  pub text: String,
-  pub color: u32,
-}
-
-pub fn color(level: Level) -> u32 {
-  match level {
-    Level::Ok => 0x9aa0aa,
-    Level::Info => 0xe6e6e6,
-    Level::Problem => 0xe5a50a,
-  }
-}
-
-pub fn rows(status: &SyncStatus) -> Vec<PanelRow> {
-  status
-    .lines()
-    .into_iter()
-    .map(|l| PanelRow {
-      color: color(l.level),
-      text: l.text,
-    })
-    .collect()
-}
+use oxnote_store::{Storage, Store, SyncStatus};
 
 /// `None` is a OneNote import: it has no folder to sync.
 pub fn label(status: Option<&SyncStatus>) -> String {
@@ -34,15 +10,9 @@ pub fn label(status: Option<&SyncStatus>) -> String {
   }
 }
 
-/// Why an edit may not start: another process writes the notebook as this device, or this device's own log cannot be
-/// read, so a stroke drawn now could not be saved. `None` when edits may start (a OneNote import has no store; the
-/// editor refuses those edits itself).
+/// Why the store cannot save an edit now. A OneNote import has no store and the editor refuses its edits itself.
 pub fn edit_refusal<S: Storage, C: Storage>(store: Option<&Store<S, C>>) -> Option<String> {
-  let store = store?;
-  if store.is_read_only() {
-    return Some(StoreError::ReadOnly.to_string());
-  }
-  (!store.writable()).then(|| StoreError::OwnLogUnreadable.to_string())
+  Some(store?.pause_reason()?.to_string())
 }
 
 /// Whether a folder poll recomputes the cached status. `writable`: the store's `writable()` now (`None` without a
@@ -65,7 +35,7 @@ pub fn needs_update(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_store::{DeviceStatus, MemoryStorage, Unreadable};
+  use oxnote_store::{DeviceStatus, Level, MemoryStorage, Unreadable};
   use uuid::Uuid;
 
   fn device(this_device: bool) -> DeviceStatus {
@@ -106,27 +76,26 @@ mod tests {
       path: "log/y".into(),
       error: "denied".into(),
     });
-    let rows = rows(&s);
+    let rows = s.lines();
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0].color, 0x9aa0aa);
-    assert_eq!(rows[1].color, 0x9aa0aa);
+    assert_eq!(rows[0].level, Level::Ok);
+    assert_eq!(rows[1].level, Level::Ok);
     assert_eq!(
       rows[2].text,
       "log/x/00000001.jsonl: last line incomplete, still syncing"
     );
-    assert_eq!(rows[2].color, 0xe5a50a);
+    assert_eq!(rows[2].level, Level::Problem);
     assert_eq!(rows[3].text, "log/y: cannot be read: denied");
-    assert_eq!(rows[3].color, 0xe5a50a);
-    assert_eq!(color(Level::Info), 0xe6e6e6);
+    assert_eq!(rows[3].level, Level::Problem);
   }
 
   #[test]
   fn paused_edits_are_a_problem_row() {
     let mut s = status(vec![device(true)]);
     s.writable = false;
-    let rows = rows(&s);
+    let rows = s.lines();
     assert_eq!(rows[1].text, "edits paused: this device's log cannot be read");
-    assert_eq!(rows[1].color, 0xe5a50a);
+    assert_eq!(rows[1].level, Level::Problem);
     assert_eq!(label(Some(&s)), "Sync: 1 sync problem");
   }
 
@@ -186,6 +155,27 @@ mod tests {
       edit_refusal(Some(&paused)).as_deref(),
       Some("this device's log cannot be read right now, edits are paused until it can")
     );
+  }
+
+  #[test]
+  fn edits_are_refused_with_what_is_wrong_with_the_folder() {
+    let nb = oxnote_core::Notebook::new("N");
+    let mut s = Store::create(MemoryStorage::new(), nb.id, Uuid::new_v4()).unwrap();
+    let format = oxnote_store::FOLDER_FORMAT + 1;
+    let header = |id: Uuid, format: u32| format!(r#"{{"format":{format},"notebook":"{id}"}}"#);
+    for (bad, why) in [
+      (header(nb.id.0, format), format!("this notebook has format {format}")),
+      (
+        header(Uuid::new_v4(), format - 1),
+        "the folder holds another notebook".into(),
+      ),
+      ("{".into(), "oxnote.json".into()),
+    ] {
+      s.storage_mut().put("oxnote.json", bad.into_bytes());
+      let _ = s.refresh();
+      let refusal = edit_refusal(Some(&s)).unwrap();
+      assert!(refusal.starts_with(&why), "{refusal}");
+    }
   }
 
   #[test]

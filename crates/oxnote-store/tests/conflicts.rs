@@ -1202,3 +1202,32 @@ fn a_deleted_blocks_writes_do_not_count_for_its_page() {
   assert_eq!(conflicts(&a), []);
   assert_eq!(conflicts(&b), []);
 }
+
+#[test]
+fn edits_lost_with_a_delete_of_several_pages_are_all_listed() {
+  let (mut a, mut b, s, p) = pair();
+  let q = PageId::new();
+  a.apply(vec![create_page(q, s, "a9", "q")], 2).unwrap();
+  exchange(&mut a, &mut b);
+  let edits = [p, q].map(|id| Op::DeletePage { id });
+  a.apply(vec![Op::TreeEdits { edits: edits.into() }], 3).unwrap();
+  let title = |id| Op::UpdatePage {
+    id,
+    title: Some("late".into()),
+    level: None,
+    section: None,
+    pos: None,
+    modified_ms: None,
+  };
+  b.apply([p, q].map(title).into(), 3).unwrap();
+  exchange(&mut a, &mut b);
+  for store in [&a, &b] {
+    let status = store.sync_status();
+    let lost = status.conflicts.iter().filter(|c| c.kind == ConflictKind::DeleteWon);
+    let mut lost: Vec<_> = lost.map(|c| c.item).collect();
+    lost.sort();
+    let mut want = vec![p.0, q.0];
+    want.sort();
+    assert_eq!(lost, want);
+  }
+}

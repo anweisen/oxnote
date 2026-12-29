@@ -24,7 +24,7 @@ use crate::stroke_index::{InkStatsDelta, StrokeIndex, add_to_few, same_ids, stro
 use crate::text::{TextBase, TextDocs, TextId, TextRef, WriterSlot, random_client};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
-const MAX_DEPTH: usize = 64;
+pub const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -693,6 +693,12 @@ impl State {
     self.pages.get(&self.block_page(block)?)?.stroke_at(block, id)
   }
 
+  /// [`PageData::had_stroke`] on a loaded page.
+  pub fn had_stroke(&self, block: BlockId, id: StrokeId) -> bool {
+    let page = self.block_page(block).and_then(|p| self.pages.get(&p));
+    page.is_some_and(|p| p.had_stroke(block, id))
+  }
+
   /// The last stroke of an ink block on a loaded page, also if it is erased.
   pub fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
     self.pages.get(&self.block_page(block)?)?.last_stroke(block)
@@ -871,6 +877,15 @@ impl State {
     self.sync_stats(home);
   }
 
+  /// Apart from [`State::apply`]: the recursion in it made every operation slower.
+  #[cold]
+  #[inline(never)]
+  fn apply_each(&mut self, edits: Vec<Op>, stamp: Stamp) {
+    for op in edits {
+      self.apply(op, stamp);
+    }
+  }
+
   /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks). A text update
   /// can be put off, as the next one of the same block costs little more than itself: [`State::read_texts`] before
   /// anything but another operation looks at the text or moves its page out of memory. Returns the block that got
@@ -893,6 +908,7 @@ impl State {
       self.read_text(block, &updates);
     }
     match op {
+      Op::TreeEdits { edits } => self.apply_each(edits, stamp),
       Op::SetNotebook { name, color } => {
         if let Some(name) = name {
           self.meta.name = name;

@@ -34,6 +34,19 @@ fuzz_target!(|data: &[u8]| {
     "log/00000000-0000-0000-0000-000000000002-LAPTOP/00000000.jsonl",
     other.to_vec(),
   );
+  // a line that a failed write left and the next one made void
+  let mut void = storage.clone();
+  void.put(one, [version, b"{\"v\":1,\"seq\"\x18\n"].concat());
+  if version.ends_with(b"\n")
+    && let (Ok(a), Ok(b)) = (
+      Store::open(storage.clone(), Uuid::from_u128(3)),
+      Store::open(void, Uuid::from_u128(3)),
+    )
+  {
+    assert!(a.notebook() == b.notebook(), "a void line changes the state");
+    // a last line that does not parse is no longer the last one
+    assert!(!a.warnings().is_empty() || b.warnings().is_empty());
+  }
   let mut swapped = storage.clone();
   swapped.put(one, other.to_vec());
   swapped.put(copy, version.to_vec());

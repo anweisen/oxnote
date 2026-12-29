@@ -90,6 +90,10 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 - (2026-12-24) A deleted block is hidden, not gone (M12-14): it keeps its id and content and every op still applies to
   it, undo writes `restore_block`, and the highest `turn` in the logs decides whether it is there. Never copy a block
   under a new id to bring it back: two devices would make two. Pages, sections and groups still end with their delete.
+- (2026-12-29) Shared code first (user): behaviour that more than one platform needs (list rows, search, which menu
+  entries exist and when, the settings list, editing rules) belongs in the shared Rust crates, and the shells only draw
+  it and pass input on. Agents move such code on their own when they meet it, without asking, as long as every platform
+  behaves the same and none gets slower.
 
 ## Gotchas
 

@@ -55,6 +55,9 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M17 | Logo and app icons | in progress | [m17](milestones/m17-logo-and-app-icons.md) | [spec](specs/2026-12-20-m17-logo-and-app-icons-design.md) | [plan](plans/2026-12-20-m17-logo-and-app-icons.md) |
 | M18 | Pen UX | in progress | [m18](milestones/m18-pen-ux.md) | [spec](specs/2026-12-22-m18-pen-ux-design.md) | [plan](plans/2026-12-22-m18-pen-ux.md) |
 | M19 | Responsiveness | in progress | [m19](milestones/m19-responsiveness.md) | none | none |
+| M20 | UI redesign | in progress | [m20](milestones/m20-ui-redesign.md) | [spec](specs/2026-12-28-m20-ui-redesign-design.md) | [plan](plans/2026-12-28-m20-ui-redesign.md) |
+| M21 | Languages | open | [m21](milestones/m21-languages.md) | none | none |
+| M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
 
 Suggested order (2026-12-22): M19 first (user reports), then M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
 M16, M18 (after M10-6 and M16-2), M12, M13; M7 when a Mac is available.

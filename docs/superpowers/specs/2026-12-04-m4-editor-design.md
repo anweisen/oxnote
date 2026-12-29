@@ -222,3 +222,38 @@ reports.
 
 Shape recognition, handwriting recognition, rich text beyond bold/italic, partial (point) eraser, rotation, PDF
 insertion (M5), sync UI (M6), iPad (M7).
+
+## Tree commands (M20-7, 2026-12-28)
+
+`Editor::tree_edit(TreeEdit)` creates, renames, indents, outdents and deletes pages, sections and groups for every host,
+`tree_facts` counts what a delete takes along. Undo and redo steps on pages deleted here leave the history, the rest
+stays valid.
+
+The editor closes the open page only when the page, its section or a group around it has a tombstone: no page is open,
+the gesture, text box and selection are dropped, and the undo history loses its steps on that page. A page the tree does
+not show for another reason (its log or that of an ancestor is away, with or without a sign of it, or groups were moved
+into each other) stays open with its text box and stroke; what is written meanwhile appears when the data returns.
+
+`settle` stores typed text and a stroke in progress. The `revision` of `tree_facts` covers ids, names, parents, kinds,
+positions, page levels and counts. If it differs, `delete_unchanged` fails with `Changed` and deletes nothing; typed
+text and a running stroke are stored all the same.
+
+A finished gesture that cannot be stored (a pause, a full disk, a folder without write access) stays visible and is held
+in one queue (`editor/held.rs`). It is stored by the same code as a live lift, in order, as one undo step. It waits
+while the log of a stroke or block it changes is away and ends when that was deleted, or its page. Each refresh tries
+again and reports each distinct cause once. After a failed append the log is read again and only what is missing is
+written, worked out anew and behind the line that was cut off, which becomes void (M2 spec). What is taken back
+meanwhile, or ends with its page, is not written and leaves nothing. A stroke keeps its id, those of its marks and that
+of the new layer from the first try on, so it is there once also if the first try arrives later.
+Palm rejection and undo also take back held gestures, undo also during a pause; what is undone while it waits
+cannot be redone. `undo_many(n)` is n single undos. While a gesture waits on a failing write no other begins. A store
+that never could write keeps nothing. `take_dropped` reports typed text and strokes that ended because another device
+deleted their box or page, which is no error, whatever notices it; the shells ask after every refresh, also a failed
+one, and tell the user. Limit: a palm stroke stored before an older erase whose log returns in the same moment stays.
+
+Choosing a tool always takes effect, also when it returns an error. Text that cannot be written stays visible without a
+caret, as an entry of the same queue, and is written before anything drawn after it. After an error from an input call,
+`has_pending_input()` tells whether the input is kept and tried again or gone.
+
+An open text box closes only on evidence of a delete. Typed text whose box is away
+is saved as a new box when it is closed, so there are two when the old one returns.

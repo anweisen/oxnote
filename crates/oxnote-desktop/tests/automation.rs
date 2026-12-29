@@ -2380,14 +2380,16 @@ impl Other {
 
   fn wait(&self, c: &mut Client) -> Duration {
     let start = Instant::now();
-    loop {
-      let content = c.ok(json!({"cmd": "state"}))["content"].clone();
-      if content[1].as_f64().unwrap() + content[3].as_f64().unwrap() > f64::from(self.y) {
-        return start.elapsed();
-      }
+    while !self.shown(c) {
       assert!(start.elapsed() < 2 * QUICK, "never shown");
       std::thread::sleep(Duration::from_millis(20));
     }
+    start.elapsed()
+  }
+
+  fn shown(&self, c: &mut Client) -> bool {
+    let content = state(c)["content"].clone();
+    content[1].as_f64().unwrap() + content[3].as_f64().unwrap() > f64::from(self.y)
   }
 }
 
@@ -2435,22 +2437,30 @@ fn changes_of_others_do_not_wait_for_the_comparison() {
   assert_eq!(quit(app, c, &notebook), 3);
 }
 
-/// The folder is looked at between two strokes, not a whole interval later.
+/// The folder is looked at between two strokes: soon after the lift if that is quick, else a whole interval after the
+/// look that the stroke put off. The app says how long a look waited: how late it shows depends on the machine.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_stroke_puts_the_look_at_the_folder_off_only_while_it_is_drawn() {
-  let dir = TempDir::new("look");
-  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
-  c.ok(json!({"cmd": "tool", "name": "pen"}));
-  other.shown_after(&mut c);
-  // the next look comes 2 s after that one, while the pen is down
-  c.ok(pointer("pen", "down", &[(300.0, 300.0)], json!({})));
-  other.draw();
-  std::thread::sleep(Duration::from_millis(2300));
-  c.ok(pointer("pen", "up", &[(330.0, 330.0)], json!({})));
-  let took = other.wait(&mut c);
-  assert!(took < Duration::from_secs(1), "{took:?}");
-  assert_eq!(quit(app, c, &notebook), 4);
+  // every look counts as quick, or none
+  for (limit, waited_ms) in [("60000", 200), ("0", 2000)] {
+    let dir = TempDir::new("look");
+    let (app, mut c, notebook, mut other) = synced_ink(&dir, &[("OXNOTE_QUICK_LOOK_MS", limit)]);
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    c.ok(pointer("pen", "down", &[(300.0, 300.0)], json!({})));
+    other.draw();
+    let start = Instant::now();
+    while state(&mut c)["looks"]["put_off"] == 0 {
+      assert!(!other.shown(&mut c), "looked during the stroke");
+      assert!(start.elapsed() < 2 * QUICK, "never put off");
+      std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!other.shown(&mut c), "looked during the stroke");
+    c.ok(pointer("pen", "up", &[(330.0, 330.0)], json!({})));
+    other.wait(&mut c);
+    assert_eq!(state(&mut c)["looks"]["waited_ms"], waited_ms, "limit {limit}");
+    assert_eq!(quit(app, c, &notebook), 3);
+  }
 }
 
 /// The retry of a notebook closed since belongs to it: it does not shorten the wait of the one open now.
@@ -2942,7 +2952,8 @@ fn text_tool_touch_on_paused_notebook_pans_and_refuses_cleanly() {
   std::fs::write(config.join("oxnote").join("device-id"), &device).unwrap();
   let own = notebook.join("log").join(device);
   std::fs::create_dir_all(&own).unwrap();
-  std::fs::write(own.join(".00000000.jsonl.icloud"), "").unwrap();
+  let placeholder = own.join(".00000000.jsonl.icloud");
+  std::fs::write(&placeholder, "").unwrap();
 
   let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
   c.ok(json!({"cmd": "tool", "name": "text"}));
@@ -2989,7 +3000,19 @@ fn text_tool_touch_on_paused_notebook_pans_and_refuses_cleanly() {
     after_extra["frame_ms"]["n"], 0,
     "swallowed moves after refusal must not trigger redraws: before={before_extra} after={after_extra}"
   );
-  assert_eq!(state(&mut c)["text_caret"], Value::Null);
+  let s = state(&mut c);
+  assert_eq!(s["text_caret"], Value::Null);
+
+  // the status says so for as long as it is true
+  let paused = &s["status"];
+  assert!(paused.as_str().unwrap().contains("paused"), "{paused}");
+  std::fs::remove_file(placeholder).unwrap();
+  let start = Instant::now();
+  while state(&mut c)["status"] == *paused {
+    assert!(start.elapsed() < Duration::from_secs(10), "still {paused}");
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  assert!(state(&mut c)["status"].as_str().unwrap().contains("pages"));
 
   stop(app, c);
 }
@@ -3310,6 +3333,78 @@ fn pen_settings_draw_and_survive_a_restart() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn keyboard_disclosure_leaves_the_current_page_open() {
+  let (_dir, _, _, app, mut c) = open_fixture("tree-disclosure");
+  let initial = state(&mut c);
+  for keys in ["shift-tab", "home", "left"] {
+    c.ok(json!({"cmd":"key","keys":keys}));
+    c.ok(json!({"cmd":"wait_idle"}));
+  }
+  let folded = state(&mut c);
+  assert_eq!(folded["focus"], "tree");
+  assert!(folded["tree_rows"].as_u64().unwrap() < initial["tree_rows"].as_u64().unwrap());
+  assert_eq!(folded["content"], initial["content"]);
+  c.ok(json!({"cmd":"key","keys":"right"}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  assert_eq!(state(&mut c)["tree_rows"], initial["tree_rows"]);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn narrow_settings_leave_room_for_the_zoom_badge_beside_a_side_dock() {
+  let (_dir, _, _, app, mut c) = open_fixture("side-settings");
+  click_settings_button(&mut c);
+  click_settings_item(&mut c, "right");
+  c.ok(json!({"cmd":"resize","width":440.0,"height":500.0}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let narrow = state(&mut c);
+  assert!(narrow["canvas"][2].as_f64().unwrap() >= 100.0, "{}", narrow["canvas"]);
+  assert!(narrow["settings_panel"][2].as_f64().unwrap() >= 220.0);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_controls_preserve_the_page_and_reserve_the_dock() {
+  let (_dir, _, _, app, mut c) = open_fixture("shell-layout");
+  let initial = state(&mut c);
+  let canvas = &initial["canvas"];
+  eprintln!("Initial canvas {canvas}");
+  assert_eq!(initial["appearance"], json!({"dock":"top","light":false}));
+  let (x, y) = centre(&initial["nav_button"]);
+  c.ok(json!({"cmd":"click","x":x,"y":y}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let full = state(&mut c);
+  eprintln!("Collapsed canvas {}", full["canvas"]);
+  assert!(full["canvas"][2].as_f64().unwrap() > canvas[2].as_f64().unwrap());
+  click_settings_button(&mut c);
+  click_settings_item(&mut c, "light");
+  assert_eq!(state(&mut c)["appearance"]["light"], true);
+  for dock in ["left", "right", "top"] {
+    click_settings_item(&mut c, dock);
+    assert_eq!(state(&mut c)["appearance"]["dock"], dock);
+    click_settings_button(&mut c);
+    let before = state(&mut c);
+    eprintln!("{dock} canvas {}", before["canvas"]);
+    assert_eq!(before["content"], initial["content"]);
+    if dock == "top" {
+      assert_eq!(before["canvas"], full["canvas"]);
+    } else {
+      assert!(before["canvas"][3].as_f64().unwrap() > canvas[3].as_f64().unwrap());
+    }
+    for name in ["pen", "eraser"] {
+      c.ok(json!({"cmd":"tool","name":name}));
+      c.ok(json!({"cmd":"wait_idle"}));
+      assert_eq!(state(&mut c)["canvas"], before["canvas"]);
+    }
+    click_settings_button(&mut c);
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn the_canvas_stays_when_the_tool_changes() {
   let (_dir, _, _, app, mut c) = open_fixture("pen-row");
   let hand = state(&mut c);
@@ -3506,9 +3601,7 @@ fn settings_close_restores_viewer_focus_and_shortcuts() {
   // 5. Clicking Sync button closes Settings (mutual exclusion) and keeps viewer focus
   click_settings_button(&mut c);
   assert_eq!(state(&mut c)["settings_open"], true);
-  let tb = state(&mut c)["toolbar"].as_array().unwrap().clone();
-  // Sync button sits immediately before info and gear button
-  let (sx, sy) = centre(&tb[tb.len() - 3]);
+  let (sx, sy) = centre(&state(&mut c)["sync_button"]);
   c.ok(json!({"cmd": "click", "x": sx, "y": sy}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["settings_open"], false, "Sync closes Settings");
@@ -4061,7 +4154,8 @@ fn a_pen_on_a_read_only_notebook_draws_nothing_and_says_so() {
     c.ok(pointer_at(kind, "move", (340.0, 320.0), 1008));
     assert_eq!(state(&mut c)["pen_wet"], Value::Null, "{kind}");
     c.ok(pointer_at(kind, "up", (340.0, 320.0), 1016));
-    let said = status(&mut c);
+    status(&mut c);
+    let said = state(&mut c)["notice"].to_string();
     assert!(said.contains("read-only"), "{kind}: {said}");
   }
   stop(app, c);
@@ -4080,12 +4174,29 @@ fn a_closed_notebook_leaves_no_ink_of_the_pen() {
   c.ok(pointer_at("pen", "down", (300.0, 300.0), 1000));
   c.ok(pointer_at("pen", "move", (340.0, 320.0), 1008));
   assert_eq!(state(&mut c)["pen_wet"], 2);
-  // opening it again closes it first, then fails
-  std::fs::write(notebook.join("oxnote.json"), b"damaged").unwrap();
-  let answer = c.send(&json!({"cmd": "open", "path": notebook})).unwrap();
-  assert_eq!(answer["ok"], false, "{answer}");
+  let drawn = strokes(&notebook);
+  // closes it first
+  c.ok(json!({"cmd": "open", "path": notebook}));
   assert_eq!(state(&mut c)["pen_wet"], Value::Null);
   c.ok(pointer_at("pen", "up", (340.0, 320.0), 1016));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(strokes(&notebook), drawn + 1);
+
+  // one that has to stay open shows the stroke itself, and once
+  c.ok(pointer_at("pen", "down", (300.0, 300.0), 2000));
+  c.ok(pointer_at("pen", "move", (340.0, 320.0), 2008));
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  std::fs::write(&header, b"damaged").unwrap();
+  let answer = c.send(&json!({"cmd": "open", "path": notebook})).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  let s = state(&mut c);
+  assert_eq!([&s["pen_wet"], &s["blank"]], [&Value::Null, &json!(false)]);
+  assert_ne!(s["close_error"], Value::Null);
+  c.ok(pointer_at("pen", "up", (340.0, 320.0), 2016));
+  std::fs::write(&header, &good).unwrap();
+  until_state(&mut c, "close_error", Value::Null);
+  assert_eq!(strokes(&notebook), drawn + 2);
   stop(app, c);
 }
 
@@ -4348,4 +4459,2867 @@ fn a_shortcut_traces_frames() {
   // the pointer may move in the same frame and then names it
   let undone = |f: &Value| f["input"] == "key" && f["redraw"] == "edit" && f["input_to_present_ms"].is_number();
   assert!(frames.iter().any(undone), "{frames:?}");
+}
+
+fn shell_key(c: &mut Client, keys: &str) {
+  c.ok(json!({"cmd":"key","keys":keys}));
+  c.ok(json!({"cmd":"wait_idle"}));
+}
+
+fn shell_click(c: &mut Client, bounds: &Value) {
+  let (x, y) = centre(bounds);
+  c.ok(json!({"cmd":"click","x":x,"y":y}));
+  c.ok(json!({"cmd":"wait_idle"}));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_dismissal_440() {
+  check_dismissal(440.);
+}
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_dismissal_800() {
+  check_dismissal(800.);
+}
+fn check_dismissal(width: f32) {
+  let (_dir, _, _, app, mut c) = open_fixture("dismissal");
+  c.ok(json!({"cmd":"resize","width":width,"height":700.}));
+  c.ok(json!({"cmd":"tool","name":"pen"}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  click_settings_button(&mut c);
+  let before = state(&mut c);
+  c.ok(pen("down", &[(30., 140.)]));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let after = state(&mut c);
+  assert_eq!(after["settings_open"], false);
+  assert_eq!(before["canvas"][0], after["canvas"][0]);
+  c.ok(pen("up", &[]));
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_scrolled_pressure() {
+  let (_dir, _, _, app, mut c) = open_fixture("pressure-scroll");
+  c.ok(json!({"cmd":"resize","width":800.,"height":320.}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  click_settings_button(&mut c);
+  let panel = state(&mut c)["settings_panel"].clone();
+  let (x, y) = centre(&panel);
+  c.ok(json!({"cmd":"scroll_window","x":x,"y":y,"dy":-600.}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let strong = state(&mut c)["settings_items"]["response:strong"].clone();
+  assert!(centre(&strong).1 < 320., "{strong}");
+  shell_click(&mut c, &strong);
+  let after = state(&mut c);
+  assert_eq!(after["settings_open"], true);
+  assert_eq!(after["settings"]["pen"]["response"], "strong");
+  assert_eq!(after["settings_panel"], panel);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_delete_tree() {
+  check_shell_delete("tree", &["shift-tab"]);
+}
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_delete_appearance() {
+  check_shell_delete("appearance", &["ctrl-,", "end", "tab"]);
+}
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_delete_dock() {
+  check_shell_delete("dock", &["ctrl-,", "end", "tab", "tab", "tab"]);
+}
+fn check_shell_delete(name: &str, keys: &[&str]) {
+  let (_dir, _, _, app, mut c) = open_fixture(name);
+  c.ok(json!({"cmd":"tool","name":"pen"}));
+  c.ok(pen("down", &[(200., 220.)]));
+  c.ok(pen("move", &[(220., 220.)]));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd":"wait_idle"}));
+  c.ok(json!({"cmd":"tool","name":"lasso"}));
+  c.ok(pen("down", &[(160., 190.)]));
+  c.ok(pen("move", &[(260., 190.), (260., 250.), (160., 250.), (160., 190.)]));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let selected = state(&mut c)["selection_count"].clone();
+  assert!(selected.as_u64().unwrap() > 0);
+  for key in keys {
+    shell_key(&mut c, key);
+  }
+  assert_ne!(state(&mut c)["focus"], "viewer");
+  if name == "tree" {
+    shell_key(&mut c, "ctrl-,");
+    shell_key(&mut c, "escape");
+    shell_key(&mut c, "delete");
+    assert_eq!(
+      state(&mut c)["selection_count"],
+      selected,
+      "Settings must return to the tree"
+    );
+    assert_eq!(state(&mut c)["focus"], "tree");
+    c.ok(json!({"cmd":"resize","width":800.,"height":700.}));
+    c.ok(json!({"cmd":"wait_idle"}));
+    shell_key(&mut c, "ctrl-,");
+    shell_key(&mut c, "escape");
+    assert_eq!(state(&mut c)["focus"], "tree", "the temporarily hidden tree returns");
+  }
+  for key in ["backspace", "delete"] {
+    shell_key(&mut c, key);
+    assert_eq!(state(&mut c)["selection_count"], selected, "{name}: {key}");
+  }
+  if name == "tree" {
+    c.ok(pen("down", &[(300., 320.)]));
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd":"wait_idle"}));
+    assert_eq!(
+      state(&mut c)["focus"],
+      "viewer",
+      "A fresh pen gesture returns keyboard editing to the page"
+    );
+  } else {
+    shell_key(&mut c, "escape");
+    assert_eq!(state(&mut c)["focus"], "viewer");
+    shell_key(&mut c, "delete");
+    assert_eq!(state(&mut c)["selection_count"], 0);
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_hidden_navigation_feedback() {
+  let (_dir, _, _, app, mut c) = open_fixture("feedback");
+  let nav = state(&mut c)["nav_button"].clone();
+  shell_click(&mut c, &nav);
+  let toolbar = state(&mut c)["toolbar"].as_array().unwrap().clone();
+  shell_click(&mut c, &toolbar[toolbar.len() - 3]);
+  assert!(state(&mut c)["notice"].as_str().is_some_and(|s| s.contains("PDF page")));
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_notice_during_stroke_keeps_the_canvas_origin() {
+  let (_dir, _, _, app, mut c) = open_fixture("notice-origin");
+  c.ok(json!({"cmd":"tool","name":"pen"}));
+  c.ok(pen("down", &[(180., 200.)]));
+  c.ok(json!({"cmd":"wait_idle"}));
+  let before = state(&mut c);
+  let long = "writing the snapshot cache: directory is unavailable ".repeat(10);
+  for message in [
+    Some("writing the snapshot cache: unavailable"),
+    Some(long.as_str()),
+    None,
+  ] {
+    c.ok(json!({"cmd":"notice","message":message}));
+    c.ok(json!({"cmd":"wait_idle"}));
+    let after = state(&mut c);
+    match message {
+      Some(m) => assert!(after["notice"].as_str().unwrap().contains(m)),
+      None => assert_eq!(after["notice"], Value::Null),
+    }
+    assert_eq!(after["canvas"], before["canvas"]);
+    assert_eq!(after["origin"], before["origin"]);
+    c.ok(pen("move", &[(210., 200.)]));
+  }
+  c.ok(pen("up", &[]));
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shell_missing_settings_opener_returns_to_gear() {
+  let (_dir, _, _, app, mut c) = open_fixture("removed-opener");
+  c.ok(json!({"cmd":"resize","width":800.,"height":700.}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  for key in ["tab", "tab", "tab", "ctrl-,"] {
+    shell_key(&mut c, key);
+  }
+  assert_eq!(state(&mut c)["settings_open"], true);
+  c.ok(json!({"cmd":"resize","width":1280.,"height":700.}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  shell_key(&mut c, "escape");
+  assert_eq!(state(&mut c)["focus"], "settings_button");
+  stop(app, c);
+}
+
+fn mouse(phase: &str, at: (f32, f32)) -> Value {
+  json!({"cmd": "mouse", "phase": phase, "x": at.0, "y": at.1})
+}
+
+/// A click whose press gets a frame before the release.
+fn slow_click(c: &mut Client, at: (f32, f32)) {
+  c.ok(mouse("down", at));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(mouse("up", at));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
+fn press_button(c: &mut Client, key: &str) {
+  c.ok(json!({"cmd": "key", "keys": key}));
+  c.ok(json!({"cmd": "key_up", "keys": key}));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
+fn side(rect: &Value, i: usize) -> f32 {
+  rect[i].as_f64().unwrap() as f32
+}
+
+/// Without `wait_idle`, which asks for frames of its own.
+fn until_canvas_height(c: &mut Client, fits: impl Fn(f32) -> bool) {
+  let start = Instant::now();
+  while !fits(side(&state(c)["canvas"], 3)) {
+    assert!(start.elapsed() < Duration::from_secs(2), "the notice never came");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}
+
+/// Feedback arrives while a stroke is drawn along the bottom edge of the canvas, where a shorter canvas would end.
+fn stroke_along_the_bottom(name: &str, kind: &str, feedback: &[Value]) {
+  let dir = TempDir::new(name);
+  let notebook = fixture_notebook(&dir);
+  let before = new_strokes(&notebook, &[]);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let start = state(&mut c);
+  let canvas = start["canvas"].clone();
+  // up and down, or the points between would be left out
+  let y = |x: f32| {
+    side(&canvas, 3)
+      - if ((x / 10.0) as u32).is_multiple_of(2) {
+        8.0
+      } else {
+        20.0
+      }
+  };
+  let send = |c: &mut Client, phase: &str, x: f32| match kind {
+    "mouse" => c.ok(mouse(phase, (side(&canvas, 0) + x, side(&canvas, 1) + y(x)))),
+    _ => c.ok(json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true, "samples": [{"x": x, "y": y(x)}]})),
+  };
+  send(&mut c, "down", 200.0);
+  send(&mut c, "move", 210.0);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let renders = c.ok(json!({"cmd": "stats"}))["page_renders"].clone();
+  let mut x = 210.0;
+  for message in feedback {
+    c.ok(message.clone());
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert_eq!(state(&mut c)["canvas"], canvas, "{message}");
+    for _ in 0..4 {
+      x += 10.0;
+      send(&mut c, "move", x);
+    }
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(
+    c.ok(json!({"cmd": "stats"}))["page_renders"],
+    renders,
+    "the page was drawn again"
+  );
+  send(&mut c, "up", x);
+  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  let shown = state(&mut c);
+  assert_eq!(side(&shown["canvas"], 1), side(&canvas, 1), "the origin moved");
+  quit(app, c, &notebook);
+  let drawn = new_strokes(&notebook, &before);
+  assert_eq!(drawn.len(), 1);
+  let k = px_per_pt(&start) as f32;
+  let (ox, oy) = origin(&start);
+  let points: Vec<_> = drawn[0]
+    .points
+    .iter()
+    .map(|p| ((p.x - ox as f32) * k, (p.y - oy as f32) * k))
+    .collect();
+  for i in 0..=4 * feedback.len() {
+    // a mouse stroke is smoothed
+    let want = 210.0 + 10.0 * i as f32;
+    assert!(points.iter().any(|p| (p.0 - want).abs() < 12.0), "{want}: {points:?}");
+  }
+}
+
+fn arriving_notices() -> Vec<Value> {
+  let long = "writing the snapshot cache: directory is unavailable ".repeat(30);
+  vec![
+    json!({"cmd": "notice", "message": "writing the snapshot cache: unavailable"}),
+    json!({"cmd": "notice", "message": long}),
+  ]
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notice_waits_for_a_mouse_stroke_along_the_bottom() {
+  stroke_along_the_bottom("notice-mouse", "mouse", &arriving_notices());
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notice_waits_for_a_pen_stroke_along_the_bottom() {
+  stroke_along_the_bottom("notice-pen", "pen", &arriving_notices());
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_save_error_leaves_the_origin_and_goes_after_the_stroke() {
+  let (_dir, _, _, app, mut c) = open_fixture("close-error");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let canvas = state(&mut c)["canvas"].clone();
+  c.ok(json!({"cmd": "notice", "close": true, "message": "Text not saved. Notebook kept open."}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let short = state(&mut c)["canvas"].clone();
+  assert_eq!(side(&short, 1), side(&canvas, 1), "the origin moved");
+  assert!(side(&short, 3) < side(&canvas, 3));
+  let at = |x: f32| (side(&short, 0) + x, side(&short, 1) + 100.0);
+  c.ok(mouse("down", at(200.0)));
+  c.ok(mouse("move", at(230.0)));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let drawing = state(&mut c);
+  assert_eq!(drawing["close_error"], Value::Null, "a write worked again");
+  assert_eq!(drawing["canvas"], short);
+  c.ok(mouse("up", at(230.0)));
+  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notice_waits_for_a_pan_and_keeps_every_error() {
+  let (_dir, _, _, app, mut c) = open_fixture("notice-pan");
+  let canvas = state(&mut c)["canvas"].clone();
+  let at = |dy: f32| (side(&canvas, 0) + 200.0, side(&canvas, 1) + side(&canvas, 3) - 8.0 - dy);
+  c.ok(mouse("down", at(0.0)));
+  c.ok(mouse("move", at(20.0)));
+  c.ok(json!({"cmd": "notice", "message": "first error"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "notice", "message": "second error"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["canvas"], canvas);
+  c.ok(mouse("up", at(20.0)));
+  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  let s = state(&mut c);
+  assert_eq!(
+    [&s["notice"], &s["notices"]],
+    [&json!("second error"), &json!(["first error", "second error"])]
+  );
+  // one that goes away waits as well
+  let short = state(&mut c)["canvas"].clone();
+  c.ok(mouse("down", at(100.0)));
+  c.ok(json!({"cmd": "notice", "message": null}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["canvas"], short);
+  c.ok(mouse("up", at(100.0)));
+  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  stop(app, c);
+}
+
+/// The middle of the `i`th tool of a side dock.
+fn side_tool(s: &Value, dock: &str, i: usize) -> (f32, f32) {
+  let canvas = &s["canvas"];
+  let x = match dock {
+    "left" => side(canvas, 0) - 48.0,
+    _ => side(canvas, 0) + side(canvas, 2) + 48.0,
+  };
+  (x, side(canvas, 1) + 4.0 + 34.0 * i as f32 + 16.0)
+}
+
+fn side_dock_click(name: &str, dock: &str, width: f32) {
+  let (_dir, _, _, app, mut c) = open_fixture(name);
+  click_settings_button(&mut c);
+  click_settings_item(&mut c, dock);
+  c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let open = state(&mut c);
+  assert_eq!(open["settings_open"], true);
+  slow_click(&mut c, side_tool(&open, dock, 1));
+  let after = state(&mut c);
+  assert_eq!(after["tool"], "pen", "the click on the tool was lost");
+  assert_eq!(after["settings_open"], false);
+  for (control, tool, value) in [("color:red", "color", "red"), ("width:1", "width", "1")] {
+    click_settings_button(&mut c);
+    let open = state(&mut c);
+    slow_click(&mut c, centre(&open["pen_row"][control]));
+    let after = state(&mut c);
+    let chosen = after["settings"]["pen"].to_string();
+    assert!(chosen.contains(value), "{tool} {value}: {chosen}");
+    assert_eq!(after["settings_open"], false);
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_right_dock_takes_the_click_that_closes_settings() {
+  side_dock_click("dock-right", "right", 1280.0);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_left_dock_in_a_narrow_window_takes_the_click_that_closes_settings() {
+  side_dock_click("dock-left", "left", 800.0);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn undo_and_redo_work_from_the_gear_and_the_tree() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("undo-focus");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(strokes(&notebook), before + 1);
+  click_settings_button(&mut c);
+  shell_key(&mut c, "escape");
+  for focus in ["settings_button", "tree"] {
+    if focus == "tree" {
+      shell_key(&mut c, "shift-tab");
+    }
+    assert_eq!(state(&mut c)["focus"], focus);
+    shell_key(&mut c, "ctrl-z");
+    assert_eq!(strokes(&notebook), before, "undo from {focus}");
+    shell_key(&mut c, "ctrl-y");
+    assert_eq!(strokes(&notebook), before + 1, "redo from {focus}");
+    shell_key(&mut c, "ctrl-z");
+    shell_key(&mut c, "ctrl-shift-z");
+    assert_eq!(strokes(&notebook), before + 1, "Ctrl+Shift+Z from {focus}");
+  }
+  stop(app, c);
+}
+
+/// Shortcuts go on working after `lose` took the focused control away, and Delete removes no selection.
+fn check_lost_focus(name: &str, selected: bool, lose: impl Fn(&mut Client)) {
+  let (_dir, _, _, app, mut c) = open_fixture(name);
+  c.ok(json!({"cmd": "resize", "width": 1000.0, "height": 700.0}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  if selected {
+    c.ok(pen("down", &[(200.0, 220.0)]));
+    c.ok(pen("move", &[(220.0, 220.0)]));
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "tool", "name": "lasso"}));
+    c.ok(pen("down", &[(160.0, 190.0)]));
+    c.ok(pen(
+      "move",
+      &[(260.0, 190.0), (260.0, 250.0), (160.0, 250.0), (160.0, 190.0)],
+    ));
+    c.ok(pen("up", &[]));
+  }
+  c.ok(json!({"cmd": "tool", "name": if selected { "lasso" } else { "hand" }}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let count = state(&mut c)["selection_count"].clone();
+  assert_eq!(count.as_u64().unwrap() > 0, selected);
+  lose(&mut c);
+  shell_key(&mut c, "delete");
+  let after = state(&mut c);
+  assert_eq!(after["selection_count"], count, "{after}");
+  assert_eq!(after["focus"], if selected { "nav_button" } else { "viewer" });
+  shell_key(&mut c, "ctrl-,");
+  assert_eq!(state(&mut c)["settings_open"], true, "shortcuts died");
+  stop(app, c);
+}
+
+fn close_more_with_focus_in_it(c: &mut Client) {
+  for key in ["tab", "tab", "tab"] {
+    shell_key(c, key);
+  }
+  press_button(c, "enter");
+  assert_eq!(state(c)["more"], true);
+  for key in ["tab", "tab", "escape"] {
+    shell_key(c, key);
+  }
+  assert_eq!(state(c)["more"], false);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shortcuts_survive_the_more_menu_closing() {
+  check_lost_focus("lost-more", false, close_more_with_focus_in_it);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn delete_keeps_the_selection_after_the_more_menu_closed() {
+  check_lost_focus("lost-more-selection", true, close_more_with_focus_in_it);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shortcuts_survive_a_notice_dismissed_by_key() {
+  check_lost_focus("lost-dismiss", false, |c| {
+    c.ok(json!({"cmd": "notice", "message": "something happened"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    shell_key(c, "shift-tab");
+    shell_key(c, "shift-tab");
+    press_button(c, "enter");
+    assert_eq!(state(c)["notice"], Value::Null);
+  });
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shortcuts_survive_the_focused_tree_being_hidden() {
+  check_lost_focus("lost-tree", true, |c| {
+    shell_key(c, "shift-tab");
+    assert_eq!(state(c)["focus"], "tree");
+    let nav = centre(&state(c)["nav_button"]);
+    slow_click(c, nav);
+  });
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_navigation_button_shows_the_tree_when_settings_hid_it() {
+  let (_dir, _, _, app, mut c) = open_fixture("nav-settings");
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let shown = side(&state(&mut c)["canvas"], 0);
+  assert!(shown > 100.0);
+  click_settings_button(&mut c);
+  let open = state(&mut c);
+  assert_eq!(side(&open["canvas"], 0), 0.0);
+  slow_click(&mut c, centre(&open["nav_button"]));
+  let after = state(&mut c);
+  assert_eq!(after["settings_open"], false);
+  assert_eq!(side(&after["canvas"], 0), shown, "the tree went away again");
+  slow_click(&mut c, centre(&open["nav_button"]));
+  assert_eq!(
+    side(&state(&mut c)["canvas"], 0),
+    0.0,
+    "the button still hides the tree"
+  );
+  stop(app, c);
+}
+
+/// Presses the last button of the window: the one that dismisses the lowest message.
+fn dismiss_last(c: &mut Client) {
+  shell_key(c, "shift-tab");
+  shell_key(c, "shift-tab");
+  press_button(c, "enter");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_dismissed_refresh_error_stays_away_until_something_changes() {
+  let dir = TempDir::new("refresh-error");
+  // an import has no folder that is looked at every 2 s
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  let refreshed = |c: &mut Client, error: Option<&str>| {
+    c.ok(json!({"cmd": "refreshed", "error": error}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    state(c)["failure"].clone()
+  };
+  assert_eq!(refreshed(&mut c, Some("disk full")), "disk full");
+  dismiss_last(&mut c);
+  assert_eq!(refreshed(&mut c, Some("disk full")), Value::Null, "dismissed and back");
+  assert_eq!(refreshed(&mut c, Some("share gone")), "share gone", "another error");
+  dismiss_last(&mut c);
+  assert_eq!(refreshed(&mut c, None), Value::Null);
+  assert_eq!(refreshed(&mut c, Some("share gone")), "share gone", "after a success");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_click_in_the_tree_takes_the_keyboard_cursor_along() {
+  let dir = TempDir::new("tree-click");
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("Sync");
+  for (name, pages) in [("One", ["a1", "a2"]), ("Two", ["b1", "b2"])] {
+    nb.entries.push(SectionEntry::Section(Section {
+      id: SectionId::new(),
+      name: name.into(),
+      color: None,
+      pages: pages.map(Page::new).into(),
+    }));
+  }
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let mut other = Store::create(FsStorage::new(&notebook), nb.id, device).unwrap();
+  other.apply(into_ops(nb), 0).unwrap();
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let top = side(&state(&mut c)["canvas"], 1) + 49.0;
+  let click = |c: &mut Client, x: f32, row: usize| slow_click(c, (x, top + 32.0 * row as f32));
+  let at = |c: &mut Client| {
+    let s = state(c);
+    [&s["tree_cursor"], &s["page"]].map(|v| v.as_str().unwrap().to_string())
+  };
+
+  shell_key(&mut c, "shift-tab");
+  assert_eq!(state(&mut c)["focus"], "tree");
+  click(&mut c, 120.0, 4);
+  assert_eq!(at(&mut c), ["b1", "b1"], "a click on a page");
+  shell_key(&mut c, "down");
+  assert_eq!(at(&mut c), ["b2", "b1"], "the arrow starts there and opens nothing");
+
+  let section = SectionId::new();
+  let new = Op::CreateSection {
+    id: section,
+    parent: None,
+    pos: "1".into(),
+    name: "New".into(),
+    color: None,
+  };
+  other.apply(vec![new], 0).unwrap();
+  let start = Instant::now();
+  while state(&mut c)["tree_rows"] != 7 {
+    assert!(start.elapsed() < QUICK, "the new row never came");
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(at(&mut c), ["b2", "b1"], "a row came above");
+  click(&mut c, 120.0, 3);
+  assert_eq!(at(&mut c), ["a2", "a2"], "a click after the refresh");
+  shell_key(&mut c, "down");
+  assert_eq!(at(&mut c), ["Two", "a2"]);
+  shell_key(&mut c, "home");
+  assert_eq!(at(&mut c), ["New", "a2"], "the new row is the first");
+  click(&mut c, 20.0, 4);
+  assert_eq!(state(&mut c)["tree_rows"], 5);
+  assert_eq!(at(&mut c), ["Two", "a2"], "a click on a disclosure");
+  shell_key(&mut c, "up");
+  assert_eq!(at(&mut c), ["a2", "a2"]);
+  stop(app, c);
+}
+
+/// The stats early in a stroke and at its end, and how many strokes that took. `sample` makes the request for a phase
+/// and the number of the sample; the last stroke stays down.
+///
+/// GPUI draws all of a window again when it gets or loses the focus or the pointer, which the windows of other tests
+/// cause: such a stroke says nothing about what the app builds, and another one follows. If the app itself has the whole
+/// window drawn during each stroke, there is none without.
+fn undisturbed_stroke(c: &mut Client, sample: impl Fn(&str, usize) -> Value) -> (Value, Value, usize) {
+  const TRIES: usize = 20;
+  // at the rate of a pen: waiting for each answer makes the stroke long, and the more often disturbed
+  let moves = |c: &mut Client, range: std::ops::Range<usize>| {
+    let n = range.len();
+    for i in range {
+      c.post(&sample("move", i)).unwrap();
+      std::thread::sleep(Duration::from_millis(25));
+    }
+    c.answers(n);
+    c.ok(json!({"cmd": "stats"}))
+  };
+  for tries in 1..=TRIES {
+    c.ok(sample("down", 0));
+    let first = moves(c, 1..6);
+    let last = moves(c, 6..31);
+    if last["refreshes"] == first["refreshes"] {
+      let n = |s: &Value| s["frame_ms"]["n"].as_u64().unwrap();
+      assert!(n(&last) >= n(&first) + 8, "too few frames: {first} {last}");
+      return (first, last, tries);
+    }
+    println!("disturbed");
+    c.ok(sample("up", 30));
+  }
+  panic!("the whole window was drawn again in every one of {TRIES} strokes");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pen_stroke_builds_no_controls_and_no_rows() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("chrome-stroke");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let mut drawn = 0;
+  for kind in ["pen", "mouse"] {
+    let sample = |phase: &str, i: usize| {
+      let at = (300.0 + 4.0 * i as f32, 300.0 + 20.0 * (i % 2) as f32);
+      pointer(kind, phase, &[at], json!({"px": true}))
+    };
+    let (first, last, tries) = undisturbed_stroke(&mut c, sample);
+    c.ok(sample("up", 30));
+    drawn += tries;
+    for k in ["chrome_built", "tree_rows_built"] {
+      let [first, last] = [&first, &last].map(|s| s[k].as_u64().unwrap());
+      assert!(first > 0, "{k} is counted");
+      assert_eq!(last, first, "{k} during a {kind} stroke");
+    }
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(quit(app, c, &notebook), before + drawn);
+}
+
+/// The controls are built again only when what they show changes: each such change must reach them at once.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn controls_kept_between_frames_show_every_change() {
+  let dir = TempDir::new("chrome-state");
+  let notebook = dir.join("many.oxnote");
+  let mut nb = Notebook::new("Many");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: (0..60).map(|i| Page::new(format!("p{i}"))).collect(),
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let drawn = |c: &mut Client, part: &str, want: &str| {
+    let s = state(c);
+    let is = s[part].as_str().unwrap();
+    assert!(is.contains(want), "{part} without {want}: {is}");
+  };
+  let built = |c: &mut Client| {
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = c.ok(json!({"cmd": "stats"}));
+    ["chrome_built", "tree_rows_built"].map(|k| s[k].as_u64().unwrap())
+  };
+  drawn(&mut c, "title_bar", "name: \"p0  ·  Many\"");
+  drawn(&mut c, "title_bar", "label: \"Sync\"");
+  drawn(&mut c, "title_bar", "touch_draws: None");
+
+  // the tool, its colour, the eraser end of the pen
+  c.ok(json!({"cmd": "tool", "name": "pencil"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "dock", "tool: Some(Pencil), shown: Some(Pencil)");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let dock = state(&mut c)["dock"].clone();
+  let colour = state(&mut c)["pen_row"]
+    .as_object()
+    .unwrap()
+    .keys()
+    .filter(|k| k.starts_with("color:"))
+    .nth(2)
+    .cloned();
+  click_pen_row(&mut c, &colour.unwrap());
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_ne!(state(&mut c)["dock"], dock, "the colour chosen");
+  let eraser = json!({"eraser": true});
+  c.ok(pointer("pen", "down", &[(350.0, 305.0)], eraser.clone()));
+  std::thread::sleep(Duration::from_millis(100));
+  drawn(&mut c, "dock", "tool: Some(Pen), shown: Some(Eraser)");
+  c.ok(pointer("pen", "up", &[(350.0, 305.0)], eraser));
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "dock", "tool: Some(Pen), shown: Some(Pen)");
+
+  // zoom and page
+  c.ok(json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": 60.0, "unit": "pixels", "ctrl": true}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let percent = (zoom(&state(&mut c)) * 100.0).round();
+  assert_ne!(percent, 100.0);
+  drawn(&mut c, "tree_pane", &format!("zoom_percent: {percent}"));
+  let selected = |c: &mut Client| {
+    let s = state(c)["tree_pane"].as_str().unwrap().to_string();
+    s.split("selected: ")
+      .nth(1)
+      .unwrap()
+      .split(", ")
+      .next()
+      .unwrap()
+      .to_string()
+  };
+  let page = selected(&mut c);
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "title_bar", "name: \"p1  ·  Many\"");
+  assert_ne!(selected(&mut c), page);
+
+  // focus and the cursor; the pointer over a row; a cursor that only scrolls into view
+  shell_key(&mut c, "shift-tab");
+  assert_eq!(state(&mut c)["focus"], "tree");
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "tree_pane", "focused: true");
+  shell_key(&mut c, "home");
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "tree_pane", "cursor: 0, focused: true");
+  let top = side(&state(&mut c)["canvas"], 1);
+  let before = built(&mut c);
+  c.ok(json!({"cmd": "hover", "x": 120.0, "y": top + 49.0 + 64.0}));
+  std::thread::sleep(Duration::from_millis(100));
+  let hovered = built(&mut c);
+  assert!(hovered[1] > before[1], "a row under the pointer");
+  // GPUI builds all of the window when the keyboard follows the pointer: not what is tested below
+  shell_key(&mut c, "home");
+  std::thread::sleep(Duration::from_millis(100));
+  let hovered = built(&mut c);
+  c.ok(json!({"cmd": "scroll_window", "x": 120.0, "y": top + 120.0, "dy": -400.0}));
+  std::thread::sleep(Duration::from_millis(100));
+  let scrolled = built(&mut c);
+  assert!(scrolled[1] > hovered[1], "the list scrolled");
+  shell_key(&mut c, "home");
+  std::thread::sleep(Duration::from_millis(100));
+  assert!(built(&mut c)[1] > scrolled[1], "back to the cursor at the top");
+  drawn(&mut c, "tree_pane", "cursor: 0, focused: true");
+  drawn(&mut c, "tree_pane", "rows: 61");
+  shell_key(&mut c, "left");
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "tree_pane", "rows: 1, cursor: 0");
+
+  // the look, the panels, the width
+  click_settings_button(&mut c);
+  drawn(&mut c, "title_bar", "settings_open: true");
+  click_settings_item(&mut c, "light");
+  c.ok(json!({"cmd": "wait_idle"}));
+  for part in ["title_bar", "tree_pane", "dock"] {
+    drawn(&mut c, part, "light: true");
+  }
+  click_settings_item(&mut c, "left");
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "dock", "place: Left");
+  click_settings_button(&mut c);
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "title_bar", "settings_open: false");
+  let (x, y) = centre(&state(&mut c)["sync_button"]);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  drawn(&mut c, "title_bar", "sync_open: true");
+
+  // a log that has not come yet: the warning on the sync button
+  std::fs::write(
+    notebook.join(format!("log/{DEVICE}/.00000001.jsonl.icloud")),
+    "bplist00",
+  )
+  .unwrap();
+  let start = Instant::now();
+  while !state(&mut c)["title_bar"]
+    .as_str()
+    .unwrap()
+    .contains("label: \"Sync !\"")
+  {
+    assert!(start.elapsed() < QUICK, "no warning: {}", state(&mut c)["title_bar"]);
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  drawn(&mut c, "title_bar", "warns: true");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn passing_feedback_leaves_a_failure_until_it_is_dismissed() {
+  let dir = TempDir::new("failure-stays");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  let send = |c: &mut Client, v: Value| {
+    c.ok(v);
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(c);
+    [s["failure"].clone(), s["notice"].clone()]
+  };
+  let refresh = json!({"cmd": "refreshed", "error": "share gone"});
+  assert_eq!(send(&mut c, refresh.clone()), [json!("share gone"), Value::Null]);
+  let one = side(&state(&mut c)["canvas"], 3);
+  assert_eq!(
+    send(&mut c, json!({"cmd": "notice", "message": "PDF replaced"})),
+    [json!("share gone"), json!("PDF replaced")]
+  );
+  assert!(side(&state(&mut c)["canvas"], 3) < one, "both are on screen");
+  assert_eq!(send(&mut c, refresh.clone())[0], "share gone", "the next look");
+  dismiss_last(&mut c);
+  assert_eq!(send(&mut c, refresh.clone()), [json!("share gone"), Value::Null]);
+  dismiss_last(&mut c);
+  assert_eq!(send(&mut c, refresh), [Value::Null, Value::Null], "dismissed and back");
+  stop(app, c);
+}
+
+/// Windows asks GPUI for these with every move of the mouse, and GPUI forgets them with every frame.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn frames_that_keep_the_title_bar_still_have_its_caption_areas() {
+  let dir = TempDir::new("caption");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_CAPTION", "1")]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let areas = state(&mut c)["caption"].clone();
+  assert_eq!(areas.as_object().unwrap().len(), 4, "{areas}");
+  for (area, bounds) in areas.as_object().unwrap() {
+    let (x, y) = centre(bounds);
+    c.ok(json!({"cmd": "hover", "x": x, "y": y}));
+    let (first, last, _) = undisturbed_stroke(&mut c, |phase, i| {
+      let at = [(200.0 + 4.0 * i as f32, 300.0 + 20.0 * (i % 2) as f32)];
+      pen(phase, if phase == "up" { &[] } else { &at })
+    });
+    assert_eq!(
+      last["built"], first["built"],
+      "title bar, page list, dock: built again over {area}"
+    );
+    let s = state(&mut c);
+    assert_eq!(s["caption"], areas);
+    assert_eq!(s["caption_under"], json!([area]));
+    c.ok(pen("up", &[]));
+  }
+  stop(app, c);
+}
+
+fn activation(c: &mut Client, active: bool) {
+  c.ok(json!({"cmd": "activation", "active": active}));
+}
+
+/// Another window takes the focus while the mouse is down; its release never comes.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn losing_the_window_ends_what_the_mouse_began() {
+  let dir = TempDir::new("deactivated");
+  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mut seen = new_strokes(&notebook, &[]);
+  let canvas = state(&mut c)["canvas"].clone();
+  let at = |x: f32, y: f32| (side(&canvas, 0) + x, side(&canvas, 1) + y);
+  let zigzag = |c: &mut Client, y: f32| {
+    c.ok(mouse("down", at(300.0, y)));
+    for i in 1..8 {
+      c.ok(mouse("move", at(300.0 + 20.0 * i as f32, y + 30.0 * (i % 2) as f32)));
+    }
+  };
+  let mut drawn = |n: usize, what: &str| {
+    let new = new_strokes(&notebook, &seen);
+    assert_eq!(new.len(), n, "{what}");
+    seen.extend(new.iter().cloned());
+    new
+  };
+
+  // a stroke: kept as with a release, and what waited for it goes on
+  zigzag(&mut c, 100.0);
+  c.ok(json!({"cmd": "notice", "message": "something happened"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["canvas"], canvas);
+  activation(&mut c, false);
+  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(drawn(1, "the stroke")[0].points.len() > 4);
+  other.shown_after(&mut c);
+  drawn(1, "of the other device");
+  activation(&mut c, true);
+  c.ok(mouse("up", at(450.0, 100.0)));
+  c.ok(json!({"cmd": "notice", "message": null}));
+  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+
+  // Space and the drag it began
+  shell_key(&mut c, "space");
+  c.ok(mouse("down", at(300.0, 200.0)));
+  c.ok(mouse("move", at(280.0, 180.0)));
+  activation(&mut c, false);
+  c.ok(json!({"cmd": "notice", "message": "something happened"}));
+  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  c.ok(json!({"cmd": "notice", "message": null}));
+  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  activation(&mut c, true);
+  let still = origin(&state(&mut c));
+  zigzag(&mut c, 200.0);
+  c.ok(mouse("up", at(440.0, 230.0)));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(origin(&state(&mut c)), still, "Space is not held any more");
+  drawn(1, "the stroke after Space");
+
+  // the pen took over from the mouse: its stroke goes on
+  zigzag(&mut c, 300.0);
+  let px = |phase: &str, x: f32, y: f32| json!({"cmd": "pointer", "kind": "pen", "phase": phase, "px": true, "samples": [{"x": x, "y": y}]});
+  c.ok(px("down", 500.0, 400.0));
+  c.ok(px("move", 520.0, 430.0));
+  activation(&mut c, false);
+  for i in 0..6 {
+    let answer = c.ok(px("move", 540.0 + 20.0 * i as f32, 400.0 + 30.0 * (i % 2) as f32));
+    assert_eq!(answer["inking"], true, "the pen's stroke was ended");
+  }
+  c.ok(px("up", 640.0, 430.0));
+  c.ok(json!({"cmd": "wait_idle"}));
+  activation(&mut c, true);
+  let pen = new_strokes(&notebook, &seen);
+  let wide = |s: &Stroke| {
+    let x = s.points.iter().map(|p| p.x);
+    (x.clone().fold(f32::MIN, f32::max) - x.fold(f32::MAX, f32::min)) * px_per_pt(&state(&mut c)) as f32
+  };
+  let mut wide = wide;
+  assert!(pen.iter().any(|s| wide(s) > 130.0), "{pen:?}");
+
+  // the lasso selects what it is around
+  c.ok(json!({"cmd": "tool", "name": "lasso"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let (w, h) = (side(&canvas, 2), side(&canvas, 3));
+  c.ok(mouse("down", at(5.0, 5.0)));
+  for (x, y) in [(w - 5.0, 5.0), (w - 5.0, h - 5.0), (5.0, h - 5.0), (5.0, 10.0)] {
+    c.ok(mouse("move", at(x, y)));
+  }
+  activation(&mut c, false);
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(state(&mut c)["selection_count"].as_u64().unwrap() > 0);
+  stop(app, c);
+}
+
+/// What changes the layout waits for the pen, however it is asked for.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
+  let (_dir, _, _, app, mut c) = open_fixture("layout-waits");
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let shown = state(&mut c);
+  assert!(side(&shown["canvas"], 0) > 100.0, "the navigation is open");
+  type Ask = fn(&mut Client, &Value);
+  let nav: Ask = |c, s| shell_click(c, &s["nav_button"]);
+  let sync: Ask = |c, s| shell_click(c, &s["sync_button"]);
+  let settings: Ask = |c, _| shell_key(c, "ctrl-,");
+  let more: Ask = |c, _| {
+    for _ in 0..3 {
+      shell_key(c, "tab");
+    }
+    press_button(c, "enter");
+  };
+  let escape: Ask = |c, _| shell_key(c, "escape");
+  for (name, ask, undo) in [
+    ("settings", settings, escape),
+    ("navigation", nav, nav),
+    ("sync", sync, escape),
+    ("more", more, escape),
+  ] {
+    let before = state(&mut c);
+    c.ok(pen("down", &[(180.0, 200.0)]));
+    c.ok(pen("move", &[(190.0, 220.0)]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    ask(&mut c, &before);
+    std::thread::sleep(Duration::from_millis(100));
+    for i in 0..4 {
+      c.ok(pen("move", &[(200.0 + 10.0 * i as f32, 200.0 + 20.0 * (i % 2) as f32)]));
+      c.ok(json!({"cmd": "wait_idle"}));
+      let during = state(&mut c);
+      for k in ["canvas", "origin", "settings_open", "more"] {
+        assert_eq!(during[k], before[k], "{k} during the stroke: {name}");
+      }
+    }
+    c.ok(pen("up", &[]));
+    let start = Instant::now();
+    while state(&mut c)["canvas"] == before["canvas"] {
+      assert!(start.elapsed() < Duration::from_secs(2), "{name} never came");
+      std::thread::sleep(Duration::from_millis(20));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    undo(&mut c, &before);
+    assert_eq!(state(&mut c)["canvas"], before["canvas"], "{name} and back");
+  }
+  // twice is there and back, Escape twice is one
+  let before = state(&mut c);
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  for key in ["ctrl-,", "ctrl-,"] {
+    shell_key(&mut c, key);
+  }
+  c.ok(pen("up", &[]));
+  std::thread::sleep(Duration::from_millis(200));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  assert_eq!(state(&mut c)["canvas"], before["canvas"]);
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  for _ in 0..2 {
+    shell_click(&mut c, &before["nav_button"]);
+  }
+  c.ok(pen("up", &[]));
+  std::thread::sleep(Duration::from_millis(200));
+  assert_eq!(state(&mut c)["canvas"], before["canvas"], "the navigation twice");
+  // Escape closes what still waits to open
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  shell_click(&mut c, &before["sync_button"]);
+  shell_key(&mut c, "escape");
+  c.ok(pen("up", &[]));
+  std::thread::sleep(Duration::from_millis(200));
+  assert_eq!(state(&mut c)["canvas"], before["canvas"], "sync and Escape");
+  // a window that becomes too narrow for the navigation beside a panel
+  c.ok(json!({"cmd": "resize", "width": 1000.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  shell_click(&mut c, &before["nav_button"]);
+  let bounds = state(&mut c)["sync_button"].clone();
+  shell_click(&mut c, &bounds);
+  shell_click(&mut c, &before["nav_button"]);
+  let x = side(&state(&mut c)["canvas"], 0);
+  assert!(x > 100.0);
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  std::thread::sleep(Duration::from_millis(200));
+  c.ok(pen("move", &[(190.0, 220.0)]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let narrow = side(&state(&mut c)["canvas"], 0);
+  assert!(narrow > 100.0, "the navigation went away during the stroke");
+  c.ok(pen("up", &[]));
+  std::thread::sleep(Duration::from_millis(200));
+  assert_eq!(side(&state(&mut c)["canvas"], 0), 0.0);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notice_waits_for_fingers_on_a_trackpad() {
+  let dir = TempDir::new("trackpad");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  let canvas = state(&mut c)["canvas"].clone();
+  let (x, y) = centre(&canvas);
+  let pad = |c: &mut Client, pad: &str, phase: &str, d: f32| {
+    c.ok(json!({"cmd": "trackpad", "pad": pad, "phase": phase, "x": x, "y": y, "d": d}));
+  };
+  let notice = |c: &mut Client, message: Option<&str>| {
+    c.ok(json!({"cmd": "notice", "message": message}));
+  };
+  let gone = |c: &mut Client| {
+    notice(c, None);
+    until_canvas_height(c, |h| h == side(&canvas, 3));
+  };
+  for (name, end) in [
+    ("scroll", "up"),
+    ("scroll", "cancel"),
+    ("pinch", "up"),
+    ("pinch", "cancel"),
+    ("host", "up"),
+    ("scroll", "deactivated"),
+    ("pinch", "deactivated"),
+    ("host", "deactivated"),
+  ] {
+    pad(&mut c, name, "down", 0.0);
+    pad(&mut c, name, "move", 5.0);
+    notice(&mut c, Some("something happened"));
+    for d in [-5.0, 5.0, -5.0] {
+      std::thread::sleep(Duration::from_millis(200));
+      assert_eq!(state(&mut c)["canvas"], canvas, "during {name}");
+      pad(&mut c, name, "move", d);
+    }
+    if end == "deactivated" {
+      let start = Instant::now();
+      activation(&mut c, false);
+      until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+      assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "only given up as lost: {name}"
+      );
+      activation(&mut c, true);
+      pad(&mut c, name, "up", 0.0);
+    } else {
+      pad(&mut c, name, end, 0.0);
+      until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+    }
+    gone(&mut c);
+  }
+  // X11: fingers in parts of a line, each event like the one before, and nothing at the end
+  let line =
+    |d: f32| json!({"cmd": "trackpad", "pad": "scroll", "phase": "move", "x": x, "y": y, "d": d, "lines": true});
+  // without waiting for the answers, which take 50 ms each. A busy machine can hold the events up for so long that the
+  // pan is over, so one try of a few has to do; without the fix, none does.
+  let pan = |c: &mut Client| {
+    c.post(&line(0.4)).unwrap();
+    c.post(&json!({"cmd": "notice", "message": "something happened"}))
+      .unwrap();
+    for i in 0..25 {
+      std::thread::sleep(Duration::from_millis(20));
+      c.post(&line(if i % 2 == 0 { -0.7 } else { 0.7 })).unwrap();
+    }
+    c.answers(27);
+    // the last event is as old as the answers
+    state(c)["canvas"] == canvas
+  };
+  let held = (0..5).any(|_| {
+    let held = pan(&mut c);
+    until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+    gone(&mut c);
+    held
+  });
+  assert!(held, "during a pan on X11");
+  let start = Instant::now();
+  notice(&mut c, Some("something happened"));
+  while state(&mut c)["canvas"] == canvas {
+    c.ok(line(3.0));
+    assert!(start.elapsed() < Duration::from_secs(2), "a wheel holds it back");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  gone(&mut c);
+  // a press ends it too: its click is answered at once
+  pad(&mut c, "scroll", "down", 0.0);
+  let start = Instant::now();
+  click_settings_button(&mut c);
+  while state(&mut c)["settings_open"] == false {
+    assert!(start.elapsed() < Duration::from_secs(1), "the click waited");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  click_settings_button(&mut c);
+  // the end is lost
+  for name in ["scroll", "pinch", "host"] {
+    pad(&mut c, name, "down", 0.0);
+    notice(&mut c, Some("something happened"));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(state(&mut c)["canvas"], canvas, "resting fingers: {name}");
+    until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+    pad(&mut c, name, "up", 0.0);
+    gone(&mut c);
+  }
+  stop(app, c);
+}
+
+/// M6: the closed sync control tells that an edit was lost, also when nothing else is wrong with the folder.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_lost_edit_shows_in_the_closed_sync_button() {
+  let dir = TempDir::new("lost-edit");
+  let [ours, theirs] = ["ours.oxnote", "theirs.oxnote"].map(|n| dir.join(n));
+  let mut nb = Notebook::new("N");
+  let id = SectionId::new();
+  nb.entries.push(SectionEntry::Section(Section {
+    id,
+    name: "S".into(),
+    color: None,
+    pages: vec![Page::new("p")],
+  }));
+  let [a, b] = [1, 2].map(|i| Uuid::from_u128(0x40008000000000000000 + i));
+  let mut one = Store::create(FsStorage::new(&ours), nb.id, a).unwrap();
+  one.apply(into_ops(nb), 0).unwrap();
+  let copy = |from: &Path, to: &Path, log: Uuid| {
+    let dir = format!("log/{log}");
+    std::fs::create_dir_all(to.join(&dir)).unwrap();
+    for f in std::fs::read_dir(from.join(&dir)).unwrap() {
+      let f = f.unwrap();
+      std::fs::copy(f.path(), to.join(&dir).join(f.file_name())).unwrap();
+    }
+  };
+  copy(&ours, &theirs, a);
+  std::fs::copy(ours.join("oxnote.json"), theirs.join("oxnote.json")).unwrap();
+  let mut two = Store::open(FsStorage::new(&theirs), b).unwrap();
+  let rename = |name: &str| Op::SetNotebook {
+    name: Some(name.into()),
+    color: None,
+  };
+  one.apply(vec![rename("ours")], 0).unwrap();
+  two.apply(vec![rename("theirs")], 0).unwrap();
+  copy(&theirs, &ours, b);
+  drop((one, two));
+
+  let (app, mut c) = start_fixture(&dir, &ours);
+  let title = state(&mut c)["title_bar"].as_str().unwrap().to_string();
+  assert!(title.contains("label: \"Sync: lost edits\""), "{title}");
+  assert!(title.contains("warns: true"), "{title}");
+  stop(app, c);
+}
+
+/// As on the web: the arrows go on from the page that was clicked, and the canvas keeps its keys.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_arrows_go_on_from_a_clicked_page() {
+  let dir = TempDir::new("tree-arrows");
+  let notebook = dir.join("n.oxnote");
+  let mut nb = Notebook::new("N");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![ink_page(3), Page::new("b"), Page::new("c")],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let canvas = state(&mut c)["canvas"].clone();
+  let top = side(&canvas, 1) + 49.0;
+  let row = |c: &mut Client, i: usize| slow_click(c, (120.0, top + 32.0 * i as f32));
+  let at = |x: f32, y: f32| (side(&canvas, 0) + x, side(&canvas, 1) + y);
+  assert_eq!(state(&mut c)["focus"], "viewer");
+  row(&mut c, 2);
+  assert_eq!(state(&mut c)["page"], "b");
+  shell_key(&mut c, "down");
+  let s = state(&mut c);
+  assert_eq!([&s["tree_cursor"], &s["page"]], ["c", "b"]);
+  shell_key(&mut c, "space");
+  assert_eq!(state(&mut c)["page"], "c", "Space opens another page");
+
+  // Space and a drag pan the page that was opened by the click
+  row(&mut c, 1);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before = origin(&state(&mut c));
+  shell_key(&mut c, "space");
+  c.ok(mouse("down", at(300.0, 300.0)));
+  c.ok(mouse("move", at(250.0, 200.0)));
+  c.ok(mouse("up", at(250.0, 200.0)));
+  c.ok(json!({"cmd": "key_up", "keys": "space"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_ne!(origin(&state(&mut c)), before, "Space no longer pans");
+
+  // a text box typed into after a click on the page takes the arrows and letters
+  row(&mut c, 2);
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  slow_click(&mut c, at(200.0, 200.0));
+  for key in ["h", "i", "left", "space"] {
+    shell_key(&mut c, key);
+  }
+  let s = state(&mut c);
+  assert_eq!([&s["focus"], &s["tree_cursor"]], ["viewer", "b"]);
+  assert_eq!(s["text_caret"]["caret"], json!([0, 2]), "{}", s["text_caret"]);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_text_that_cannot_be_saved_keeps_the_keys_when_a_page_is_clicked() {
+  let dir = TempDir::new("text-click");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let device = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
+  let blocker = notebook.join("log").join(device.trim());
+  std::fs::write(&blocker, []).unwrap();
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "draft"}));
+  let top = side(&state(&mut c)["canvas"], 1) + 49.0;
+  let at = (120.0, top + 32.0);
+  c.ok(mouse("down", at));
+  c.ok(mouse("up", at));
+  std::thread::sleep(Duration::from_millis(200));
+  let s = state(&mut c);
+  assert_ne!(s["text_caret"], Value::Null, "the box was closed: {s}");
+  assert_eq!(s["focus"], "viewer");
+  assert!(s["status"].as_str().unwrap().contains("log cannot be read"), "{s}");
+  std::fs::remove_file(blocker).unwrap();
+  let until = Instant::now() + Duration::from_secs(30);
+  while c.send(&json!({"cmd": "quit"})).unwrap()["ok"] != true {
+    assert!(Instant::now() < until, "still not saved");
+    std::thread::sleep(Duration::from_millis(100));
+  }
+  let mut app = app;
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+}
+
+/// The middle of the button that dismisses the lowest message.
+fn dismiss_button(c: &mut Client, window: (f32, f32)) -> (f32, f32) {
+  let canvas = state(c)["canvas"].clone();
+  (window.0 - 40.0, (side(&canvas, 1) + side(&canvas, 3) + window.1) / 2.0)
+}
+
+/// The pen writes while the mouse dismisses: only what was on screen goes, the newer one still comes.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn dismissing_during_a_stroke_keeps_what_was_not_on_screen() {
+  let dir = TempDir::new("dismiss-stroke");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let window = (1000.0, 700.0);
+  c.ok(json!({"cmd": "resize", "width": window.0, "height": window.1}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let full = state(&mut c)["canvas"].clone();
+  for (list, first, second) in [
+    (
+      "failures",
+      json!({"cmd": "refreshed", "error": "failure A"}),
+      json!({"cmd": "refreshed", "error": "failure B"}),
+    ),
+    (
+      "notices",
+      json!({"cmd": "notice", "message": "notice A"}),
+      json!({"cmd": "notice", "message": "notice B"}),
+    ),
+  ] {
+    c.ok(first);
+    until_canvas_height(&mut c, |h| h < side(&full, 3) - 8.0);
+    let button = dismiss_button(&mut c, window);
+    let shown = state(&mut c)["canvas"].clone();
+    c.ok(pen("down", &[(180.0, 200.0)]));
+    c.ok(pen("move", &[(190.0, 220.0)]));
+    c.ok(second);
+    c.ok(json!({"cmd": "wait_idle"}));
+    slow_click(&mut c, button);
+    c.ok(pen("move", &[(200.0, 200.0)]));
+    let s = state(&mut c);
+    assert_eq!(s["canvas"], shown, "the canvas moved under the pen");
+    let left: Vec<&str> = s[list]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|m| m.as_str().unwrap())
+      .collect();
+    assert!(left.len() == 1 && left[0].ends_with('B'), "{list}: {left:?}");
+    c.ok(pen("up", &[]));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(state(&mut c)["canvas"], shown, "B is on screen");
+    slow_click(&mut c, button);
+    until_canvas_height(&mut c, |h| h == side(&full, 3));
+    assert_eq!(state(&mut c)[list], json!([]));
+  }
+  stop(app, c);
+}
+
+/// Each failure stays one entry, and what a message said does not stay behind as the state of the notebook.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn failures_follow_one_another_and_leave_the_status_alone() {
+  let dir = TempDir::new("failure-list");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  let full = state(&mut c)["canvas"].clone();
+  let status = state(&mut c)["status"].clone();
+  assert!(status.as_str().unwrap().contains("pages"), "{status}");
+  for error in ["disk full (code 28)", "disk full", "share gone", "disk full"] {
+    c.ok(json!({"cmd": "refreshed", "error": error}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  let one = state(&mut c)["canvas"].clone();
+  for left in [
+    vec!["disk full (code 28)", "share gone", "disk full"],
+    vec!["disk full (code 28)", "share gone"],
+    vec!["disk full (code 28)"],
+  ] {
+    let s = state(&mut c);
+    assert_eq!(s["failures"], json!(left));
+    assert_eq!(s["failure"], json!(left.last()));
+    assert_eq!(s["status"], status);
+    assert_eq!(s["canvas"], one, "one line, however many there are");
+    // the button keeps the focus for the next one
+    if left.len() == 3 {
+      shell_key(&mut c, "shift-tab");
+      shell_key(&mut c, "shift-tab");
+    }
+    press_button(&mut c, "enter");
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  assert_eq!(state(&mut c)["canvas"], full);
+  for i in 0..50 {
+    c.ok(json!({"cmd": "refreshed", "error": format!("error {i}")}));
+  }
+  assert_eq!(state(&mut c)["failures"].as_array().unwrap().len(), 5);
+
+  let missing = dir.join("missing.one");
+  assert_eq!(c.send(&json!({"cmd": "open", "path": missing})).unwrap()["ok"], false);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert!(
+    s["failure"].as_str().unwrap().contains("missing.one"),
+    "{}",
+    s["failure"]
+  );
+  assert_eq!(s["status"], status, "after a notebook that did not open");
+  c.ok(json!({"cmd": "notice", "close": true, "message": "Text not saved."}));
+  assert_eq!(state(&mut c)["status"], "Notebook kept open");
+  c.ok(json!({"cmd": "notice", "close": true, "message": null}));
+  assert_eq!(state(&mut c)["status"], status);
+  let tree = state(&mut c)["tree_pane"].as_str().unwrap().to_string();
+  assert!(tree.contains(&format!("status: {status}")), "{tree}");
+  stop(app, c);
+}
+
+/// The sync panel asked for during a stroke is that of the notebook it was asked for.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_panel_that_waits_is_not_opened_for_another_notebook() {
+  let (dir, _, _, app, mut c) = open_fixture("panel-notebook");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before = state(&mut c);
+  assert!(before["title_bar"].as_str().unwrap().contains("sync_open: false"));
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(190.0, 220.0)]));
+  shell_click(&mut c, &before["sync_button"]);
+  let other = fixture_notebook(&dir.join("other"));
+  c.ok(json!({"cmd": "open", "path": other}));
+  c.ok(pen("up", &[]));
+  std::thread::sleep(Duration::from_millis(300));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after = state(&mut c);
+  assert!(
+    after["title_bar"].as_str().unwrap().contains("sync_open: false"),
+    "{}",
+    after["title_bar"]
+  );
+  assert_eq!(after["canvas"], before["canvas"]);
+  stop(app, c);
+}
+
+/// The smallest window with all that can be around the canvas.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn messages_leave_a_canvas_in_the_smallest_window() {
+  let dir = TempDir::new("smallest");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  let window = (440.0, 320.0);
+  c.ok(json!({"cmd": "resize", "width": window.0, "height": window.1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  for _ in 0..3 {
+    shell_key(&mut c, "tab");
+  }
+  press_button(&mut c, "enter");
+  c.ok(json!({"cmd": "wait_idle"}));
+  let bare = state(&mut c);
+  assert_eq!(bare["more"], true);
+  let long = "The folder of the notebook cannot be written. ".repeat(20);
+  c.ok(json!({"cmd": "refreshed", "error": long}));
+  c.ok(json!({"cmd": "notice", "message": long}));
+  c.ok(json!({"cmd": "notice", "close": true, "message": long}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let full = state(&mut c)["canvas"].clone();
+  assert_eq!(side(&full, 1), side(&bare["canvas"], 1));
+  assert!(side(&full, 1) + side(&full, 3) <= window.1 - 60.0, "{full}");
+  assert!(side(&full, 3) > side(&bare["canvas"], 3) / 2.0, "{full}");
+  // the ones below are reached by scrolling
+  let top = side(&full, 1) + side(&full, 3);
+  let below = side(&state(&mut c)["banners"][1], 1) - top;
+  assert!(below > 64.0);
+  c.ok(json!({"cmd": "scroll_window", "x": 60.0, "y": top + 20.0, "dy": -below}));
+  std::thread::sleep(Duration::from_millis(100));
+  slow_click(&mut c, (window.0 - 40.0, top + 18.0));
+  assert_eq!(state(&mut c)["notices"], json!([]));
+  stop(app, c);
+}
+
+/// One region scrolls: the text of a message does not move on its own inside it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_long_failure_scrolls_together_with_the_message_below_it() {
+  let dir = TempDir::new("one-scroll");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  for (width, height) in [(440.0, 320.0), (1000.0, 700.0)] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": height}));
+    let long = "The folder of the notebook cannot be read. ".repeat(60);
+    c.ok(json!({"cmd": "refreshed", "error": null}));
+    c.ok(json!({"cmd": "refreshed", "error": long}));
+    c.ok(json!({"cmd": "notice", "message": "PDF replaced"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let canvas = state(&mut c)["canvas"].clone();
+    let top = side(&canvas, 1) + side(&canvas, 3);
+    let tops = |c: &mut Client| {
+      let b = state(c)["banners"].clone();
+      [side(&b[0], 1), side(&b[1], 1)]
+    };
+    let scroll = |c: &mut Client, dy: f32| {
+      c.ok(json!({"cmd": "scroll_window", "x": 60.0, "y": top + 20.0, "dy": dy}));
+      std::thread::sleep(Duration::from_millis(100));
+      tops(c)
+    };
+    // to the start, wherever the last round left it
+    let [failure, notice] = scroll(&mut c, 9000.0);
+    assert!((failure - top).abs() < 1.0, "{failure} {top}");
+    for step in 1..=3 {
+      let by = 20.0 * step as f32;
+      assert_eq!(scroll(&mut c, -20.0), [failure - by, notice - by]);
+    }
+    assert!(notice > height, "it began below what is in view");
+    let end = scroll(&mut c, -9000.0)[1];
+    assert!(end >= top && end < height - 20.0, "{end}");
+    slow_click(&mut c, (width - 40.0, end + 18.0));
+    let s = state(&mut c);
+    assert_eq!([&s["notice"], &s["failure"]], [&Value::Null, &json!(long)]);
+  }
+  stop(app, c);
+}
+
+/// A stroke that could not be stored is told however many smaller errors follow it at once.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_failed_write_is_not_pushed_out_by_other_errors() {
+  let dir = TempDir::new("lost-write");
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let canvas = state(&mut c)["canvas"].clone();
+  let log = notebook.join("log");
+  let writable = std::fs::metadata(&log).unwrap().permissions();
+  let mut closed = writable.clone();
+  closed.set_readonly(true);
+  std::fs::set_permissions(&log, closed).unwrap();
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  // resting fingers hold the messages back: none has been on screen
+  let (x, y) = centre(&canvas);
+  let fingers = |c: &mut Client, phase: &str| {
+    c.ok(json!({"cmd": "trackpad", "pad": "scroll", "phase": phase, "x": x, "y": y}));
+  };
+  fingers(&mut c, "down");
+  c.ok(pen("up", &[]));
+  let lost = state(&mut c)["failure"]
+    .as_str()
+    .expect("the stroke failed")
+    .to_string();
+  c.ok(json!({"cmd": "refreshed", "error": "share gone"}));
+  for i in 0..5 {
+    let missing = dir.join(format!("missing{i}.pdf"));
+    fingers(&mut c, "move");
+    c.ok(json!({"cmd": "insert", "paths": [missing]}));
+    let start = Instant::now();
+    while !state(&mut c)["failure"]
+      .as_str()
+      .unwrap()
+      .contains(&format!("missing{i}"))
+    {
+      assert!(start.elapsed() < QUICK, "no error for file {i}");
+      std::thread::sleep(Duration::from_millis(10));
+    }
+  }
+  let s = state(&mut c);
+  assert_eq!(s["canvas"], canvas, "nothing was shown yet");
+  let failures = s["failures"].as_array().unwrap();
+  assert_eq!(failures.len(), 6, "{failures:?}");
+  assert_eq!(failures[0], *lost);
+  // the look at the folder still fails: told again, as it was pushed out and not dismissed
+  c.ok(json!({"cmd": "refreshed", "error": "share gone"}));
+  assert_eq!(state(&mut c)["failure"], "share gone");
+  c.ok(json!({"cmd": "refreshed", "error": "share gone"}));
+  let mut told = state(&mut c)["failures"].as_array().unwrap().clone();
+  std::fs::set_permissions(&log, writable).unwrap();
+  told.retain(|t| *t != lost);
+  assert_eq!(told.len(), 5);
+  fingers(&mut c, "cancel");
+  // the stroke is stored now, which takes its message away and no other
+  until_state(&mut c, "failures", json!(told));
+  assert_eq!(strokes(&notebook), before + 1);
+  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let at = side(&state(&mut c)["banners"][0], 1);
+  slow_click(&mut c, (side(&canvas, 0) + side(&canvas, 2) - 40.0, at + 18.0));
+  told.pop();
+  assert_eq!(state(&mut c)["failures"], json!(told), "dismissed");
+  stop(app, c);
+}
+
+/// On Windows each query for the size of a notch is two calls of the system.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_wheel_event_asks_for_the_size_of_a_notch_at_most_once() {
+  let (_dir, _, _, app, mut c) = open_fixture("notch-queries");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let (x, y) = centre(&state(&mut c)["canvas"]);
+  let queries = |c: &mut Client| state(c)["notch_queries"].as_u64().unwrap();
+  let wheel = |c: &mut Client, d: f32, lines: bool, ctrl: bool| {
+    let before = queries(c);
+    for _ in 0..3 {
+      c.ok(json!({"cmd": "trackpad", "pad": "scroll", "phase": "move", "x": x, "y": y, "d": d, "lines": lines, "ctrl": ctrl}));
+    }
+    queries(c) - before
+  };
+  assert_eq!(wheel(&mut c, -3.0, true, false), 3, "a wheel");
+  let zoomed = zoom(&state(&mut c));
+  assert_eq!(wheel(&mut c, 3.0, true, true), 0, "Ctrl and a wheel");
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(zoom(&state(&mut c)) > zoomed);
+  assert_eq!(wheel(&mut c, 5.0, false, false), 0, "pixels");
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  assert_eq!(wheel(&mut c, 3.0, true, false), 0, "during a stroke");
+  c.ok(pen("up", &[]));
+  stop(app, c);
+}
+
+fn section_op(id: SectionId, name: &str) -> Op {
+  Op::CreateSection {
+    id,
+    parent: None,
+    pos: "a0".into(),
+    name: name.into(),
+    color: None,
+  }
+}
+
+fn page_op(section: SectionId, title: &str, pos: &str) -> Op {
+  Op::CreatePage {
+    id: oxnote_core::PageId::new(),
+    section,
+    pos: pos.into(),
+    title: title.into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    background: None,
+  }
+}
+
+/// Until `field` of the state is `value`: the folder is looked at every 2 s.
+fn until_state(c: &mut Client, field: &str, value: Value) -> Value {
+  let start = Instant::now();
+  loop {
+    let s = state(c);
+    if s[field] == value {
+      return s;
+    }
+    assert!(start.elapsed() < 2 * QUICK, "{field} stays {}, not {value}", s[field]);
+    std::thread::sleep(Duration::from_millis(30));
+  }
+}
+
+/// A sync client takes the log of the device that made the open page out of the folder for a moment.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_page_whose_log_is_away_stays_open_with_what_is_typed_and_drawn() {
+  let dir = TempDir::new("page-away");
+  let notebook = dir.join("sync.oxnote");
+  let [a, by, d] = [1, 2, 3].map(|i| Uuid::from_u128(0x40008000000000000000 + i));
+  let section = SectionId::new();
+  let mut store = Store::create(FsStorage::new(&notebook), Notebook::new("N").id, a).unwrap();
+  store
+    .apply(vec![section_op(section, "S"), page_op(section, "First", "a0")], 0)
+    .unwrap();
+  drop(store);
+  // sorts before what comes below: with it all logs are read again
+  let copy = dir.join("copy");
+  std::fs::create_dir_all(copy.join("log").join(a.to_string())).unwrap();
+  let segment = format!("log/{a}/00000000.jsonl");
+  for file in ["oxnote.json", &segment] {
+    std::fs::copy(notebook.join(file), copy.join(file)).unwrap();
+  }
+  let rename = |name: &str| Op::SetNotebook {
+    name: Some(name.into()),
+    color: None,
+  };
+  let mut other = Store::open(FsStorage::new(&copy), d).unwrap();
+  other.apply(vec![rename("From d")], 0).unwrap();
+  let mut other = Store::open(FsStorage::new(&notebook), by).unwrap();
+  other.apply(vec![page_op(section, "Away", "a1")], 0).unwrap();
+  drop(other);
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["marked_row"], "Away");
+  c.ok(json!({"cmd": "type", "x": 100.0, "y": 100.0, "text": "kept"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let caret = state(&mut c)["text_caret"]["block"].clone();
+  let log = |id: Uuid| notebook.join("log").join(id.to_string());
+  let elsewhere = dir.join("elsewhere");
+  std::fs::rename(log(by), &elsewhere).unwrap();
+  std::fs::rename(copy.join("log").join(d.to_string()), log(d)).unwrap();
+  let away = until_state(&mut c, "tree_rows", json!(2));
+  assert_eq!([&away["marked_row"], &away["page"]], [&Value::Null, &json!("Away")]);
+  assert_eq!([&away["blank"], &away["awaits_page"]], [&json!(false), &json!(false)]);
+  assert_eq!(away["text_caret"]["block"], caret, "the text box");
+  shell_key(&mut c, "s");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(pen("down", &[(100.0, 200.0)]));
+  c.ok(pen("move", &[(200.0, 220.0)]));
+  std::fs::rename(&elsewhere, log(by)).unwrap();
+  std::thread::sleep(Duration::from_millis(2300));
+  c.ok(pen("move", &[(240.0, 200.0)]));
+  c.ok(pen("up", &[]));
+  let back = until_state(&mut c, "tree_rows", json!(3));
+  assert_eq!([&back["marked_row"], &back["page"]], ["Away", "Away"]);
+  assert_eq!([&back["failures"], &back["notices"]], [&json!([]), &json!([])]);
+  assert_eq!(quit(app, c, &notebook), 1);
+  assert!(has_text(&notebook, "kepts"));
+}
+
+/// Another device deletes the open page, then all there is, then makes something new.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_page_deleted_elsewhere_makes_room_for_the_first_or_for_an_empty_canvas() {
+  let dir = TempDir::new("deleted-elsewhere");
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("N");
+  let section = SectionId::new();
+  nb.entries.push(SectionEntry::Section(Section {
+    id: section,
+    name: "S".into(),
+    color: None,
+    pages: vec![Page::new("One"), ink_page(500)],
+  }));
+  let SectionEntry::Section(s) = &nb.entries[0] else {
+    unreachable!()
+  };
+  let inked = s.pages[1].id;
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let mut other = Store::create(FsStorage::new(&notebook), nb.id, device).unwrap();
+  other.apply(into_ops(nb), 0).unwrap();
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let ink = |c: &mut Client| {
+    let png = canvas_png(c, &dir);
+    let back = *png.get_pixel(3, 3);
+    png
+      .enumerate_pixels()
+      .filter(|(_, y, p)| *y > 200 && **p != back)
+      .count()
+  };
+  let blank = |c: &mut Client| {
+    let s = state(c);
+    assert_eq!([&s["marked_row"], &s["content"]], [&Value::Null; 2]);
+    assert_eq!([&s["page"], &s["awaits_page"]], [&json!(""), &json!(false)]);
+    assert!(s["title_bar"].as_str().unwrap().contains("name: \"N\""));
+  };
+  assert!(ink(&mut c) > 100);
+  other.apply(vec![Op::DeletePage { id: inked }], 0).unwrap();
+  let s = until_state(&mut c, "tree_rows", json!(2));
+  assert_eq!([&s["marked_row"], &s["page"]], ["One", "One"]);
+  other.apply(vec![Op::DeleteEntry { id: section.0 }], 0).unwrap();
+  until_state(&mut c, "tree_rows", json!(0));
+  c.ok(json!({"cmd": "wait_idle"}));
+  blank(&mut c);
+  let empty = canvas_png(&mut c, &dir);
+  let first = *empty.get_pixel(3, 3);
+  assert!(empty.pixels().all(|p| *p == first), "the page is still there");
+  c.ok(pen("down", &[(100.0, 200.0)]));
+  c.ok(pen("move", &[(200.0, 220.0)]));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  blank(&mut c);
+  let section = SectionId::new();
+  other
+    .apply(vec![section_op(section, "T"), page_op(section, "New", "a0")], 0)
+    .unwrap();
+  let s = until_state(&mut c, "tree_rows", json!(2));
+  assert_eq!([&s["marked_row"], &s["page"]], ["New", "New"]);
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(pen("down", &[(100.0, 200.0)]));
+  c.ok(pen("move", &[(200.0, 220.0)]));
+  c.ok(pen("up", &[]));
+  assert_eq!(quit(app, c, &notebook), 1);
+}
+
+/// A missing, incomplete or incompatible header pauses edits and the sync panel says why.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_header_that_does_not_fit_pauses_edits_and_is_no_failure() {
+  let dir = TempDir::new("header");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let status = state(&mut c)["status"].clone();
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read_to_string(&header).unwrap();
+  let format = oxnote_store::FOLDER_FORMAT;
+  let newer = good.replace(&format!("\"format\":{format}"), &format!("\"format\":{}", format + 1));
+  assert_ne!(newer, good);
+  let id = serde_json::from_str::<Value>(&good).unwrap()["notebook"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let another = good.replace(&id, &Uuid::new_v4().to_string());
+  let mut drawn = strokes(&notebook);
+  for (bad, why) in [
+    (None, "oxnote.json is missing"),
+    (Some(newer.as_str()), "has format"),
+    (Some(another.as_str()), "another notebook"),
+    (Some(&good[..good.len() / 2]), "oxnote.json"),
+  ] {
+    let (label, before) = (
+      |s: &Value| s["title_bar"].as_str().unwrap().contains("Sync !"),
+      state(&mut c),
+    );
+    assert!(!label(&before));
+    match bad {
+      Some(bytes) => std::fs::write(&header, bytes).unwrap(),
+      None => std::fs::remove_file(&header).unwrap(),
+    }
+    let start = Instant::now();
+    while !label(&state(&mut c)) {
+      assert!(start.elapsed() < 2 * QUICK, "never noticed: {why}");
+      std::thread::sleep(Duration::from_millis(30));
+    }
+    // more than one look
+    std::thread::sleep(Duration::from_millis(2500));
+    let s = state(&mut c);
+    assert_eq!([&s["failures"], &s["notices"]], [&json!([]), &json!([])], "{why}");
+    assert_eq!(s["canvas"], before["canvas"]);
+    pen_stroke(&mut c, json!({}));
+    let s = state(&mut c);
+    assert!(s["status"].as_str().unwrap().contains(why), "{why}: {}", s["status"]);
+    assert!(s["title_bar"].as_str().unwrap().contains("sync_open: true"));
+    assert_eq!([&s["failures"], &s["notices"]], [&json!([]), &json!([])], "{why}");
+    std::fs::write(&header, &good).unwrap();
+    until_state(&mut c, "status", status.clone());
+    shell_key(&mut c, "escape");
+    c.ok(json!({"cmd": "wait_idle"}));
+    pen_stroke(&mut c, json!({}));
+    drawn += 1;
+  }
+  assert_eq!(quit(app, c, &notebook), drawn);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_paused_on_lift_blocks_switch_and_quit_until_saved() {
+  let dir = TempDir::new("paused-lift");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  let other = TempDir::new("other");
+  let target = fixture_notebook(&other);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let drawn = strokes(&notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let status = state(&mut c)["status"].clone();
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  std::fs::remove_file(&header).unwrap();
+  c.ok(pen("up", &[]));
+  let s = state(&mut c);
+  assert!(s["status"].as_str().unwrap().contains("oxnote.json"), "{s}");
+  assert_eq!(s["failures"], json!([]));
+  for request in [json!({"cmd":"open", "path":target}), json!({"cmd":"quit"})] {
+    let response = c.send(&request).unwrap();
+    assert_eq!(response["ok"], false, "{response}");
+    let message = response["error"].as_str().unwrap();
+    assert!(
+      message.contains("Notebook kept open") && message.contains("oxnote.json"),
+      "{message}"
+    );
+    assert!(!message.contains("Text not saved"));
+    c.ok(json!({"cmd":"tool", "name":"pen"}));
+    assert_eq!(state(&mut c)["close_error"], message);
+  }
+  std::fs::write(&header, &good).unwrap();
+  until_state(&mut c, "status", status);
+  assert_eq!(state(&mut c)["close_error"], Value::Null);
+  assert_eq!(quit(app, c, &notebook), drawn + 1);
+}
+
+/// What was made as edits paused stays in sight on its page, also when another page is asked for, and is stored and
+/// shown by the first look after the pause, without anything new from others.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn what_a_pause_keeps_stays_on_its_page_until_it_is_stored() {
+  let dir = TempDir::new("pause-keeps");
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("N");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![Page::new("One"), Page::new("Two")],
+  }));
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, device).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let status = state(&mut c)["status"].clone();
+  // below the page header
+  let ink = |c: &mut Client| {
+    let png = canvas_png(c, &dir);
+    let back = *png.get_pixel(3, 3);
+    let of = |(x, y, p): (u32, u32, &image::Rgba<u8>)| (y > 200 && *p != back).then_some((x, y));
+    png.enumerate_pixels().filter_map(of).collect::<Vec<_>>()
+  };
+  let gesture = |c: &mut Client, tool: &str, pause: bool, at: [(f32, f32); 3]| {
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &at[..1]));
+    if pause {
+      std::fs::remove_file(&header).unwrap();
+    }
+    c.ok(pen("move", &at[1..]));
+    c.ok(pen("up", &[]));
+  };
+  let resume = |c: &mut Client| {
+    std::fs::write(&header, &good).unwrap();
+    until_state(c, "status", status.clone());
+  };
+
+  gesture(&mut c, "pen", true, [(180.0, 300.0), (260.0, 300.0), (340.0, 300.0)]);
+  // the sync panel, which takes room from the canvas
+  shell_key(&mut c, "escape");
+  let drawn = ink(&mut c);
+  assert!(drawn.len() > 100, "the stroke is gone: {}", drawn.len());
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!([&s["marked_row"], &s["page"]], ["One", "One"]);
+  assert!(s["title_bar"].as_str().unwrap().contains("One"), "{}", s["title_bar"]);
+  shell_key(&mut c, "escape");
+  assert_eq!(ink(&mut c), drawn, "after another page was asked for");
+  resume(&mut c);
+  assert_eq!(strokes(&notebook), 1);
+  let stored = ink(&mut c);
+  assert!(
+    stored.len().abs_diff(drawn.len()) * 10 < drawn.len(),
+    "{} {}",
+    stored.len(),
+    drawn.len()
+  );
+
+  gesture(&mut c, "eraser", true, [(260.0, 230.0), (260.0, 300.0), (260.0, 340.0)]);
+  resume(&mut c);
+  assert_eq!(strokes(&notebook), 0);
+  // no input since the lift: the look itself has to show it
+  assert_eq!(ink(&mut c), [], "what was erased is still shown");
+
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["marked_row"], "Two");
+  stop(app, c);
+}
+
+/// Text that waits is tried again four times a second; the panel that says why it cannot be saved opens once.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_sync_panel_stays_closed_while_text_waits_for_a_pause_to_end() {
+  let dir = TempDir::new("pause-panel");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let status = state(&mut c)["status"].clone();
+  let open = |c: &mut Client| {
+    let s = state(c);
+    s["title_bar"].as_str().unwrap().contains("sync_open: true")
+  };
+  c.ok(json!({"cmd": "type", "x": 100.0, "y": 300.0, "text": "kept"}));
+  std::fs::remove_file(&header).unwrap();
+  let start = Instant::now();
+  while !open(&mut c) {
+    assert!(start.elapsed() < 2 * QUICK, "never said why");
+    std::thread::sleep(Duration::from_millis(30));
+  }
+  let button = centre(&state(&mut c)["sync_button"]);
+  // not idle while the text waits
+  c.ok(mouse("down", button));
+  std::thread::sleep(Duration::from_millis(200));
+  c.ok(mouse("up", button));
+  std::thread::sleep(Duration::from_millis(1500));
+  assert!(!open(&mut c), "opened again");
+  let s = state(&mut c);
+  assert!(s["status"].as_str().unwrap().contains("oxnote.json is missing"), "{s}");
+  std::fs::write(&header, &good).unwrap();
+  until_state(&mut c, "status", status);
+  stop(app, c);
+  assert!(has_text(&notebook, "kept"));
+}
+
+const WAITING: &str = "Changes are waiting to be saved. oxnote keeps trying.";
+
+fn no_longer_waiting(c: &mut Client) {
+  let start = Instant::now();
+  while state(c)["failures"].to_string().contains(WAITING) {
+    assert!(start.elapsed() < 2 * QUICK, "still told");
+    std::thread::sleep(Duration::from_millis(30));
+  }
+}
+
+/// Makes the folder of all logs read-only: an append of a device without one yet fails.
+struct ClosedLog(PathBuf, std::fs::Permissions);
+
+impl ClosedLog {
+  fn new(notebook: &Path) -> Self {
+    Self::of(notebook.join("log"))
+  }
+
+  /// A file or folder of a log.
+  fn of(log: PathBuf) -> Self {
+    let was = std::fs::metadata(&log).unwrap().permissions();
+    let mut closed = was.clone();
+    closed.set_readonly(true);
+    std::fs::set_permissions(&log, closed).unwrap();
+    Self(log, was)
+  }
+}
+
+impl Drop for ClosedLog {
+  fn drop(&mut self) {
+    let _ = std::fs::set_permissions(&self.0, self.1.clone());
+  }
+}
+
+/// The write that a pause put off fails with the look that ends the pause: told as long as others push each other out,
+/// until the stroke is stored.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_that_cannot_be_stored_after_a_pause_is_told_to_the_end() {
+  let dir = TempDir::new("lost-resume");
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let (x, y) = centre(&state(&mut c)["canvas"]);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  std::fs::remove_file(&header).unwrap();
+  c.ok(pen("up", &[]));
+  let closed = ClosedLog::new(&notebook);
+  // resting fingers hold the messages back: none has been on screen
+  let fingers = |c: &mut Client, phase: &str| {
+    c.ok(json!({"cmd": "trackpad", "pad": "scroll", "phase": phase, "x": x, "y": y}));
+  };
+  fingers(&mut c, "down");
+  std::fs::write(&header, &good).unwrap();
+  let start = Instant::now();
+  while state(&mut c)["failures"] == json!([]) {
+    assert!(start.elapsed() < 2 * QUICK, "never told");
+    fingers(&mut c, "move");
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  let lost = state(&mut c)["failures"][0].as_str().unwrap().to_string();
+  assert!(lost.contains(WAITING), "{lost}");
+  for i in 0..6 {
+    fingers(&mut c, "move");
+    c.ok(json!({"cmd": "insert", "paths": [dir.join(format!("missing{i}.pdf"))]}));
+    std::thread::sleep(Duration::from_millis(100));
+  }
+  let failures = state(&mut c)["failures"].clone();
+  let failures: Vec<&str> = failures.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+  assert!(failures.contains(&lost.as_str()), "{failures:?}");
+  assert_eq!(failures.len(), 6, "{failures:?}");
+  drop(closed);
+  fingers(&mut c, "cancel");
+  no_longer_waiting(&mut c);
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+/// Leaving the text tool writes the text first. Where that is refused the editor takes the new tool over afterwards.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_tool_chosen_while_text_cannot_be_written_draws_once_it_can() {
+  let dir = TempDir::new("tool-in-pause");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let status = state(&mut c)["status"].clone();
+  let mut drawn = strokes(&notebook);
+  // with the hand the pen writes too
+  for (tool, y) in [("pen", 420.0), ("hand", 520.0)] {
+    c.ok(json!({"cmd": "tool", "name": "text"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(json!({"cmd": "type", "x": 100.0, "y": y, "text": tool}));
+    std::fs::remove_file(&header).unwrap();
+    let start = Instant::now();
+    while state(&mut c)["status"] == status {
+      assert!(start.elapsed() < 2 * QUICK, "never paused");
+      std::thread::sleep(Duration::from_millis(30));
+    }
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    let s = state(&mut c);
+    assert_eq!(s["tool"], tool);
+    assert_eq!(s["text_caret"], Value::Null, "it still takes typing");
+    std::fs::write(&header, &good).unwrap();
+    until_state(&mut c, "status", status.clone());
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert_eq!(
+      state(&mut c)["text_caret"],
+      Value::Null,
+      "{tool}: the box is still open"
+    );
+    pen_stroke(&mut c, json!({}));
+    drawn += 1;
+    assert_eq!(strokes(&notebook), drawn, "{tool}");
+    assert!(has_text(&notebook, tool));
+  }
+  stop(app, c);
+}
+
+/// What was typed before cannot be written: the next letter still goes into the box.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_letter_typed_while_the_text_cannot_be_written_is_kept() {
+  let dir = TempDir::new("letter");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let closed = ClosedLog::new(&notebook);
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "dra"}));
+  let start = Instant::now();
+  while state(&mut c)["failure"] == Value::Null {
+    assert!(start.elapsed() < 2 * QUICK, "the write did not fail");
+    std::thread::sleep(Duration::from_millis(30));
+  }
+  // longer than the text waits after a letter
+  for key in ["f", "t"] {
+    std::thread::sleep(Duration::from_millis(1500));
+    c.ok(json!({"cmd": "key", "keys": key}));
+  }
+  drop(closed);
+  stop(app, c);
+  assert!(has_text(&notebook, "draft"));
+}
+
+/// A stroke ends with the window and cannot be stored: the notebook stays open until it is, or the user gives it up.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn closing_with_a_stroke_that_cannot_be_stored_is_the_users_choice() {
+  for (give_up, then) in [(false, None), (true, None), (true, Some("other"))] {
+    let dir = TempDir::new("close-waits");
+    let notebook = fixture_notebook(&dir);
+    let drawn = strokes(&notebook);
+    let other = dir.join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    let other = fixture_notebook(&other);
+    let (mut app, mut c) = start_fixture(&dir, &notebook);
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &[(180.0, 200.0)]));
+    c.ok(pen("move", &[(220.0, 220.0)]));
+    let closed = ClosedLog::new(&notebook);
+    let close = match then {
+      None => json!({"cmd": "quit"}),
+      Some(_) => json!({"cmd": "open", "path": other}),
+    };
+    for _ in 0..3 {
+      let answer = c.send(&close).unwrap();
+      assert_eq!(answer["ok"], false, "{answer}");
+      let why = answer["error"].as_str().unwrap();
+      assert!(
+        why.contains("Permission denied") && why.contains("Notebook kept open"),
+        "{why}"
+      );
+    }
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    assert_ne!(s["give_up"], Value::Null, "{s}");
+    if !give_up {
+      drop(closed);
+      // at once, not with the next look at the folder
+      assert_eq!(quit(app, c, &notebook), drawn + 1);
+      continue;
+    }
+    let (x, y) = centre(&s["give_up"]);
+    c.ok(mouse("down", (x, y)));
+    if then.is_none() {
+      let _ = c.send(&mouse("up", (x, y)));
+      assert!(app.wait_exit(Duration::from_secs(30)).success());
+    } else {
+      c.ok(mouse("up", (x, y)));
+      c.ok(json!({"cmd": "wait_idle"}));
+      let s = state(&mut c);
+      assert_eq!([&s["close_error"], &s["failures"]], [&Value::Null, &json!([])]);
+      assert_eq!(s["blank"], false);
+      c.ok(pen("down", &[(180.0, 200.0)]));
+      c.ok(pen("move", &[(220.0, 220.0)]));
+      c.ok(pen("up", &[]));
+      assert_eq!(quit(app, c, &other), drawn + 1);
+    }
+    drop(closed);
+    assert_eq!(strokes(&notebook), drawn);
+  }
+}
+
+/// The button that gives up what is not saved, once nothing touches the canvas.
+fn give_up_button(c: &mut Client) -> (f32, f32) {
+  // not idle while text waits
+  let start = Instant::now();
+  loop {
+    let s = state(c);
+    if s["give_up"] != Value::Null {
+      return centre(&s["give_up"]);
+    }
+    assert!(start.elapsed() < QUICK, "{s}");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}
+
+/// The user agreed to lose what waited when they were asked: not a stroke, a text or a file that came after it, and
+/// nothing once all of that is saved.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn giving_up_loses_only_what_was_asked_about() {
+  for newer in ["stroke", "text", "text that was left", "delete", "file"] {
+    let dir = TempDir::new("stale-give-up");
+    let notebook = fixture_notebook(&dir);
+    let drawn = strokes(&notebook);
+    let (app, mut c) = start_fixture(&dir, &notebook);
+    if newer == "delete" {
+      c.ok(json!({"cmd": "tool", "name": "lasso"}));
+      c.ok(pointer("mouse", "down", &[(10.0, 10.0)], json!({})));
+      for p in [(700.0, 10.0), (700.0, 700.0), (10.0, 700.0)] {
+        c.ok(pointer("mouse", "move", &[p], json!({})));
+      }
+      c.ok(pointer("mouse", "up", &[(10.0, 10.0)], json!({})));
+      c.ok(json!({"cmd": "wait_idle"}));
+      assert!(state(&mut c)["selection_count"].as_u64().unwrap() > 0);
+    }
+    let closed = ClosedLog::new(&notebook);
+    c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "draft"}));
+    if newer != "text" {
+      c.ok(json!({"cmd": "tool", "name": "pen"}));
+    }
+    assert_eq!(c.send(&json!({"cmd": "quit"})).unwrap()["ok"], false);
+    let at = give_up_button(&mut c);
+    let mut more = "";
+    let file = (newer == "file").then(|| {
+      let file = SlowFile::new(dir.join("late.png"));
+      c.ok(json!({"cmd": "insert", "paths": [file.0]}));
+      file
+    });
+    match newer {
+      "stroke" => pen_stroke(&mut c, json!({})),
+      "delete" => {
+        c.ok(json!({"cmd": "key", "keys": "delete"}));
+      }
+      "text" => {
+        more = "more";
+        c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": more}));
+      }
+      // no caret is left when the button is pressed, as when the question came
+      "text that was left" => {
+        more = "added";
+        c.ok(json!({"cmd": "tool", "name": "text"}));
+        c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": more}));
+        c.ok(json!({"cmd": "tool", "name": "pen"}));
+        assert_eq!(state(&mut c)["text_caret"], Value::Null);
+      }
+      _ => {}
+    }
+    c.ok(mouse("down", at));
+    c.ok(mouse("up", at));
+    let s = state(&mut c);
+    assert!(
+      s["close_error"]
+        .as_str()
+        .is_some_and(|e| e.contains("Notebook kept open")),
+      "{newer}: not asked again: {s}"
+    );
+    if let Some(file) = file {
+      assert!(s["close_error"].as_str().unwrap().contains("late.png"), "{s}");
+      file.arrive(b"no image");
+    }
+    drop(closed);
+    no_longer_waiting(&mut c);
+    let before = strokes(&notebook);
+    assert_eq!(before, drawn + usize::from(newer == "stroke"), "{newer}");
+    assert_eq!(quit(app, c, &notebook), before);
+    assert!(has_text(&notebook, "draft") && has_text(&notebook, more), "{newer}");
+  }
+}
+
+/// The question is still on screen, held there by the pen, when its reason is gone: the button closes like any other
+/// close, with the stroke that is being drawn.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_question_without_its_reason_loses_nothing() {
+  let dir = TempDir::new("no-reason");
+  let notebook = fixture_notebook(&dir);
+  let drawn = strokes(&notebook);
+  let (mut app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let closed = ClosedLog::new(&notebook);
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  assert_eq!(c.send(&json!({"cmd": "quit"})).unwrap()["ok"], false);
+  c.ok(pen("up", &[]));
+  let at = give_up_button(&mut c);
+  drop(closed);
+  c.ok(pen("down", &[(340.0, 200.0)]));
+  c.ok(pen("move", &[(420.0, 220.0)]));
+  assert_ne!(state(&mut c)["give_up"], Value::Null, "gone before it can be pressed");
+  c.ok(mouse("down", at));
+  let _ = c.send(&mouse("up", at));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+  assert_eq!(strokes(&notebook), drawn + 2);
+}
+
+/// A file accepted for the notebook is work of the user until it is read, however long that takes.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_file_still_being_read_keeps_the_notebook_open() {
+  let mut png = std::io::Cursor::new(Vec::new());
+  image::RgbaImage::new(8, 8)
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+  let png = png.into_inner();
+  for arrives in [true, false] {
+    let dir = TempDir::new("slow-close");
+    let notebook = fixture_notebook(&dir);
+    let (mut app, mut c) = start_fixture(&dir, &notebook);
+    let assets = || {
+      let store = Store::open(FsStorage::new(&notebook), Uuid::new_v4()).unwrap();
+      store.meta().assets.len()
+    };
+    let before = assets();
+    let file = SlowFile::new(dir.join("slow.png"));
+    c.ok(json!({"cmd": "insert", "paths": [file.0]}));
+    let answer = c.send(&json!({"cmd": "quit"})).unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("slow.png"), "{answer}");
+    let at = give_up_button(&mut c);
+    if arrives {
+      file.arrive(&png);
+      let start = Instant::now();
+      while state(&mut c)["close_error"] != Value::Null {
+        assert!(start.elapsed() < QUICK, "still told");
+        std::thread::sleep(Duration::from_millis(20));
+      }
+      stop(app, c);
+      assert_eq!(assets(), before + 1);
+    } else {
+      c.ok(mouse("down", at));
+      let _ = c.send(&mouse("up", at));
+      assert!(
+        app.wait_exit(Duration::from_secs(30)).success(),
+        "held by a read without an end"
+      );
+      assert_eq!(assets(), before);
+    }
+  }
+}
+
+/// The page of the last stroke is gone when the window closes: said before it does, once.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_lost_with_its_page_is_told_before_the_window_closes() {
+  let dir = TempDir::new("gone-close");
+  let (mut app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let page = other.store.notebook().pages().next().unwrap().id;
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  std::fs::remove_file(&header).unwrap();
+  c.ok(pen("up", &[]));
+  // before the next look at the folder
+  std::fs::write(&header, &good).unwrap();
+  other.store.apply(vec![Op::DeletePage { id: page }], 0).unwrap();
+  let answer = c.send(&json!({"cmd": "quit"})).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  let s = state(&mut c);
+  assert!(s["failures"].to_string().contains("deleted on another device"), "{s}");
+  c.ok(json!({"cmd": "quit"}));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+}
+
+/// Pen is chosen while a plain error keeps the text from being written: from then on a letter belongs to no text, and
+/// the pen draws. The text is saved with the stroke once that is possible.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn after_the_pen_is_chosen_nothing_goes_into_text_that_waits() {
+  let dir = TempDir::new("pen-after-text");
+  let notebook = fixture_notebook(&dir);
+  let drawn = strokes(&notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let closed = ClosedLog::new(&notebook);
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "draft"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let nothing_typed = |c: &mut Client, when: &str| {
+    let s = state(c);
+    assert_eq!([&s["text_caret"], &s["notices"]], [&Value::Null, &json!([])], "{when}");
+    assert_eq!(s["tool"], "pen");
+  };
+  nothing_typed(&mut c, "chosen");
+  c.ok(json!({"cmd": "key", "keys": "a"}));
+  nothing_typed(&mut c, "a letter");
+  let stroke = |c: &mut Client, x: f32| {
+    c.ok(pen("down", &[(x, 300.0)]));
+    c.ok(pen("move", &[(x + 40.0, 320.0)]));
+    c.ok(pen("up", &[]));
+  };
+  stroke(&mut c, 100.0);
+  nothing_typed(&mut c, "a stroke");
+  let failures = state(&mut c)["failures"].clone();
+  assert_eq!(failures.as_array().unwrap().len(), 1, "{failures}");
+  assert!(failures[0].as_str().unwrap().contains(WAITING), "{failures}");
+  drop(closed);
+  stroke(&mut c, 300.0);
+  c.ok(json!({"cmd": "key", "keys": "b"}));
+  nothing_typed(&mut c, "a letter afterwards");
+  no_longer_waiting(&mut c);
+  assert_eq!(quit(app, c, &notebook), drawn + 2);
+  assert!(has_text(&notebook, "draft"));
+}
+
+/// Typing and drawing go on while nothing can be written: one message, which stays away once it is dismissed.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn one_message_tells_that_changes_wait() {
+  let dir = TempDir::new("one-message");
+  let notebook = fixture_notebook(&dir);
+  let drawn = strokes(&notebook);
+  let (app, mut c) = start_with_pen_input(&dir);
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let closed = ClosedLog::new(&notebook);
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "d"}));
+  let failures = |c: &mut Client| state(c)["failures"].as_array().unwrap().clone();
+  for key in ["r", "a", "f", "t"] {
+    c.ok(json!({"cmd": "key", "keys": key}));
+    std::thread::sleep(Duration::from_millis(1300));
+  }
+  assert_eq!(failures(&mut c).len(), 1);
+  let banner = state(&mut c)["banners"][0].clone();
+  let canvas = state(&mut c)["canvas"].clone();
+  let at = (side(&canvas, 0) + side(&canvas, 2) - 40.0, side(&banner, 1) + 18.0);
+  c.ok(mouse("down", at));
+  std::thread::sleep(Duration::from_millis(200));
+  c.ok(mouse("up", at));
+  std::thread::sleep(Duration::from_millis(2500));
+  assert_eq!(failures(&mut c), Vec::<Value>::new(), "told again");
+  // the first stroke waits as well, the second one cannot begin: that says why
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  assert_eq!(failures(&mut c), Vec::<Value>::new(), "told again");
+  c.ok(pointer("pen", "down", &[(300.0, 500.0)], json!({})));
+  c.ok(pointer("pen", "move", &[(340.0, 520.0)], json!({})));
+  assert_eq!(state(&mut c)["pen_wet"], Value::Null, "ink of a stroke that is none");
+  c.ok(pointer("pen", "up", &[(340.0, 520.0)], json!({})));
+  // however often it is tried
+  for _ in 0..3 {
+    pen_stroke(&mut c, json!({}));
+  }
+  let told = failures(&mut c);
+  assert_eq!(told.len(), 1, "{told:?}");
+  assert!(
+    told[0].as_str().unwrap().contains("The last stroke was not drawn"),
+    "{told:?}"
+  );
+  drop(closed);
+  no_longer_waiting(&mut c);
+  assert_eq!(quit(app, c, &notebook), drawn + 1);
+  assert!(has_text(&notebook, "draft"));
+}
+
+/// Undo and Delete are not kept: said, and nothing is changed later.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn an_undo_that_cannot_be_written_is_refused() {
+  let dir = TempDir::new("undo-refused");
+  let notebook = fixture_notebook(&dir);
+  let drawn = strokes(&notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  pen_stroke(&mut c, json!({}));
+  let own = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
+  let segment = notebook.join("log").join(own.trim()).join("00000000.jsonl");
+  let closed = ClosedLog::of(segment);
+  c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  let s = until_failure(&mut c, "Not undone");
+  assert!(!s["failures"].to_string().contains(WAITING), "{s}");
+  drop(closed);
+  std::thread::sleep(Duration::from_millis(2300));
+  assert_eq!(quit(app, c, &notebook), drawn + 1);
+}
+
+fn until_failure(c: &mut Client, text: &str) -> Value {
+  let start = Instant::now();
+  loop {
+    let s = state(c);
+    if s["failures"].to_string().contains(text) {
+      return s;
+    }
+    assert!(start.elapsed() < QUICK, "{text}: {}", s["failures"]);
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}
+
+/// A file that is read slowly: its bytes come with [`SlowFile::arrive`].
+struct SlowFile(PathBuf);
+
+impl SlowFile {
+  fn new(path: PathBuf) -> Self {
+    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    Self(path)
+  }
+
+  fn arrive(&self, bytes: &[u8]) {
+    let source = self.0.with_extension("bytes");
+    std::fs::write(&source, bytes).unwrap();
+    // opening the pipe waits for its reader: not for good
+    let status = Command::new("timeout")
+      .arg("10")
+      .arg("cp")
+      .arg(&source)
+      .arg(&self.0)
+      .status()
+      .unwrap();
+    assert!(status.success(), "nobody reads {}", self.0.display());
+  }
+}
+
+/// Opens `notebook` although `file` is still being read for the one before.
+fn open_and_give_up(c: &mut Client, notebook: &Path, file: &str) {
+  let answer = c.send(&json!({"cmd": "open", "path": notebook})).unwrap();
+  assert!(answer["error"].as_str().is_some_and(|e| e.contains(file)), "{answer}");
+  let at = give_up_button(c);
+  c.ok(mouse("down", at));
+  c.ok(mouse("up", at));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(c)["close_error"], Value::Null);
+}
+
+/// An insert belongs to the page it was made on. Its file comes when another page is open, or another notebook, here
+/// one with the same pages.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_file_read_slowly_lands_on_its_page_or_nowhere() {
+  let dir = TempDir::new("slow-insert");
+  let mut nb = Notebook::new("N");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![Page::new("One"), Page::new("Two")],
+  }));
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let [first, copy] = ["first.oxnote", "copy.oxnote"].map(|name| {
+    let path = dir.join(name);
+    let mut store = Store::create(FsStorage::new(&path), Notebook::new("N").id, device).unwrap();
+    store.apply(into_ops(nb.clone()), 0).unwrap();
+    path
+  });
+  let blocks = |notebook: &Path| {
+    let store = Store::open(FsStorage::new(notebook), Uuid::new_v4()).unwrap();
+    store.notebook().pages().map(|p| p.blocks.len()).collect::<Vec<_>>()
+  };
+  let mut png = std::io::Cursor::new(Vec::new());
+  image::RgbaImage::new(8, 8)
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+  let png = png.into_inner();
+  let (app, mut c) = start_fixture(&dir, &first);
+  let insert = |c: &mut Client, name: &str| {
+    let file = SlowFile::new(dir.join(name));
+    c.ok(json!({"cmd": "insert", "paths": [file.0]}));
+    file
+  };
+  let told = |c: &mut Client, name: &str| {
+    let start = Instant::now();
+    loop {
+      let s = state(c);
+      if s["failure"]
+        .as_str()
+        .is_some_and(|f| f.contains(name) && f.contains("not inserted"))
+      {
+        return;
+      }
+      assert!(start.elapsed() < QUICK, "{name}: {}", s["failures"]);
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  };
+
+  let page = insert(&mut c, "page.png");
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  page.arrive(&png);
+  told(&mut c, "page.png");
+  assert_eq!(blocks(&first), [0, 0]);
+
+  // back in time
+  let back = insert(&mut c, "back.png");
+  c.ok(json!({"cmd": "page", "index": 0}));
+  c.ok(json!({"cmd": "page", "index": 1}));
+  back.arrive(&png);
+  let start = Instant::now();
+  while blocks(&first) != [0, 1] {
+    assert!(start.elapsed() < QUICK, "{:?}", blocks(&first));
+    std::thread::sleep(Duration::from_millis(20));
+  }
+
+  // the pause begins while the file is read
+  let paused = insert(&mut c, "paused.png");
+  let header = first.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  std::fs::remove_file(&header).unwrap();
+  paused.arrive(&png);
+  told(&mut c, "paused.png");
+  std::fs::write(&header, &good).unwrap();
+  std::thread::sleep(Duration::from_millis(2500));
+  assert_eq!(blocks(&first), [0, 1]);
+
+  c.ok(json!({"cmd": "page", "index": 0}));
+  let notebook = insert(&mut c, "notebook.png");
+  open_and_give_up(&mut c, &copy, "notebook.png");
+  notebook.arrive(&png);
+  told(&mut c, "notebook.png");
+  let failures = state(&mut c)["failures"].to_string();
+  assert!(failures.contains("page.png"), "gone with its notebook: {failures}");
+  assert_eq!([blocks(&first), blocks(&copy)], [[0, 1], [0, 0]]);
+  stop(app, c);
+}
+
+/// A PDF is replaced in the notebook it was chosen for, not in a copy of it opened meanwhile.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pdf_read_slowly_replaces_nothing_in_another_notebook() {
+  use oxnote_editor::{Editor, PdfInsert};
+  let dir = TempDir::new("slow-replace");
+  let first = dir.join("first.oxnote");
+  let mut nb = Notebook::new("N");
+  let page = Page::new("One");
+  let id = page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let notebook = nb.id.0;
+  let mut store = Store::create(FsStorage::new(&first), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(id).unwrap();
+  let (old, new) = (oxnote_pdf::testpdf::lecture_v1(), oxnote_pdf::testpdf::lecture_v2());
+  ed.insert_pdf(&old, oxnote_core::Point::new(0.0, 60.0), PdfInsert::default())
+    .unwrap();
+  drop(ed);
+  let copy = dir.join("copy.oxnote");
+  assert!(
+    Command::new("cp")
+      .arg("-r")
+      .arg(&first)
+      .arg(&copy)
+      .status()
+      .unwrap()
+      .success()
+  );
+  // its own id: one notebook is written by one window
+  let header = copy.join("oxnote.json");
+  let text = std::fs::read_to_string(&header).unwrap();
+  std::fs::write(
+    &header,
+    text.replace(&notebook.to_string(), &Uuid::new_v4().to_string()),
+  )
+  .unwrap();
+  let assets = |notebook: &Path| {
+    let store = Store::open(FsStorage::new(notebook), Uuid::new_v4()).unwrap();
+    store.meta().assets.len()
+  };
+  let (app, mut c) = start_fixture(&dir, &first);
+  let ask = |c: &mut Client, name: &str| {
+    c.ok(json!({"cmd": "tool", "name": "lasso"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &[(200.0, 300.0)]));
+    c.ok(pen("up", &[]));
+    assert_eq!(state(c)["selection_count"], 1);
+    let file = SlowFile::new(dir.join(name));
+    c.ok(json!({"cmd": "replace_pdf", "path": file.0}));
+    file
+  };
+  let file = ask(&mut c, "same.pdf");
+  file.arrive(&new);
+  let start = Instant::now();
+  while assets(&first) != 2 {
+    assert!(start.elapsed() < 2 * QUICK, "not replaced: {}", state(&mut c));
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  let file = ask(&mut c, "other.pdf");
+  open_and_give_up(&mut c, &copy, "other.pdf");
+  file.arrive(&new);
+  let start = Instant::now();
+  while !state(&mut c)["failure"]
+    .as_str()
+    .is_some_and(|f| f.contains("PDF not replaced by other.pdf"))
+  {
+    assert!(start.elapsed() < QUICK, "never told: {}", state(&mut c)["notices"]);
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  assert_eq!([assets(&first), assets(&copy)], [2, 1]);
+  stop(app, c);
+}
+
+/// The page of a stroke is deleted on another device while edits are paused: the stroke has nowhere to go.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_whose_page_was_deleted_in_a_pause_is_told() {
+  let dir = TempDir::new("gone-page");
+  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  let page = other.store.notebook().pages().next().unwrap().id;
+  other.store.apply(vec![Op::DeletePage { id: page }], 0).unwrap();
+  c.ok(pen("down", &[(180.0, 200.0)]));
+  c.ok(pen("move", &[(220.0, 220.0)]));
+  std::fs::remove_file(&header).unwrap();
+  c.ok(pen("up", &[]));
+  std::fs::write(&header, &good).unwrap();
+  until_state(&mut c, "tree_rows", json!(1));
+  let told = json!(["Your last stroke was not saved: its page was deleted on another device."]);
+  assert_eq!(state(&mut c)["failures"], told);
+  // more looks at the folder, and it does not keep the notebook open
+  std::thread::sleep(Duration::from_millis(2500));
+  assert_eq!(state(&mut c)["failures"], told);
+  stop(app, c);
+}
+
+/// A text box or page is deleted on another device before what was made on it could be written: told once, by name.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_whose_box_or_page_was_deleted_is_told() {
+  let of_box = "Your last text was not saved: its text box or page was deleted on another device.";
+  let of_page = "Your last text and strokes were not saved: what they were on was deleted on another device.";
+  for (page_too, told) in [(false, of_box), (true, of_page)] {
+    let dir = TempDir::new("gone-text");
+    let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+    c.ok(json!({"cmd": "type", "x": 100.0, "y": 420.0, "text": "draft"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let own = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
+    let closed = ClosedLog::of(notebook.join("log").join(own.trim()).join("00000000.jsonl"));
+    c.ok(json!({"cmd": "key", "keys": "s"}));
+    if page_too {
+      until_failure(&mut c, WAITING);
+      c.ok(json!({"cmd": "tool", "name": "pen"}));
+      pen_stroke(&mut c, json!({}));
+    }
+    until_failure(&mut c, WAITING);
+    other.store.refresh().unwrap();
+    let page = other.store.notebook().pages().next().unwrap().clone();
+    let text = page.blocks.iter().find(|b| matches!(b.content, BlockContent::Text(_)));
+    let op = match page_too {
+      true => Op::DeletePage { id: page.id },
+      false => Op::DeleteBlock { id: text.unwrap().id },
+    };
+    other.store.apply(vec![op], 0).unwrap();
+    until_failure(&mut c, "deleted on another device");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(state(&mut c)["failures"], json!([told]));
+    drop(closed);
+    stop(app, c);
+  }
+}
+
+/// The text is gone with its box when the window closes, and only that notices it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_lost_with_its_box_is_told_before_the_window_closes() {
+  let dir = TempDir::new("gone-text-close");
+  let (mut app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  let status = state(&mut c)["status"].clone();
+  c.ok(json!({"cmd": "type", "x": 100.0, "y": 420.0, "text": "draft"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  c.ok(json!({"cmd": "key", "keys": "s"}));
+  std::fs::remove_file(&header).unwrap();
+  let start = Instant::now();
+  while state(&mut c)["status"] == status {
+    assert!(start.elapsed() < 2 * QUICK, "never paused");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  // before the next look at the folder
+  std::fs::write(&header, &good).unwrap();
+  other.store.refresh().unwrap();
+  let page = other.store.notebook().pages().next().unwrap().clone();
+  let text = page.blocks.iter().find(|b| matches!(b.content, BlockContent::Text(_)));
+  let id = text.unwrap().id;
+  other.store.apply(vec![Op::DeleteBlock { id }], 0).unwrap();
+  let answer = c.send(&json!({"cmd": "quit"})).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  let failures = state(&mut c)["failures"].to_string();
+  assert!(failures.contains("Your last text was not saved"), "{failures}");
+  c.ok(json!({"cmd": "quit"}));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+}
+
+/// What waits for the end of a pause is undone at once; the step before it is refused like any edit, without a message
+/// about lost work.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn undo_takes_back_a_stroke_that_waits_for_a_pause_to_end() {
+  let dir = TempDir::new("undo-pause");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  pen_stroke(&mut c, json!({}));
+  let stored = strokes(&notebook);
+  let status = state(&mut c)["status"].clone();
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  c.ok(pen("down", &[(180.0, 400.0)]));
+  c.ok(pen("move", &[(220.0, 420.0)]));
+  std::fs::remove_file(&header).unwrap();
+  c.ok(pen("up", &[]));
+  let start = Instant::now();
+  while state(&mut c)["status"] == status {
+    assert!(start.elapsed() < 2 * QUICK, "never paused");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  for _ in 0..3 {
+    c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  }
+  std::thread::sleep(Duration::from_millis(300));
+  let s = state(&mut c);
+  assert_eq!(s["failures"], json!([]), "{s}");
+  std::fs::write(&header, &good).unwrap();
+  until_state(&mut c, "status", status);
+  assert_eq!(quit(app, c, &notebook), stored);
 }

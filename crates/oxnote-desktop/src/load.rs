@@ -155,6 +155,11 @@ impl Loads {
     false
   }
 
+  /// The tag of the load in flight.
+  pub fn current(&self) -> Option<u64> {
+    self.current.as_ref().map(|(id, _)| *id)
+  }
+
   /// The path of the load in flight.
   pub fn path(&self) -> Option<&Path> {
     self.current.as_ref().map(|(_, p)| p.as_path())

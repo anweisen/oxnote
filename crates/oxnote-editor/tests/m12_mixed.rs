@@ -118,7 +118,7 @@ fn refresh(ed: &mut Ed) -> Result<usize, String> {
 impl Machine {
   fn folder(&mut self) -> &mut MemoryStorage {
     match &mut self.ed {
-      Some(ed) => &mut folder(ed).files,
+      Some(ed) => folder(ed).files.get_mut(),
       None => &mut self.files,
     }
   }
@@ -154,7 +154,7 @@ impl Machine {
     if let Some(cache) = store.cache() {
       self.cache = cache.clone();
     }
-    self.files = store.into_storage().files;
+    self.files = store.into_storage().files.copy();
     Ok(())
   }
 
@@ -255,7 +255,7 @@ impl World {
       picture(&mut ed, 60.0, 60.0);
       let mut store = ed.into_store().unwrap().unwrap();
       store.end_session();
-      store.into_storage().files
+      store.into_storage().files.copy()
     };
     let count = 2 + r.below(3);
     let clones = !off("MIXED_CLONES") && r.one_in(2);

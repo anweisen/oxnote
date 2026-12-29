@@ -12,7 +12,11 @@ use oxnote_editor::route::{Device, Press, Route};
 use oxnote_editor::{Tip, Tool};
 use serde_json::{Value, json};
 
+#[cfg(gui_test)]
+use super::Messages;
 use super::{ForPause, Viewer};
+#[cfg(gui_test)]
+use crate::automation::protocol::WirePad;
 use crate::automation::protocol::{Phase, Request, Response, WheelUnit, WireButton, WireKind, WireSample, WireTool};
 use crate::automation::server::{Requests, Server};
 use crate::pen::PenEvent;
@@ -170,6 +174,148 @@ impl Viewer {
         return;
       }
       Request::Page { index } => self.auto_page(index, cx),
+      #[cfg(gui_test)]
+      Request::Notice { message, close: true } => {
+        self.close_error = message.map(Into::into);
+        cx.notify();
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::Refreshed { error } => {
+        self.refreshed(error);
+        cx.notify();
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::Mouse { phase, x, y } => {
+        let (position, button, modifiers) = (point(px(x), px(y)), MouseButton::Left, Default::default());
+        let event = match phase {
+          Phase::Down => PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+          }),
+          Phase::Move => PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: Some(button),
+            modifiers,
+          }),
+          Phase::Up | Phase::Cancel => PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+          }),
+        };
+        window.defer(cx, move |window, cx| {
+          window.dispatch_event(event, cx);
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
+      #[cfg(gui_test)]
+      Request::Activation { active } => {
+        self.activation_changed(active, window, cx);
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::Trackpad {
+        pad: WirePad::Host,
+        phase,
+        d,
+        ..
+      } => {
+        self.host.set_touchpad(matches!(phase, Phase::Down | Phase::Move));
+        if let Some(pen) = self.host.pen_input().filter(|_| d != 0.0) {
+          pen.push(PenEvent::Touchpad {
+            gesture: crate::pen::PadGesture::Pan(0.0, d),
+            at: (100.0, 100.0),
+            ctrl: false,
+            shift: false,
+          });
+        }
+        cx.notify();
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::Trackpad {
+        pad,
+        phase,
+        x,
+        y,
+        d,
+        lines,
+        ctrl,
+      } => {
+        let position = point(px(x), px(y));
+        let phase = match phase {
+          Phase::Down => gpui::TouchPhase::Started,
+          Phase::Move => gpui::TouchPhase::Moved,
+          Phase::Up => gpui::TouchPhase::Ended,
+          Phase::Cancel => gpui::TouchPhase::Cancelled,
+        };
+        let event = match pad {
+          WirePad::Pinch => PlatformInput::Pinch(gpui::PinchEvent {
+            position,
+            delta: d / 1000.0,
+            modifiers: Default::default(),
+            phase,
+          }),
+          _ => PlatformInput::Scroll(gpui::ScrollEvent {
+            position,
+            delta: match lines {
+              true => ScrollDelta::Lines(point(0.0, d)),
+              false => ScrollDelta::Pixels(point(px(0.0), px(d))),
+            },
+            touch_phase: if lines { gpui::TouchPhase::Moved } else { phase },
+            modifiers: gpui::Modifiers {
+              control: ctrl,
+              ..Default::default()
+            },
+            ..Default::default()
+          }),
+        };
+        window.defer(cx, move |window, cx| {
+          window.dispatch_event(event, cx);
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
+      #[cfg(gui_test)]
+      Request::Insert { paths } => {
+        self.insert_files(paths, self.place(), cx);
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::ReplacePdf { path } => match self.split_selection().0.first().copied() {
+        Some((document, _)) => {
+          self.replace_pdf_by(document, path, self.watch, cx);
+          Response::ok()
+        }
+        None => Response::err("no PDF page is selected"),
+      },
+      #[cfg(gui_test)]
+      Request::KeyUp { keys } => match gpui::Keystroke::parse(keys.leak()) {
+        Ok(keystroke) => {
+          window.defer(cx, move |window, cx| {
+            window.dispatch_event(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
+          });
+          Response::ok()
+        }
+        Err(e) => Response::err(e.to_string()),
+      },
+      #[cfg(gui_test)]
+      Request::Notice { message, .. } => {
+        if let Some(message) = message {
+          self.feedback(message);
+        } else {
+          self.notices = Messages::default();
+        }
+        cx.notify();
+        Response::ok()
+      }
       Request::Tool { name } => {
         self.set_tool(name.tool(), cx);
         Response::ok()
@@ -207,7 +353,12 @@ impl Viewer {
           WheelUnit::Lines => ScrollDelta::Lines(point(dx, dy)),
           WheelUnit::Pixels => ScrollDelta::Pixels(point(px(dx), px(dy))),
         };
-        self.wheel(delta, (x, y), ctrl, shift, window, cx);
+        let modifiers = gpui::Modifiers {
+          control: ctrl,
+          shift,
+          ..Default::default()
+        };
+        self.wheel(delta, None, (x, y), modifiers, window, cx);
         Response::ok()
       }
       Request::Key { keys, held } => match gpui::Keystroke::parse(keys.leak()) {
@@ -229,7 +380,7 @@ impl Viewer {
         }
         Err(e) => Response::err(e.to_string()),
       },
-      Request::Type { .. } if self.refuse_paused(cx) => Response::err(self.status.clone()),
+      Request::Type { .. } if self.refuse_paused(cx) => Response::err(self.status()),
       Request::Type { x, y, text, on_arrival } => {
         match &mut self.automation {
           Some(a) if on_arrival => {
@@ -265,6 +416,20 @@ impl Viewer {
             modifiers: Default::default(),
           };
           window.dispatch_event(PlatformInput::MouseMove(event), cx);
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
+      Request::ScrollWindow { x, y, dy } => {
+        window.defer(cx, move |window, cx| {
+          window.dispatch_event(
+            PlatformInput::Scroll(gpui::ScrollEvent {
+              position: point(px(x), px(y)),
+              delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+              ..Default::default()
+            }),
+            cx,
+          );
           let _ = reply.send(Response::ok());
         });
         return;
@@ -315,9 +480,9 @@ impl Viewer {
         return;
       }
       Request::Screenshot { path } => self.screenshot(&path),
-      Request::Stats { reset } => self.auto_stats(reset),
+      Request::Stats { reset } => self.auto_stats(reset, cx),
       Request::Quit => {
-        if let Err(message) = self.close_doc(cx) {
+        if let Err(message) = self.close_doc(super::Closing::Window, cx) {
           let _ = reply.send(Response::err(message));
           return;
         }
@@ -428,7 +593,7 @@ impl Viewer {
       // a paint request or prepare only happens in a paint
       Some(_) => cx.notify(),
     }
-    let status = self.status.clone();
+    let status = self.status();
     let Some(a) = &mut self.automation else { return };
     let waiting = std::mem::take(&mut a.idle);
     for (since, reply) in waiting {
@@ -632,7 +797,16 @@ impl Viewer {
     };
     let settings_items: serde_json::Map<_, _> = if self.settings_open {
       let items = self.settings_items.borrow();
-      items.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
+      items
+        .iter()
+        .map(|(name, b)| (name.clone(), rect(*b)))
+        .chain(
+          ["dark", "light", "top", "left", "right"]
+            .into_iter()
+            .zip(&self.choices)
+            .filter_map(|(name, b)| b.borrow().map(|bounds| (name.to_string(), rect(bounds)))),
+        )
+        .collect()
     } else {
       serde_json::Map::new()
     };
@@ -661,7 +835,13 @@ impl Viewer {
         "selected": d.editor.text_copy(),
       }))
     });
-    Response::ok_with(json!({
+    #[allow(unused_mut, reason = "only tests add to it")]
+    let mut state = json!({
+      "selection_count":self.doc.as_ref().map(|d|d.editor.selection().len()),
+      "notice": self.notices.newest().map(|m| m.text.as_ref()),
+      "failure": self.failures.newest().map(|m| m.text.as_ref()),
+      "close_error": self.close_error.as_ref().map(AsRef::<str>::as_ref),
+      "more": self.more,
       "preview": preview,
       "text_caret": text_caret,
       "zoom": self.view.zoom,
@@ -682,6 +862,12 @@ impl Viewer {
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),
       "settings": self.settings,
+      "appearance": self.settings_file.appearance,
+      "tree_rows": self.doc.as_ref().map(|d| d.tree.visible.len()),
+      "tree_cursor": self.doc.as_ref().and_then(|d| Some(&d.tree.rows.get(*d.tree.visible.get(d.tree.cursor)?)?.label)),
+      "page": self.doc.as_ref().map(|d| &d.page_title),
+      "sync_button": self.sync_button.borrow().map(rect),
+      "nav_button": self.nav_button.borrow().map(rect),
       "settings_open": self.settings_open,
       "settings_button": settings_button,
       "settings_panel": settings_panel,
@@ -689,7 +875,44 @@ impl Viewer {
       "focus": focus,
       "pen_row": pen_row,
       "toolbar": self.toolbar.borrow().iter().map(|b| rect(*b)).collect::<Vec<_>>(),
-    }))
+    });
+    #[cfg(gui_test)]
+    {
+      let at = window.mouse_position();
+      let told = self.caption_told.iter();
+      state["looks"] = json!({"put_off": self.looks.0, "waited_ms": self.looks.1.as_millis() as u64});
+      state["notices"] = json!(self.notices.texts());
+      state["failures"] = json!(self.failures.texts());
+      let shown = [self.around.failure.is_some(), self.around.notice.is_some()];
+      let banners = self.banners.iter().zip(shown);
+      state["give_up"] = json!(
+        self
+          .give_up_button
+          .borrow()
+          .filter(|_| self.around.close_error.is_some())
+          .map(rect)
+      );
+      state["banners"] = banners.map(|(b, on)| b.borrow().filter(|_| on).map(rect)).collect();
+      let marked = self.doc.as_ref().and_then(|d| {
+        let rows = d.tree.visible.iter().map(|i| &d.tree.rows[*i]);
+        let mut marked = rows.filter(|r| matches!(r.kind, tree::RowKind::Page(id) if Some(id) == self.selected));
+        marked.next().map(|r| &r.label)
+      });
+      state["marked_row"] = json!(marked);
+      state["blank"] = json!(self.blank);
+      state["notch_queries"] = json!(self.notch_queries);
+      state["status"] = json!(self.status().as_ref() as &str);
+      state["caption"] = told
+        .clone()
+        .map(|(area, h)| (format!("{area:?}"), rect(h.bounds)))
+        .collect();
+      let under = told.filter(|(_, h)| h.is_hovered_at(at, window));
+      state["caption_under"] = under.map(|(area, _)| format!("{area:?}")).collect();
+      state["title_bar"] = json!(format!("{:?}", self.title_bar.drawn));
+      state["tree_pane"] = json!(format!("{:?}", self.tree_pane.drawn));
+      state["dock"] = json!(format!("{:?}", self.dock.drawn));
+    }
+    Response::ok_with(state)
   }
 
   /// The current view rendered offscreen with the canvas at the window's size and zoom, as PNG.
@@ -718,7 +941,7 @@ impl Viewer {
     }
   }
 
-  fn auto_stats(&mut self, reset: bool) -> Response {
+  fn auto_stats(&mut self, reset: bool, _cx: &Context<Self>) -> Response {
     let host = self.host.name();
     let page_switch_ms = self.last_switch_ms;
     let store = self.doc.as_ref().and_then(|d| d.editor.store());
@@ -744,7 +967,8 @@ impl Viewer {
     let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
-    let stats = json!({
+    #[allow(unused_mut, reason = "only tests add to it")]
+    let mut stats = json!({
       "host": host,
       "software_adapter": software_adapter,
       "frame_ms": summary(&a.frame_ms),
@@ -759,6 +983,7 @@ impl Viewer {
       "frames_without_box": a.without_box,
       "geometry_bytes": geometry_bytes,
       "tree_rows_built": self.tree_rows_built,
+      "chrome_built": self.chrome_built,
       "memory": {
         "rss_bytes": proc_mem.map(|m| m.rss_bytes),
         "hwm_bytes": proc_mem.map(|m| m.hwm_bytes),
@@ -772,6 +997,11 @@ impl Viewer {
         "ink_tile_gpu_bytes": ink_tile_gpu_bytes,
       },
     });
+    #[cfg(gui_test)]
+    {
+      stats["built"] = json!([self.title_bar.built, self.tree_pane.built, self.dock.built]);
+      stats["refreshes"] = json!(self.refreshes.read(_cx).0);
+    }
     if reset {
       a.frame_ms.clear();
       a.upload_bytes_max = 0;

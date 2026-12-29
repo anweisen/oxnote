@@ -758,15 +758,32 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Applies `changes` in order as a single batched store write. With `check`, an item whose current state differs
   /// from the change's `from` (edited elsewhere since) is left alone. Returns the changes as applied.
   pub(super) fn run(&mut self, changes: Vec<Change>, check: bool) -> Result<Vec<Change>, EditorError> {
-    self.selection_rect = None;
     let reads = self.reads;
+    let open = self.page;
     if !self.writing_text {
       self.look()?;
+      self.still_open(open)?;
     }
+    self.run_looked(changes, check, reads)
+  }
+
+  /// [`Editor::run`] without its look: only for a caller that has just looked itself, in the same call and with
+  /// nothing since that waits, writes or reads the folder. `reads`: [`Editor::reads`] when `changes` were worked out.
+  pub(super) fn run_looked(
+    &mut self,
+    changes: Vec<Change>,
+    check: bool,
+    reads: usize,
+  ) -> Result<Vec<Change>, EditorError> {
+    self.selection_rect = None;
+    let open = self.page;
     let mut batch = Batch::default();
     let mut applied = Vec::new();
     self.stage_step(&mut batch, changes, check, &mut applied, (!check).then_some(reads))?;
     self.commit_single(batch, &mut applied)?;
+    if self.still_open(open).is_err() {
+      applied.clear();
+    }
     Ok(applied)
   }
 
@@ -831,41 +848,92 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return Ok(UndoBatch::default());
     }
     self.writable()?;
-    self.text_blur()?;
+    // what cannot be stored now is undone where it waits
+    let mut refused = match undo {
+      true => self.refusal(Self::leave_text)?,
+      false => self.text_blur().map(|()| None)?,
+    };
     match self.gesture {
       // not a step before its lift, and then the newest one
       Some(Gesture::Ink(_) | Gesture::Lasso(_)) => {}
-      _ => self.pointer_cancel()?,
+      _ => refused = self.refusal(Self::pointer_cancel)?.or(refused),
     }
     self.forget_palm();
     let reads = self.reads;
-    self.look()?;
-    let read = self.reads != reads;
-
-    let stack_len = match undo {
-      true => self.undo.len(),
-      false => self.redo.len(),
+    refused = self.refusal(Self::look)?.or(refused);
+    let mut out = UndoBatch {
+      changed: self.reads != reads,
+      ..Default::default()
     };
-    let to_take = max_steps.min(stack_len);
-    if to_take == 0 {
-      return Ok(UndoBatch {
-        changed: read,
-        ..Default::default()
-      });
+    while out.steps < max_steps && !out.stopped_by_budget {
+      let newest = self.newest_waiting();
+      let stack = match undo {
+        true => self.steps_after_waiting(),
+        false if newest.is_some() => 0, // it clears the redo history, once it is stored
+        false => self.redo.len(),
+      };
+      if newest.is_none() && stack == 0 {
+        break;
+      }
+      if out.steps > 0 && remaining_budget_us() == 0 {
+        out.stopped_by_budget = true;
+        break;
+      }
+      match newest {
+        Some(newest) if undo => {
+          self.cancel_waiting(newest)?;
+          out.steps += 1;
+          out.changed = true;
+        }
+        Some(_) => break,
+        None if refused.is_some() => {
+          // what was refused may be undone by now
+          self.look()?;
+          refused = None;
+        }
+        None => self.step_stack(
+          undo,
+          stack.min(max_steps - out.steps),
+          &mut remaining_budget_us,
+          &mut out,
+        )?,
+      }
     }
+    if let (Some(e), 0) = (refused, out.steps) {
+      return Err(e);
+    }
+    Ok(out)
+  }
 
+  /// The error of `f` if what it could not store waits.
+  fn refusal(
+    &mut self,
+    f: impl FnOnce(&mut Self) -> Result<(), EditorError>,
+  ) -> Result<Option<EditorError>, EditorError> {
+    match f(self) {
+      Err(e) if self.can_wait(&e) => Ok(Some(e)),
+      done => done.map(|()| None),
+    }
+  }
+
+  /// The top `to_take` steps of the undo or redo stack in one write, added to `out`.
+  fn step_stack(
+    &mut self,
+    undo: bool,
+    to_take: usize,
+    remaining_budget_us: &mut impl FnMut() -> u64,
+    out: &mut UndoBatch,
+  ) -> Result<(), EditorError> {
     self.selection_rect = None;
     let mut batch = Batch::default();
     let mut steps_done = 0usize;
-    let mut any_changed = read;
-    let mut stopped_by_budget = false;
 
     while steps_done < to_take {
       // Before staging step >= 1, check whether staging + committing the next step fits in the remaining frame budget.
-      if steps_done > 0 {
+      if out.steps + steps_done > 0 {
         let rem = remaining_budget_us();
         if rem == 0 {
-          stopped_by_budget = true;
+          out.stopped_by_budget = true;
           break;
         }
         if rem < u64::MAX {
@@ -875,7 +943,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           };
           let next_est = next_group.map_or(0, |g| estimate_inverse_group_us(g, rem));
           if batch.est_commit_us.saturating_add(next_est) > rem {
-            stopped_by_budget = true;
+            out.stopped_by_budget = true;
             break;
           }
         }
@@ -898,9 +966,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         return Err(e);
       }
       steps_done += 1;
-      if !applied.is_empty() {
-        any_changed = true;
-      }
+      out.changed |= !applied.is_empty();
       batch.steps.push(StagedStep {
         original,
         applied,
@@ -909,18 +975,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
 
     if !batch.steps.is_empty() {
-      any_changed |= self.commit_history_batch(batch, undo)?;
+      out.changed |= self.commit_history_batch(batch, undo)?;
       let stack = if undo { &self.redo } else { &self.undo };
       let moves = stack.iter().rev().take(steps_done).rev().flatten();
       follow(&mut self.selection, moves);
     }
     self.prune_selection();
     self.trim()?;
-    Ok(UndoBatch {
-      steps: steps_done,
-      changed: any_changed,
-      stopped_by_budget,
-    })
+    out.steps += steps_done;
+    Ok(())
   }
 
   fn push_back_step(&mut self, undo: bool, mut step: Vec<Change>) {
@@ -1713,6 +1776,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       text_block,
       ..
     } = self.lower_batch(&mut batch)?;
+    let count = ops.len();
     let updates: Vec<Vec<u8>> = if self.writing_text {
       ops
         .iter()
@@ -1735,7 +1799,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if self.writing_text
         && let Some(change) = text_block
       {
-        self.failed_text = Some(FailedText { change, updates });
+        let append = self.store().and_then(Store::failed_append).map(|a| (a, count));
+        self.failed_text = Some(FailedText {
+          change,
+          updates,
+          append,
+        });
+      } else if let Some(append) = self.store().and_then(Store::failed_append) {
+        self.failed_edit = Some(super::Tried::new(std::mem::take(applied), append, count));
       }
       return Err(e);
     }
@@ -1834,19 +1905,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Once the log was read again after a failed undo or redo: the steps that reached it are done and move to the other
-  /// stack, the others stay. A step of which only some changes arrived becomes two.
-  pub(super) fn settle_failed_steps(&mut self) {
-    if self.failed_steps.is_none() || self.store().is_none_or(|s| s.failed_append().is_some()) {
-      return;
-    }
-    let (Some(failed), Some(store)) = (self.failed_steps.take(), self.store()) else {
-      return;
+  /// stack, the others stay. A step of which only some changes arrived becomes two. Fails while nothing can tell which.
+  pub(super) fn settle_failed_steps(&mut self) -> Result<(), EditorError> {
+    self.look_at_tried()?;
+    let (Some(failed), Some(store)) = (&self.failed_steps, self.store()) else {
+      return Ok(());
     };
-    let total = failed.starts.last().copied().unwrap_or(0);
-    let landed = failed.written + store.arrived(&failed.append, total - failed.written);
-    if landed == failed.written {
-      return;
+    if store.failed_append().is_some() {
+      return Ok(());
     }
+    let total = failed.starts.last().copied().unwrap_or(0);
+    let landed = failed.written + store.arrived(&failed.append, total - failed.written)?;
+    let Some(failed) = self.failed_steps.take().filter(|f| f.written < landed) else {
+      return Ok(());
+    };
     let undo = failed.undo;
     let half = self.half_landed(&failed, landed);
     let stack = if undo { &mut self.undo } else { &mut self.redo };
@@ -1856,6 +1928,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       rest.into_iter().rev().for_each(|c| self.push_back_step(undo, c));
       done.into_iter().for_each(|c| self.push_done_step(undo, c));
     }
+    Ok(())
   }
 
   /// The text block of which the log holds the first of two operations, its new place without its new text: that

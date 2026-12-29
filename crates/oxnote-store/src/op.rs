@@ -180,9 +180,49 @@ pub enum Op {
   PutDocument {
     document: PdfDocument,
   },
+  /// Edits of pages, sections and groups that belong together, applied in order: being one line of the log, a crash or a
+  /// sync client that is not done leaves all of them or none. No other operation can be in it.
+  TreeEdits {
+    #[serde(deserialize_with = "tree_edits")]
+    edits: Vec<Op>,
+  },
+}
+
+fn tree_edits<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
+  let edits = Vec::<Op>::deserialize(d)?;
+  match edits.iter().all(Op::edits_the_tree) {
+    true => Ok(edits),
+    false => Err(serde::de::Error::custom("not an edit of the tree")),
+  }
 }
 
 impl Op {
+  /// `edits` as one operation; `None` if there are none.
+  pub fn together(mut edits: Vec<Op>) -> Option<Op> {
+    match edits.len() {
+      0 | 1 => edits.pop(),
+      _ => Some(Op::TreeEdits { edits }),
+    }
+  }
+
+  /// Whether it can be in an [`Op::TreeEdits`].
+  fn edits_the_tree(&self) -> bool {
+    matches!(
+      self,
+      Op::CreateGroup { .. }
+        | Op::CreateSection { .. }
+        | Op::UpdateEntry { .. }
+        | Op::DeleteEntry { .. }
+        | Op::CreatePage { .. }
+        | Op::UpdatePage { .. }
+        | Op::DeletePage { .. }
+    )
+  }
+
+  pub(crate) fn is_mixed(&self) -> bool {
+    matches!(self, Op::TreeEdits { edits } if !edits.iter().all(Op::edits_the_tree))
+  }
+
   /// Snaps the ink this operation carries onto the stored grid ([`oxnote_core::InkPoint::canonical`]), so that the
   /// applied operation equals the one read back from the log.
   pub fn canonicalize_ink(&mut self) {
@@ -227,7 +267,8 @@ impl Op {
       | Op::SetPageBackground { .. }
       | Op::DeletePage { .. }
       | Op::AddAsset { .. }
-      | Op::PutDocument { .. } => false,
+      | Op::PutDocument { .. }
+      | Op::TreeEdits { .. } => false,
     }
   }
 
@@ -312,6 +353,7 @@ impl Op {
       } => position.is_some_and(pt) || size.flatten().is_some_and(sz) || content.as_ref().is_some_and(content_bad),
       Op::AddStrokes { strokes, .. } => ink(strokes),
       Op::MoveStrokes { to, .. } => to.iter().any(|t| ink(&t.strokes)),
+      Op::TreeEdits { edits } => edits.iter().any(Op::has_non_finite),
       Op::PutDocument { document } => {
         document.pages.iter().any(|p| p.size.is_some_and(sz))
           || document.removed.iter().any(|r| r.page.size.is_some_and(sz))
@@ -457,7 +499,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    18,
+    19,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -476,7 +518,8 @@ mod tests {
      MoveStrokes: from to\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\
-     PutDocument: document",
+     PutDocument: document\n\
+     TreeEdits: edits",
     "MovedStrokes: block strokes after\n\
      Stroke: id tool color width fit_to_curve points\n\
      InkPoint: x y pressure width_factor tilt azimuth t_ms",

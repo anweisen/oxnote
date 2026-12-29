@@ -83,6 +83,21 @@ fn log(d: Uuid, n: u32) -> String {
   format!("log/{d}/{n:08}.jsonl")
 }
 
+/// Refreshes a store whose own log is away; a folder that is not there at all has no header either.
+fn refresh_away(store: &mut Store<Flaky>, what: &str) {
+  match what {
+    "offline" => assert!(matches!(store.refresh(), Err(StoreError::MissingHeader))),
+    _ => drop(store.refresh().unwrap()),
+  }
+}
+
+fn is_away(e: &StoreError, what: &str) -> bool {
+  match what {
+    "offline" => matches!(e, StoreError::MissingHeader),
+    _ => matches!(e, StoreError::OwnLogUnreadable),
+  }
+}
+
 fn devices(storage: &MemoryStorage) -> Vec<String> {
   storage.list("log").unwrap()
 }
@@ -563,13 +578,13 @@ fn an_id_given_up_elsewhere_is_not_left_while_the_log_cannot_be_read() {
 
     damage(store.storage_mut());
     for _ in 0..2 {
-      store.refresh().unwrap();
+      refresh_away(&mut store, what);
       assert!(!store.writable(), "{what}");
       assert_eq!(store.device(), device(1), "{what}");
       assert_eq!(titles(&store), ["one", "three", "two"], "{what}");
     }
     let edit = store.apply(vec![create_section(SectionId::new(), "a1", "T")], 0);
-    assert!(matches!(edit, Err(StoreError::OwnLogUnreadable)), "{what}");
+    assert!(edit.is_err_and(|e| is_away(&e, what)), "{what}");
 
     let storage = store.storage_mut();
     storage.fail.clear();
@@ -646,13 +661,13 @@ fn an_unreadable_own_log_pauses_and_keeps_the_id() {
       let edit = running.apply(vec![create_section(SectionId::new(), "a1", "T")], 0);
       assert!(matches!(edit, Err(StoreError::OwnLogUnreadable)));
     }
-    running.refresh().unwrap();
+    refresh_away(&mut running, what);
     for store in opened.iter_mut().chain([&mut running]) {
       for _ in 0..2 {
         assert!(!store.writable(), "{what}");
         let edit = store.apply(vec![create_section(SectionId::new(), "a1", "T")], 0);
-        assert!(matches!(edit, Err(StoreError::OwnLogUnreadable)), "{what}");
-        store.refresh().unwrap();
+        assert!(edit.is_err_and(|e| is_away(&e, what)), "{what}");
+        refresh_away(store, what);
       }
       *store.storage_mut() = flaky(start.clone());
       store.storage_mut().inner.put(&path, whole.clone());

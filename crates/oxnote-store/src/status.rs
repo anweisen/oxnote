@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::op::OrderKey;
 use crate::segment::device_of;
 use crate::storage::Storage;
-use crate::store::{Store, Warning, asset_path};
+use crate::store::{HEADER, Store, StoreError, Warning, asset_path};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SyncStatus {
@@ -27,7 +27,7 @@ pub struct SyncStatus {
   /// Of `conflict_count` those where nothing was lost: typing that was merged.
   pub merged_count: u64,
   pub warnings: Vec<Warning>,
-  /// [`Store::writable`]: false while this device's own log cannot be read.
+  /// [`Store::writable`]: false while this device's own log cannot be read or the folder's header is not right.
   pub writable: bool,
 }
 
@@ -123,7 +123,15 @@ impl SyncStatus {
         d.missing.len() + d.placeholders.len() + d.torn.len() + d.broken.len() + clash
       })
       .sum();
-    self.missing_assets.len() + self.unreadable.len() + per_device + usize::from(!self.writable)
+    // the header is why edits pause: one problem
+    let unreadable = self.unreadable.len() - usize::from(self.header_problem().is_some());
+    self.missing_assets.len() + unreadable + per_device + usize::from(!self.writable)
+  }
+
+  /// What is wrong with `oxnote.json`, if that pauses edits.
+  fn header_problem(&self) -> Option<&str> {
+    let header = self.unreadable.iter().find(|u| !self.writable && u.path == HEADER);
+    header.map(|u| u.error.as_str())
   }
 
   /// `in sync (2 devices)`, `1 sync problem` or `3 sync problems`, plus what became of concurrent edits:
@@ -163,7 +171,8 @@ impl SyncStatus {
       push(Level::Ok, text);
     }
     if !self.writable {
-      push(Level::Problem, "edits paused: this device's log cannot be read".into());
+      let why = self.header_problem().unwrap_or("this device's log cannot be read");
+      push(Level::Problem, format!("edits paused: {why}"));
     }
     for d in &self.devices {
       for (a, b) in &d.missing {
@@ -192,7 +201,8 @@ impl SyncStatus {
         push(Level::Problem, format!("{p}: unreadable from line {line}"));
       }
     }
-    for u in &self.unreadable {
+    let header = self.header_problem();
+    for u in self.unreadable.iter().filter(|u| header.is_none() || u.path != HEADER) {
       push(Level::Problem, format!("{}: cannot be read: {}", u.path, u.error));
     }
     for a in &self.missing_assets {
@@ -308,6 +318,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           path: path.clone(),
           error: error.clone(),
         })
+        .chain(self.moved_header())
         .collect(),
       conflicts,
       conflict_count,
@@ -315,6 +326,18 @@ impl<S: Storage, C: Storage> Store<S, C> {
       warnings: self.warnings(),
       writable: self.writable(),
     }
+  }
+
+  /// `oxnote.json`, if it is why the folder is not read any more.
+  fn moved_header(&self) -> Option<Unreadable> {
+    let error = match self.moved.as_ref()?.error() {
+      StoreError::MissingHeader => "oxnote.json is missing or unreadable".into(),
+      e => e.to_string(),
+    };
+    Some(Unreadable {
+      path: HEADER.into(),
+      error,
+    })
   }
 
   /// With checks apart what the last [`crate::CheckJob`] found, else it asks the folder for every asset.

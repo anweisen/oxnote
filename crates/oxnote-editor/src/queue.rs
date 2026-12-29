@@ -179,6 +179,8 @@ impl CommandQueue {
       && !editor.needs_tick()
       // what it removed so far becomes a step first
       && !editor.erasing()
+      // the newest may be one that waits, which is no step yet
+      && !editor.has_waiting()
       && !editor.history_unsettled();
     if can_cap {
       let avail = editor.undo_len();
@@ -456,7 +458,7 @@ impl CommandQueue {
       out.ran = true;
       match cmd {
         QueuedCommand::Undo { count, repeats } => {
-          if host.refuse_paused() {
+          if !host.undoes_waiting() && host.refuse_paused() {
             continue;
           }
           if let Some(res) = host.undo_many(count, &mut remaining_budget_us) {
@@ -605,6 +607,10 @@ pub struct FlushResult {
 /// Host callbacks used by [`CommandQueue::flush`] so desktop, web and host-level tests share one implementation.
 pub trait CommandHost {
   fn refuse_paused(&mut self) -> bool;
+  /// [`Editor::undoes_waiting`]: an undo then goes to the editor also while edits are paused.
+  fn undoes_waiting(&self) -> bool {
+    false
+  }
   fn undo_many(
     &mut self,
     count: usize,

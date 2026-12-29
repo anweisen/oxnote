@@ -2,15 +2,18 @@
 //! browser APIs here, so it is tested natively.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 
-use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, NotebookId, NotebookIndex, PageId, Point};
-use oxnote_editor::{Editor, PdfInsert, PdfInserted};
+use oxnote_core::{
+  AssetSource, BlockId, Color, ContentHash, IndexEntry, NotebookId, NotebookIndex, PageId, Point, SectionGroupId,
+  SectionId,
+};
+use oxnote_editor::{Editor, EditorError, PdfInsert, PdfInserted, TreeEdit, UndoBatch};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{
-  FileStat, Installation, MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable,
-  asset_path, notebook_id_in,
+  FileStat, Installation, MemoryInstallation, MemoryStorage, Storage, Store, SyncStatus, Unreadable, asset_path,
+  notebook_id_in,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -409,10 +412,19 @@ impl Opened {
     self.baseline.get(*path) != Some(&bytes.len())
   }
 
-  /// Whether the folder lacks something: a changed file, or typed text that is not in one yet.
-  pub fn unsaved(&self) -> bool {
+  /// Whether what the user does now is stored, at the latest once a pause ends: not in OneNote files, nor in a tab that
+  /// never was the one that writes.
+  pub fn stores_edits(&self) -> bool {
+    self.editor.store().is_some_and(Store::could_write)
+  }
+
+  /// Whether the folder lacks something: a changed file, or input that is not in one yet (`queued`: the host has some
+  /// that did not get to the editor).
+  pub fn unsaved(&self, queued: bool) -> bool {
     let files = self.editor.store().map(|s| s.storage().files());
-    self.editor.needs_tick() || files.is_some_and(|f| f.iter().any(|f| self.is_changed(&f)))
+    (self.stores_edits() && (queued || self.editor.has_pending_input()))
+      || self.editor.store().is_some_and(Store::has_unwritten_ops)
+      || files.is_some_and(|f| f.iter().any(|f| self.is_changed(&f)))
   }
 
   /// The first `len` bytes of `path` (as [`Opened::changed_files`] names it) were written back. Only what was written
@@ -671,14 +683,96 @@ impl Opened {
     Some(status)
   }
 
-  /// Why an edit may not start: another tab writes the notebook, or this device's own log cannot be read, so it could
-  /// not be saved. `None` when edits may start (OneNote files are refused by the editor itself).
-  pub fn edit_refusal(&self) -> Option<String> {
-    let store = self.editor.store()?;
-    if store.is_read_only() {
-      return Some(StoreError::ReadOnly.to_string());
+  /// Runs `f` on the editor at `now` (ms). What waited to be written comes first; if that fails, `f` runs all the same,
+  /// and the error tells.
+  pub fn edit(
+    &mut self,
+    now: i64,
+    f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>,
+  ) -> Result<(), EditorError> {
+    let written = self.editor.tick(now);
+    f(&mut self.editor).and(written)
+  }
+
+  /// [`Self::edit`] for undo and redo: these write what waits by themselves, or take it back, and tell if it fails.
+  pub fn step(
+    &mut self,
+    now: i64,
+    f: impl FnOnce(&mut Editor<PageStorage>) -> Result<UndoBatch, EditorError>,
+  ) -> Result<UndoBatch, EditorError> {
+    let _ = self.editor.tick(now);
+    f(&mut self.editor)
+  }
+
+  /// One undo at `now`, or why not: while edits are paused only what waits can be taken back.
+  pub fn undo(&mut self, now: i64) -> Result<UndoBatch, String> {
+    match self.edit_refusal() {
+      Some(why) if !self.editor.undoes_waiting() => Err(why),
+      _ => self.step(now, |e| e.undo_many(1)).map_err(|e| e.to_string()),
     }
-    (!store.writable()).then(|| StoreError::OwnLogUnreadable.to_string())
+  }
+
+  /// Why an edit may not start: another tab writes the notebook, the folder got another format or notebook, or this
+  /// device's own log cannot be read, so it could not be saved. `None` when edits may start (OneNote files are refused by the editor itself).
+  pub fn edit_refusal(&self) -> Option<String> {
+    Some(self.editor.store()?.pause_reason()?.to_string())
+  }
+
+  /// Whether pages, sections and groups can be changed now: not in OneNote files, while another tab writes the notebook
+  /// or while edits pause.
+  pub fn tree_writable(&self) -> bool {
+    !self.editor.is_read_only() && self.edit_refusal().is_none()
+  }
+
+  /// [`Editor::entry_deleted`] for an id from the page.
+  pub fn entry_deleted(&self, id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|id| self.editor.entry_deleted(id))
+  }
+
+  /// What a cut or paste is for: the open text box as it is now ([`Editor::text_revision`]).
+  pub fn text_target(&self) -> Option<String> {
+    let store = self.editor.store()?;
+    let (page, caret) = (self.editor.page_id()?, self.editor.text_caret()?);
+    let revision = self.editor.text_revision()?;
+    let (notebook, block) = (store.notebook_id(), caret.block);
+    Some(format!("{notebook}/{page}/{block}/{revision:016x}"))
+  }
+
+  /// Runs a [`TreeCommand`] given as JSON, `now` being the wall clock in ms. Returns the entry it created or changed.
+  pub fn tree_edit(&mut self, command: &str, now: i64) -> Result<Uuid, TreeRefusal> {
+    if let Some(why) = self.edit_refusal() {
+      return Err(why.into());
+    }
+    let command: TreeCommand = serde_json::from_str(command).map_err(|e| e.to_string())?;
+    let ed = &mut self.editor;
+    if let TreeCommand::Delete {
+      id,
+      expect: Some(expect),
+    } = &command
+    {
+      let revision = u64::from_str_radix(expect, 16).map_err(|e| e.to_string())?;
+      return Ok(ed.tick(now).and_then(|()| ed.delete_unchanged(*id, revision))?);
+    }
+    let edit = command.edit()?;
+    Ok(ed.tick(now).and_then(|()| ed.tree_edit(edit))?)
+  }
+
+  /// What deleting the entry `id` takes away, as JSON `{pages, strokes, sections, revision}`, what was typed or drawn
+  /// until now included. `revision` is for the delete ([`TreeCommand::Delete`]).
+  pub fn tree_facts(&mut self, id: &str, now: i64) -> Result<String, String> {
+    let id = Uuid::parse_str(id).map_err(|e| e.to_string())?;
+    let ed = &mut self.editor;
+    if ed.store().is_some_and(|s| !s.is_read_only() && s.writable()) {
+      ed.tick(now).and_then(|()| ed.settle()).map_err(|e| e.to_string())?;
+    }
+    let facts = ed.tree_facts(id).map_err(|e| e.to_string())?;
+    let json = serde_json::json!({
+      "pages": facts.pages,
+      "strokes": facts.strokes,
+      "sections": facts.sections,
+      "revision": format!("{:016x}", facts.revision),
+    });
+    Ok(json.to_string())
   }
 
   /// Bytes of a file named by [`Opened::changed_files`].
@@ -830,12 +924,112 @@ pub fn open_files(
   })
 }
 
-/// One line of the tree the page shows: a group, a section or a page (`page` = index into the page list).
+/// Why [`Opened::tree_edit`] did nothing. `code`: for the page to act on, `changed` if what a delete takes away is not
+/// what was asked about any more.
+#[derive(Debug, PartialEq)]
+pub struct TreeRefusal {
+  pub message: String,
+  pub code: Option<&'static str>,
+}
+
+impl From<String> for TreeRefusal {
+  fn from(message: String) -> Self {
+    Self { message, code: None }
+  }
+}
+
+impl From<EditorError> for TreeRefusal {
+  fn from(e: EditorError) -> Self {
+    Self {
+      message: e.to_string(),
+      code: matches!(e, EditorError::Changed).then_some("changed"),
+    }
+  }
+}
+
+/// A [`TreeEdit`] as the page sends it.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+enum TreeCommand {
+  NewPage {
+    after: Option<PageId>,
+    section: Option<SectionId>,
+  },
+  NewSubpage {
+    of: PageId,
+  },
+  Rename {
+    id: Uuid,
+    name: String,
+  },
+  Indent {
+    id: PageId,
+  },
+  Outdent {
+    id: PageId,
+  },
+  /// With `expect`, the `revision` of [`Opened::tree_facts`], only if that is still what goes.
+  Delete {
+    id: Uuid,
+    expect: Option<String>,
+  },
+  NewSection {
+    parent: Option<SectionGroupId>,
+    after: Option<Uuid>,
+    name: String,
+  },
+  NewGroup {
+    parent: Option<SectionGroupId>,
+    name: String,
+  },
+}
+
+impl TreeCommand {
+  fn edit(self) -> Result<TreeEdit, String> {
+    Ok(match self {
+      Self::NewPage {
+        after: Some(page),
+        section: None,
+      } => TreeEdit::NewPageAfter(page),
+      Self::NewPage {
+        after: None,
+        section: Some(section),
+      } => TreeEdit::NewPage(section),
+      Self::NewPage { .. } => return Err("new_page needs either after or section".into()),
+      Self::NewSubpage { of } => TreeEdit::NewSubpage(of),
+      Self::Rename { id, name } => TreeEdit::Rename { id, name },
+      Self::Indent { id } => TreeEdit::Indent(id),
+      Self::Outdent { id } => TreeEdit::Outdent(id),
+      Self::Delete { id, .. } => TreeEdit::Delete(id),
+      Self::NewSection { parent, after, name } => TreeEdit::NewSection { parent, after, name },
+      Self::NewGroup { parent, name } => TreeEdit::NewGroup { parent, name },
+    })
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKind {
+  Group,
+  Section,
+  Page,
+}
+
+/// One line of the tree the page shows: a group, a section or a page (`page` = index into the page list). `id` stays
+/// the same while the notebook changes, and no two rows share one.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Row {
+  pub id: Uuid,
+  pub kind: RowKind,
   pub depth: usize,
   pub label: String,
   pub page: Option<usize>,
+  /// `#rrggbb` of a section that has one.
+  pub color: Option<String>,
+}
+
+fn hex(color: Color) -> String {
+  format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
 }
 
 /// The tree rows and the pages in the same order, from the page summaries (no page is read).
@@ -843,6 +1037,13 @@ pub fn tree_from_index(index: &NotebookIndex) -> (Vec<Row>, Vec<PageId>) {
   let mut rows = Vec::new();
   let mut pages = Vec::new();
   walk(&index.entries, 0, &mut rows, &mut pages);
+  // section groups of a OneNote notebook can share a file identity, and with it their id
+  let mut seen = HashSet::with_capacity(rows.len());
+  for row in &mut rows {
+    while !seen.insert(row.id) {
+      row.id = Uuid::new_v5(&row.id, b"row");
+    }
+  }
   (rows, pages)
 }
 
@@ -851,23 +1052,32 @@ fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut V
     match entry {
       IndexEntry::Group(g) => {
         rows.push(Row {
+          id: g.id.0,
+          kind: RowKind::Group,
           depth,
           label: g.name.clone(),
           page: None,
+          color: None,
         });
         walk(&g.entries, depth + 1, rows, pages);
       }
       IndexEntry::Section(s) => {
         rows.push(Row {
+          id: s.id.0,
+          kind: RowKind::Section,
           depth,
           label: s.name.clone(),
           page: None,
+          color: s.color.map(hex),
         });
         for p in &s.pages {
           rows.push(Row {
+            id: p.id.0,
+            kind: RowKind::Page,
             depth: depth + 1 + p.level as usize,
             label: p.display_title().to_string(),
             page: Some(pages.len()),
+            color: None,
           });
           pages.push(p.id);
         }
@@ -877,9 +1087,10 @@ fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use oxnote_core::{BlockContent, Notebook, SectionEntry, Size};
+  use oxnote_store::StoreError;
   use std::path::Path;
 
   /// The tree as it was built from the whole notebook before the index.
@@ -889,23 +1100,32 @@ mod tests {
         match entry {
           SectionEntry::Group(g) => {
             rows.push(Row {
+              id: g.id.0,
+              kind: RowKind::Group,
               depth,
               label: g.name.clone(),
               page: None,
+              color: None,
             });
             walk(&g.entries, depth + 1, rows, pages);
           }
           SectionEntry::Section(s) => {
             rows.push(Row {
+              id: s.id.0,
+              kind: RowKind::Section,
               depth,
               label: s.name.clone(),
               page: None,
+              color: s.color.map(hex),
             });
             for p in &s.pages {
               rows.push(Row {
+                id: p.id.0,
+                kind: RowKind::Page,
                 depth: depth + 1 + p.level as usize,
                 label: p.display_title().to_string(),
                 page: Some(pages.len()),
+                color: None,
               });
               pages.push(p.id);
             }
@@ -931,6 +1151,19 @@ mod tests {
       assert_eq!(from_index, tree(&opened.editor.materialize().unwrap()));
     }
     assert_eq!(tree_from_index(&folder.editor.index()), tree(&original));
+  }
+
+  #[test]
+  fn no_two_rows_share_an_id() {
+    let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
+    let opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
+    let mut index = opened.editor.index();
+    // two section groups can come with the same file identity and name
+    index.entries.extend(index.entries.clone());
+    let rows = tree_from_index(&index).0;
+    let ids: HashSet<_> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), rows.len());
+    assert_eq!(rows, tree_from_index(&index).0, "the same ids each time");
   }
 
   /// So that a refresh reads only what somebody else changed.
@@ -1165,6 +1398,153 @@ mod tests {
   }
 
   #[test]
+  fn a_folder_that_gets_a_newer_format_pauses_edits_until_it_is_back() {
+    const HEADER: &str = "Notes.oxnote/oxnote.json";
+    // without and with a change of this device's log, which has the unsaved strokes written again
+    for clone in [false, true] {
+      let mut me = Browser {
+        folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+        ..Browser::default()
+      };
+      let (mut opened, _) = me.open();
+      let before = strokes(&opened);
+      stroke(&mut opened.editor, 10.0);
+      me.save(&mut opened, false);
+      let seen = me.folder.clone();
+      if clone {
+        let mut other = me.clone();
+        let (mut theirs, _) = other.open();
+        stroke(&mut theirs.editor, 40.0);
+        other.save(&mut theirs, false);
+        me.folder = other.folder.clone();
+      }
+      stroke(&mut opened.editor, 70.0);
+      let right = me.folder[HEADER].clone();
+      let newer = String::from_utf8(right.clone()).unwrap();
+      let format = oxnote_store::FOLDER_FORMAT;
+      let newer = newer.replace(&format!(":{format}"), &format!(":{}", format + 1));
+      me.folder.insert(HEADER.into(), newer.into_bytes());
+      let why = StoreError::UnsupportedFormat(format + 1).to_string();
+      for _ in 0..2 {
+        let found = news(&opened, &me.folder, &seen);
+        assert_eq!(opened.follow(found, Some(&me.stored)).unwrap_err(), why, "{clone}");
+        assert_eq!(opened.edit_refusal(), Some(why.clone()));
+        assert!(!opened.tree_writable() && opened.sync_status().unwrap().problems() > 0);
+        assert!(!opened.changed_files().contains(&HEADER.to_string()));
+      }
+      let away = me.folder.clone();
+      me.folder.insert(HEADER.into(), right);
+      let found = news(&opened, &me.folder, &away);
+      if let Some(stored) = opened.follow(found, Some(&me.stored)).unwrap() {
+        me.stored = stored;
+      }
+      assert_eq!(opened.edit_refusal(), None);
+      me.save(&mut opened, false);
+      let (again, _) = me.open();
+      let all = before + 2 + usize::from(clone);
+      assert_eq!((strokes(&opened), strokes(&again)), (all, all), "{clone}");
+    }
+  }
+
+  #[test]
+  fn pause_does_not_hide_unsaved_ink_when_the_own_log_disappears() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, _) = me.open();
+    stroke(&mut opened.editor, 10.);
+    me.save(&mut opened, false);
+    let seen = me.folder.clone();
+    stroke(&mut opened.editor, 50.);
+    let expected = strokes(&opened);
+    let path = opened.own_log().unwrap() + "/00000000.jsonl";
+    me.folder.remove(&path).unwrap();
+    me.folder.insert("Notes.oxnote/oxnote.json".into(), b"{".to_vec());
+    let found = news(&opened, &me.folder, &seen);
+    assert!(opened.follow(found, Some(&me.stored)).is_err());
+    assert!(opened.unsaved(false));
+    let found = news(&opened, &seen, &me.folder);
+    opened.follow(found, Some(&me.stored)).unwrap();
+    assert!(opened.unsaved(false));
+    assert_eq!(strokes(&opened), expected);
+  }
+
+  /// `queued` input counts as unsaved only where it can still be stored.
+  #[test]
+  fn queued_input_is_unsaved_unless_the_tab_never_had_the_lock() {
+    const HEADER: &str = "Notes.oxnote/oxnote.json";
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, device) = me.open();
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    assert!(!opened.unsaved(false) && opened.unsaved(true), "writes");
+
+    // another tab writes the notebook
+    let locks = |notebook, devices: &[Uuid]| HeldLocks {
+      notebook,
+      devices: devices.to_vec(),
+      spare: None,
+    };
+    let notebook = opened.writer().unwrap().notebook;
+    let theirs = MemoryInstallation::default();
+    theirs.load_json(&me.stored);
+    locks(notebook, &[]).give(&theirs);
+    let files = me.folder.clone().into_iter().collect();
+    let second = open_files(files, Vec::new(), &theirs, Vec::new()).unwrap();
+    assert!(second.writer().unwrap().read_only);
+    assert!(!second.unsaved(true) && !second.unsaved(false), "never had the lock");
+
+    // paused, the lock still there
+    let seen = me.folder.clone();
+    let right = me.folder.insert(HEADER.into(), b"{".to_vec()).unwrap();
+    let found = news(&opened, &me.folder, &seen);
+    assert!(opened.follow(found, Some(&me.stored)).is_err());
+    assert!(!opened.unsaved(false) && opened.unsaved(true), "paused");
+    let away = me.folder.clone();
+    me.folder.insert(HEADER.into(), right);
+    let found = news(&opened, &me.folder, &away);
+    opened.follow(found, Some(&me.stored)).unwrap();
+
+    // a copy of the browser's profile wrote as this device, and no lock is to be had
+    let seen = me.folder.clone();
+    let mut clone = me.clone();
+    let (mut other, _) = clone.open();
+    stroke(&mut other.editor, 40.0);
+    clone.save(&mut other, false);
+    me.folder = clone.folder.clone();
+    let before = strokes(&opened);
+    use oxnote_editor::{PointerKind, Sample, Tool};
+    opened.editor.set_tool(Tool::Pen).unwrap();
+    opened
+      .editor
+      .pointer_down(PointerKind::Mouse, Sample::new(10.0, 70.0, 0))
+      .unwrap();
+    opened.editor.pointer_move(&[Sample::new(40.0, 90.0, 16)]).unwrap();
+    locks(NotebookId::new(), &[]).give(opened.installation());
+    let found = news(&opened, &me.folder, &seen);
+    let _ = opened.follow(found, Some(&me.stored));
+    assert!(opened.writer().unwrap().read_only);
+    assert!(opened.editor.pointer_up().is_err());
+    assert!(opened.changed_files().is_empty());
+    assert!(
+      opened.unsaved(false) && opened.unsaved(true),
+      "had the lock and lost it"
+    );
+
+    locks(notebook, &[device]).give(opened.installation());
+    let found = news(&opened, &me.folder, &me.folder);
+    opened.follow(found, Some(&me.stored)).unwrap();
+    assert!(!opened.writer().unwrap().read_only);
+    assert_eq!(strokes(&opened) - before, 2, "the clone's and the one that waited");
+    me.save(&mut opened, false);
+    assert!(!opened.unsaved(false));
+  }
+
+  #[test]
   fn bytes_of_this_page_are_no_news() {
     let mut me = Browser {
       folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
@@ -1213,6 +1593,7 @@ mod tests {
     let writer = second.writer().unwrap();
     assert!(writer.read_only && writer.device == device);
     assert_eq!(second.edit_refusal(), Some(StoreError::ReadOnly.to_string()));
+    assert!(!second.tree_writable());
     let page = second.editor.index().pages().next().unwrap().id;
     second.editor.open_page(page).unwrap();
 
@@ -1225,6 +1606,7 @@ mod tests {
     let found = news(&second, &me.folder, &seen);
     me.stored = second.follow(found, Some(&me.stored)).unwrap().unwrap();
     assert_eq!(second.edit_refusal(), None);
+    assert!(second.tree_writable());
     assert_eq!(second.editor.store().unwrap().device(), device);
     assert_eq!(strokes(&second) - before, 1);
     assert_eq!(second.sync_status().unwrap().problems(), 0, "the new asset is known");
@@ -1233,6 +1615,39 @@ mod tests {
     me.save(&mut second, false);
     let (again, id) = me.open();
     assert_eq!((id, strokes(&again) - before), (device, 2));
+  }
+
+  /// Typed a while ago, so that writing it is due, and the page does that before it does anything else.
+  #[test]
+  fn what_is_due_to_be_written_in_a_pause_keeps_nothing_from_being_done() {
+    const HEADER: &str = "Notes.oxnote/oxnote.json";
+    for left in [false, true] {
+      let mut me = Browser {
+        folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+        ..Browser::default()
+      };
+      let (mut opened, _) = me.open();
+      let before = text_of(&opened);
+      let ed = &mut opened.editor;
+      ed.tick(1_000).unwrap();
+      ed.set_tool(oxnote_editor::Tool::Text).unwrap();
+      ed.text_click(Point::new(3000.0, 3000.0)).unwrap();
+      ed.text_insert("typed").unwrap();
+      let seen = me.folder.clone();
+      me.folder.insert(HEADER.into(), br#"{"format": 99}"#.to_vec());
+      let found = news(&opened, &me.folder, &seen);
+      opened.follow(found, Some(&me.stored)).unwrap_err();
+      if left {
+        assert!(opened.edit(10_000, |e| e.set_tool(oxnote_editor::Tool::Pen)).is_err());
+        assert_eq!(opened.editor.tool(), oxnote_editor::Tool::Pen);
+      }
+      assert!(opened.editor.undoes_waiting());
+      let done = opened.undo(20_000).unwrap();
+      assert_eq!(done.steps, 1, "left: {left}");
+      assert_eq!(text_of(&opened), before);
+      // what is stored stays
+      assert_eq!(opened.undo(20_000).err(), opened.edit_refusal());
+    }
   }
 
   fn text_of(o: &Opened) -> String {
@@ -1581,6 +1996,270 @@ mod tests {
     ed.pointer_up().unwrap();
   }
 
+  fn command(opened: &mut Opened, command: serde_json::Value) -> Result<String, String> {
+    let done = opened.tree_edit(&command.to_string(), 5_000);
+    done.map(|id| id.to_string()).map_err(|e| e.message)
+  }
+
+  fn rows(opened: &Opened) -> Vec<serde_json::Value> {
+    let rows = serde_json::to_value(tree_from_index(&opened.editor.index()).0).unwrap();
+    rows.as_array().unwrap().clone()
+  }
+
+  #[test]
+  fn tree_commands_from_json() {
+    use serde_json::json;
+    let mut opened = opened_notebook();
+    let first = rows(&opened)[1]["id"].clone();
+    let group = command(&mut opened, json!({"do": "new_group", "parent": null, "name": "G"})).unwrap();
+    let new = json!({"do": "new_section", "parent": group, "after": null, "name": "S"});
+    let section = command(&mut opened, new).unwrap();
+    let new = json!({"do": "new_section", "parent": group, "after": section, "name": "T"});
+    let second = command(&mut opened, new).unwrap();
+    let page = command(&mut opened, json!({"do": "new_page", "section": section})).unwrap();
+    let sub = command(&mut opened, json!({"do": "new_subpage", "of": page})).unwrap();
+    let next = command(&mut opened, json!({"do": "new_page", "after": page})).unwrap();
+    command(&mut opened, json!({"do": "rename", "id": page, "name": " Title "})).unwrap();
+    command(&mut opened, json!({"do": "indent", "id": next})).unwrap();
+    let all = rows(&opened);
+    let at = all.iter().position(|r| r["id"] == group.as_str()).unwrap();
+    let base = all[at + 2]["page"].as_u64().unwrap();
+    let row = |id: &str, kind: &str, depth: u64, label: &str, page: Option<u64>| json!({"id": id, "kind": kind, "depth": depth, "label": label, "page": page.map(|p| base + p), "color": null});
+    assert_eq!(
+      all[at..],
+      [
+        row(&group, "group", 0, "G", None),
+        row(&section, "section", 1, "S", None),
+        row(&page, "page", 2, "Title", Some(0)),
+        row(&sub, "page", 3, "Untitled", Some(1)),
+        row(&next, "page", 3, "Untitled", Some(2)),
+        row(&second, "section", 1, "T", None),
+      ]
+    );
+    let facts: serde_json::Value = serde_json::from_str(&opened.tree_facts(&group, 0).unwrap()).unwrap();
+    let revision = &facts["revision"];
+    assert!(revision.as_str().is_some_and(|r| r.len() == 16));
+    assert_eq!(
+      facts,
+      json!({"pages": 3, "strokes": 0, "sections": 2, "revision": revision})
+    );
+    command(&mut opened, json!({"do": "outdent", "id": next})).unwrap();
+    assert_eq!(opened.changed_files().len(), 1);
+    assert!(opened.unsaved(false));
+    command(&mut opened, json!({"do": "delete", "id": group})).unwrap();
+    assert_eq!(rows(&opened).len(), at);
+
+    // refused in words, and nothing is written
+    let written = opened.editor.store().unwrap().op_count();
+    let refused = [
+      (
+        json!({"do": "delete", "id": group}),
+        "this page, section or group does not exist any more",
+      ),
+      (
+        json!({"do": "indent", "id": first}),
+        "this page cannot be indented: the page above it is not on its level",
+      ),
+      (
+        json!({"do": "new_group", "parent": null, "name": " "}),
+        "a section or group needs a name",
+      ),
+      (json!({"do": "new_page"}), "new_page needs either after or section"),
+    ];
+    for (json, why) in refused {
+      assert_eq!(command(&mut opened, json).unwrap_err(), why);
+    }
+    assert!(command(&mut opened, json!({"do": "fly"})).is_err());
+    assert_eq!(opened.editor.store().unwrap().op_count(), written);
+    assert!(opened.tree_facts("nonsense", 0).is_err());
+  }
+
+  fn facts(opened: &mut Opened, id: &str) -> serde_json::Value {
+    serde_json::from_str(&opened.tree_facts(id, 5_000).unwrap()).unwrap()
+  }
+
+  #[test]
+  fn a_deleted_entry_is_told_from_a_missing_one() {
+    use serde_json::json;
+    let mut opened = opened_notebook();
+    let group = command(&mut opened, json!({"do": "new_group", "parent": null, "name": "G"})).unwrap();
+    let new = json!({"do": "new_section", "parent": group, "after": null, "name": "S"});
+    let section = command(&mut opened, new).unwrap();
+    let page = command(&mut opened, json!({"do": "new_page", "section": section})).unwrap();
+    let all = [&group, &section, &page];
+    assert!(all.iter().all(|id| !opened.entry_deleted(id)));
+    let logs: Vec<_> = opened.changed_files();
+    assert_eq!(logs.len(), 1);
+    command(&mut opened, json!({"do": "delete", "id": group})).unwrap();
+    assert!(all.iter().all(|id| opened.entry_deleted(id)), "with what is in it");
+    assert!(!opened.entry_deleted(&Uuid::new_v4().to_string()));
+    assert!(!opened.entry_deleted("no id"));
+
+    // the log that made them is not there: nothing says that they are deleted
+    let (files, _) = notebook_folder("Notes.oxnote/");
+    let without = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
+    assert!(all.iter().all(|id| !without.entry_deleted(id)));
+  }
+
+  #[test]
+  fn a_newer_header_pauses_edits_although_this_devices_log_cannot_be_read() {
+    let mut opened = opened_notebook();
+    stroke(&mut opened.editor, 10.0);
+    let log = opened.changed_files().remove(0);
+    let (files, _) = notebook_folder("Notes.oxnote/");
+    let header = "Notes.oxnote/oxnote.json".to_string();
+    let right = files.into_iter().find(|(p, _)| *p == header).unwrap().1;
+    let now = format!("\"format\":{}", oxnote_store::FOLDER_FORMAT);
+    let text = String::from_utf8(right.clone()).unwrap();
+    assert!(text.contains(&now), "{text}");
+    let newer = text.replace(&now, "\"format\":99").into_bytes();
+    let found = |bytes: Vec<u8>, away: bool| FolderNews {
+      files: vec![(header.clone(), bytes)],
+      unreadable: away
+        .then(|| (log.clone(), "not downloaded".into()))
+        .into_iter()
+        .collect(),
+      ..FolderNews::default()
+    };
+    let newer_format = Some(StoreError::UnsupportedFormat(99).to_string());
+    opened.follow(found(newer, true), None).unwrap_err();
+    assert_eq!(opened.edit_refusal(), newer_format);
+    let changed = opened.changed_files();
+    assert!(
+      command(
+        &mut opened,
+        serde_json::json!({"do": "new_group", "parent": null, "name": "G"})
+      )
+      .is_err()
+    );
+    assert_eq!(opened.changed_files(), changed);
+    // the log is back: the header that was refused still counts
+    let _ = opened.follow(FolderNews::default(), None);
+    assert_eq!(opened.edit_refusal(), newer_format);
+    opened.follow(found(right, false), None).unwrap();
+    assert_eq!(opened.edit_refusal(), None);
+  }
+
+  #[test]
+  fn a_delete_that_was_asked_about_before_a_change_deletes_nothing() {
+    use oxnote_editor::{PointerKind, Sample};
+    use serde_json::json;
+    let mut opened = opened_notebook();
+    let page = rows(&opened)[1]["id"].as_str().unwrap().to_string();
+    let asked = facts(&mut opened, &page);
+    command(&mut opened, json!({"do": "rename", "id": page, "name": "Other"})).unwrap();
+    let written = opened.editor.store().unwrap().op_count();
+    let there = rows(&opened);
+    let delete = |revision: &serde_json::Value| json!({"do": "delete", "id": page, "expect": revision}).to_string();
+    let refused = opened.tree_edit(&delete(&asked["revision"]), 5_000).unwrap_err();
+    assert_eq!(refused.code, Some("changed"));
+    assert_eq!(
+      (opened.editor.store().unwrap().op_count(), rows(&opened)),
+      (written, there)
+    );
+
+    // what is being drawn is stored all the same
+    opened.editor.open_page(PageId(page.parse().unwrap())).unwrap();
+    let asked = facts(&mut opened, &page);
+    opened
+      .editor
+      .pointer_down(PointerKind::Mouse, Sample::new(10.0, 10.0, 0))
+      .unwrap();
+    opened.editor.pointer_move(&[Sample::new(40.0, 30.0, 16)]).unwrap();
+    let refused = opened.tree_edit(&delete(&asked["revision"]), 5_000).unwrap_err();
+    assert_eq!(refused.code, Some("changed"));
+    let now = facts(&mut opened, &page);
+    assert_eq!(now["strokes"], asked["strokes"].as_u64().unwrap() + 1);
+    assert!(opened.editor.store().unwrap().op_count() > written);
+    let asked = facts(&mut opened, &page);
+    opened.tree_edit(&delete(&asked["revision"]), 5_000).unwrap();
+    // it is gone: that is a change as well
+    let refused = opened.tree_edit(&delete(&asked["revision"]), 5_000).unwrap_err();
+    assert_eq!(refused.code, Some("changed"));
+  }
+
+  #[test]
+  fn facts_have_what_is_still_being_drawn() {
+    use oxnote_editor::{PointerKind, Sample};
+    let mut opened = opened_notebook();
+    let page = rows(&opened)[1]["id"].as_str().unwrap().to_string();
+    let ed = &mut opened.editor;
+    ed.open_page(PageId(page.parse().unwrap())).unwrap();
+    let before = ed.tree_facts(page.parse().unwrap()).unwrap().strokes;
+    ed.pointer_down(PointerKind::Mouse, Sample::new(10.0, 10.0, 0)).unwrap();
+    ed.pointer_move(&[Sample::new(40.0, 30.0, 16)]).unwrap();
+    assert_eq!(facts(&mut opened, &page)["strokes"], before + 1);
+  }
+
+  #[test]
+  fn a_paste_is_for_the_text_box_it_was_asked_in() {
+    use oxnote_editor::{Motion, Tool};
+    let mut opened = opened_notebook();
+    let page = rows(&opened)[1]["id"].as_str().unwrap().parse().unwrap();
+    opened.editor.open_page(PageId(page)).unwrap();
+    assert_eq!(opened.text_target(), None);
+    opened.editor.set_tool(Tool::Text).unwrap();
+    opened.editor.text_click(Point::new(2000.0, 2000.0)).unwrap();
+    opened.editor.text_insert("one two").unwrap();
+    let mut seen = vec![opened.text_target()];
+    let changes: [fn(&mut Editor<PageStorage>); 4] = [
+      |e| e.text_move(Motion::DocStart, true).unwrap(),
+      |e| e.text_move(Motion::DocEnd, false).unwrap(),
+      |e| e.text_insert("!").unwrap(),
+      |e| e.text_click(Point::new(2000.0, 4000.0)).unwrap(),
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+      change(&mut opened.editor);
+      let now = opened.text_target();
+      assert!(now.is_some());
+      // back where it was, with nothing selected as before
+      assert_eq!(seen.iter().position(|s| *s == now), (i == 1).then_some(0), "{i}");
+      seen.push(now);
+    }
+    opened.editor.tick(10_000).unwrap();
+    assert_eq!(
+      opened.text_target().as_ref(),
+      seen[4].as_ref(),
+      "writing it changes nothing"
+    );
+    opened.editor.text_blur().unwrap();
+    assert_eq!(opened.text_target(), None);
+  }
+
+  #[test]
+  fn a_section_row_has_its_colour() {
+    let mut index = Notebook::new("n").index();
+    index.entries.push(IndexEntry::Section(oxnote_core::IndexSection {
+      id: SectionId::new(),
+      name: "S".into(),
+      color: Some(Color::rgb(255, 10, 0)),
+      pages: Vec::new(),
+    }));
+    assert_eq!(tree_from_index(&index).0[0].color.as_deref(), Some("#ff0a00"));
+  }
+
+  #[test]
+  fn tree_commands_are_refused_where_nothing_can_be_saved() {
+    use serde_json::json;
+    let new = json!({"do": "new_group", "parent": null, "name": "G"});
+    let mut opened = opened_notebook();
+    assert!(opened.tree_writable());
+    opened.pause("not downloaded");
+    assert!(!opened.tree_writable());
+    assert_eq!(
+      command(&mut opened, new.clone()).unwrap_err(),
+      StoreError::OwnLogUnreadable.to_string()
+    );
+    assert!(opened.changed_files().is_empty());
+    let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
+    let mut onenote = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
+    assert!(!onenote.tree_writable());
+    assert_eq!(
+      command(&mut onenote, new).unwrap_err(),
+      oxnote_editor::EditorError::ReadOnly.to_string()
+    );
+  }
+
   #[test]
   fn edits_while_saving_stay_unsaved() {
     let mut opened = opened_notebook();
@@ -1610,7 +2289,7 @@ mod tests {
     out
   }
 
-  fn opened_notebook() -> Opened {
+  pub(crate) fn opened_notebook() -> Opened {
     let (files, original) = notebook_folder("Notes.oxnote/");
     let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     opened.editor.open_page(original.pages().next().unwrap().id).unwrap();

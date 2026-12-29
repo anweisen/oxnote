@@ -7,20 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrome::Palette;
+use gestures::{Gestures, Pad};
 use gpui::{
   App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, HitboxBehavior, KeyDownEvent,
   KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels,
-  ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, rgba, size,
-  svg, uniform_list,
+  ScrollDelta, ScrollEvent, SharedString, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb,
+  rgba, size, svg, uniform_list,
 };
+use messages::{Message, Messages};
 use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
   Stroke, StrokeId,
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
-  CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind, Presets,
-  Response, Sample, Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
+  CommandHost, CommandQueue, Dropped, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind,
+  Presets, Response, Sample, Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
@@ -36,7 +39,7 @@ use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::trace;
-use crate::tree::{self, Row, RowKind};
+use crate::tree::{self, RowKind, Tree};
 use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
 use oxnote_canvas::schedule::WorkQueue;
 use oxnote_canvas::{
@@ -45,6 +48,10 @@ use oxnote_canvas::{
 };
 
 mod automation;
+mod chrome;
+mod gestures;
+mod messages;
+use crate::settings::Dock;
 
 pub struct Options {
   pub path: Option<PathBuf>,
@@ -64,7 +71,10 @@ pub struct Options {
 struct Doc {
   /// The tree the sidebar shows: as loaded, then as other devices changed it.
   index: NotebookIndex,
-  rows: Vec<Row>,
+  tree: Tree,
+  page_title: String,
+  /// For the title bar: the page and the notebook.
+  title: SharedString,
   /// Shared with the page-prepare and PDF workers.
   assets: Arc<dyn AssetSource + Send + Sync>,
   editor: NotebookEditor,
@@ -75,6 +85,19 @@ struct Doc {
 }
 
 impl Doc {
+  /// A page that is away for the moment keeps its title.
+  fn title_for(&mut self, selected: Option<PageId>) {
+    match selected.map(|id| self.index.page(id)) {
+      Some(Some(page)) => self.page_title = page.display_title().to_owned(),
+      Some(None) => {}
+      None => self.page_title.clear(),
+    }
+    self.title = match self.page_title.as_str() {
+      "" => self.index.name.clone().into(),
+      page => format!("{page}  ·  {}", self.index.name).into(),
+    };
+  }
+
   /// Keep the writer lock and the spill directory alive until the last index replacement.
   async fn finish_writes(&mut self) {
     let Some(store) = self.editor.store_mut() else { return };
@@ -108,6 +131,15 @@ const LOOK: Duration = Duration::from_secs(2);
 /// its turn, but not longer than [`LOOK_AT_LATEST`].
 const QUICK_LOOK: Duration = Duration::from_millis(1);
 const LOOK_AT_LATEST: Duration = Duration::from_secs(6);
+
+/// [`QUICK_LOOK`]; the test build decides by `OXNOTE_QUICK_LOOK_MS` what is quick, not by how fast it is.
+fn quick_look() -> Duration {
+  #[cfg(gui_test)]
+  if let Some(ms) = std::env::var("OXNOTE_QUICK_LOOK_MS").ok().and_then(|v| v.parse().ok()) {
+    return Duration::from_millis(ms);
+  }
+  QUICK_LOOK
+}
 
 /// So much longer the comparison of the files with what was read takes, as on a slow share: tests set
 /// `OXNOTE_COMPARE_DELAY_MS`.
@@ -197,7 +229,30 @@ enum ForPause {
   Due,
 }
 
+/// What lies around the canvas and can come or go by itself, as it is laid out.
+#[derive(Default)]
+struct Around {
+  notice: Option<Message>,
+  failure: Option<Message>,
+  close_error: Option<SharedString>,
+  trace_note: Option<SharedString>,
+  sync: bool,
+  nav: bool,
+}
+
+type LayoutCommand = Box<dyn FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>)>;
+
 struct Viewer {
+  title_drag: Rc<std::cell::Cell<bool>>,
+  tree_focus: FocusHandle,
+  nav_focus: FocusHandle,
+  tree_scroll: gpui::UniformListScrollHandle,
+  hide_nav: bool,
+  narrow: bool,
+  sync_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  nav_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  choices: [Rc<RefCell<Option<Bounds<Pixels>>>>; 5],
+  more: bool,
   focus: FocusHandle,
   last_modifiers: ModifierState,
   started: Instant,
@@ -246,6 +301,8 @@ struct Viewer {
   settings: Settings,
   settings_file: SettingsFile,
   settings_open: bool,
+  /// A press beside the canvas closes Settings with its release.
+  settings_closing: bool,
   settings_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   settings_panel: Rc<RefCell<Option<Bounds<Pixels>>>>,
   settings_items: Rc<RefCell<NamedBounds>>,
@@ -265,14 +322,62 @@ struct Viewer {
   router: InputRouter,
   /// The router pointer id of the mouse button held over the canvas.
   mouse: Option<u32>,
-  status: String,
-  close_error: Option<String>,
+  notices: Messages,
+  /// What went wrong and was not dismissed yet: other feedback does not take its place.
+  failures: Messages,
+  around: Around,
+  settle_scheduled: bool,
+  /// Waiting for [`Viewer::settle_later`], in order.
+  layout_commands: Vec<LayoutCommand>,
+  gestures: Gestures,
+  /// The error of the last look at the notebook folder: shown once, not with every look.
+  refresh_error: Option<String>,
+  /// Why something waits to be stored, and the message about it, until nothing does.
+  waiting: Option<(String, SharedString)>,
+  closing: Option<Closing>,
+  /// [`Viewer::made`] when the user was asked whether to lose what is not saved, `None` once it is saved.
+  at_stake: Option<Made>,
+  /// Gestures begun, undo steps and files accepted, to tell later ones from those the user was asked about.
+  made: u64,
+  /// Files accepted for the open notebook and not read yet: the number and names of each request.
+  reading: Vec<(u64, String)>,
+  /// How often something the user made was not stored.
+  losses: u64,
+  /// How many looks at the folder a gesture put off, and how long the last one that brought something had waited.
+  #[cfg(gui_test)]
+  looks: (u32, Duration),
+  /// What the notebook was opened with, or that it is read-only.
+  summary: SharedString,
+  /// Why edits are paused, as `sync` says that they are.
+  paused: Option<SharedString>,
+  /// One was refused since then.
+  refused: bool,
+  /// The notebook on its way, for as long as `loading` has one.
+  loading_line: SharedString,
+  close_error: Option<SharedString>,
   /// Where a frame trace goes or went.
-  trace_note: Option<String>,
+  trace_note: Option<SharedString>,
   /// Stopped trace writers kept so `shutdown` waits for their final flush.
   trace_writers: Vec<std::thread::JoinHandle<()>>,
   /// Rows of the page list built so far (automation stats).
   tree_rows_built: u64,
+  /// The areas of [`chrome::CAPTION`].
+  caption: [Rc<RefCell<Option<Bounds<Pixels>>>>; 4],
+  /// Those told to GPUI for the last frame.
+  #[cfg(gui_test)]
+  caption_told: Vec<(gpui::WindowControlArea, gpui::Hitbox)>,
+  #[cfg(gui_test)]
+  notch_queries: u64,
+  #[cfg(gui_test)]
+  refreshes: gpui::Entity<chrome::Refreshes>,
+  /// The texts of the failure and the notice.
+  banners: [Rc<RefCell<Option<Bounds<Pixels>>>>; 2],
+  give_up_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  title_bar: chrome::Part<chrome::TitleState>,
+  tree_pane: chrome::Part<chrome::TreeState>,
+  dock: chrome::Part<chrome::DockState>,
+  /// Title bars, page lists and pen docks built so far (automation stats).
+  chrome_built: u64,
   page_switch: Option<Instant>,
   last_switch_ms: Option<f64>,
   window_ms: Option<f64>,
@@ -318,6 +423,7 @@ struct Viewer {
   hits_steps: u64,
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
+  sync_label: chrome::SyncButton,
   sync_open: bool,
   /// Generation of the last prepared page the worker returned.
   prepared: u64,
@@ -363,6 +469,70 @@ fn points_scale(window: &Window) -> f32 {
   window.scale_factor() * oxnote_canvas::PX_PER_PT
 }
 
+/// What an error of the editor means for what the user just did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Failed {
+  /// Edits are paused. What was made waits in the editor.
+  Paused,
+  /// Something was not stored.
+  Unstored,
+  /// It did not work, and nothing is lost by that.
+  Failure,
+  /// It cannot be done here.
+  Notice,
+}
+
+/// Every error by name: a new one has to be decided here.
+fn failed(e: &EditorError) -> Failed {
+  use EditorError::*;
+  match e {
+    Store(e) if e.is_pause() => Failed::Paused,
+    // the page or block of the edit was deleted on another device
+    Store(_) | Key(_) | NoPage | NoSuchBlock(_) | NotStored => Failed::Unstored,
+    Pdf(_) | NoSuchPage(_) | NoSuchDocument(_) | MissingAsset(_) | StalePlan => Failed::Failure,
+    ReadOnly | NoText | NoSuchEntry(_) | EmptyName | CannotIndent | CannotOutdent | TooDeep | Changed => Failed::Notice,
+  }
+}
+
+/// Why the same write may go through later: without the file, which every try can change.
+fn cause(e: &EditorError) -> String {
+  match e {
+    EditorError::Store(StoreError::Io { source, .. }) => source.to_string(),
+    e => e.to_string(),
+  }
+}
+
+/// What closes the notebook, to go on with it once the user gives up what is not saved.
+#[derive(Clone)]
+enum Closing {
+  Window,
+  Open(PathBuf),
+}
+
+use crate::consent::{GiveUpHost, Made, decide_give_up};
+
+/// Where an edit was asked for that has to wait, for a dialog or a file: it must not land anywhere else.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+  watch: u64,
+  page: Option<PageId>,
+}
+
+fn file_name(path: &std::path::Path) -> String {
+  path
+    .file_name()
+    .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The first ones by name.
+fn file_names(paths: &[PathBuf]) -> String {
+  let mut names: Vec<_> = paths.iter().take(3).map(|p| file_name(p)).collect();
+  if let more @ 1.. = paths.len() - names.len() {
+    names.push(format!("{more} more"));
+  }
+  names.join(", ")
+}
+
 /// The page with the most ink points, from the page summaries (no page is read).
 fn largest_page(index: &NotebookIndex) -> Option<PageId> {
   tree::pages(index)
@@ -384,12 +554,12 @@ impl Viewer {
       .and_then(|d| d.claim.as_ref())
       .is_some_and(|c| c.is(&path))
     {
-      if !self.close_for_open(cx) {
+      if !self.close_for_open(path.clone(), cx) {
         return;
       }
       self.selected = None;
     }
-    self.status = format!("loading {}", path.display());
+    self.loading_line = format!("loading {}", path.display()).into();
     let id = self.loading.start(path.clone());
     let claims = self.claims.clone();
     let t = Instant::now();
@@ -401,10 +571,11 @@ impl Viewer {
       if !matches!(this.update(cx, |this, _| this.loading.is_current(id)), Ok(true)) {
         return;
       }
-      let result = cx.background_executor().spawn(async move { load(&path) }).await;
+      let from = path.clone();
+      let result = cx.background_executor().spawn(async move { load(&from) }).await;
       let _ = this.update(cx, |this, cx| {
         // a later open replaced this one: dropped, and it answers no automation request
-        if this.loading.finish(id) && (result.is_err() || this.close_for_open(cx)) {
+        if this.loading.finish(id) && (result.is_err() || this.close_for_open(path, cx)) {
           this.loaded(result, claim, t.elapsed(), cx);
         } else {
           // the writer lock goes before the claim on it
@@ -427,10 +598,11 @@ impl Viewer {
     let (loaded, mut editor) = match result {
       Ok(opened) => opened,
       Err(e) => {
-        self.status = format!("{e:#}");
-        eprintln!("{e:#}");
+        let why = format!("{e:#}");
+        eprintln!("{why}");
+        self.fail(why.clone());
         if let Some(a) = &mut self.automation {
-          a.opened(crate::automation::protocol::Response::err(self.status.clone()));
+          a.opened(crate::automation::protocol::Response::err(why));
         }
         return;
       }
@@ -444,14 +616,19 @@ impl Viewer {
     }
     let index = editor.index();
     let pages = tree::pages(&index);
-    self.status = format!(
+    self.notices = Messages::default();
+    self.failures.clear();
+    self.refresh_error = None;
+    self.refused = false;
+    self.summary = format!(
       "{} pages, {} warnings, loaded in {} ms",
       pages.len(),
       loaded.warnings.len(),
       took.as_millis()
-    );
+    )
+    .into();
     if editor.store().is_some_and(|s| s.is_read_only()) {
-      self.status = StoreError::ReadOnly.to_string();
+      self.summary = StoreError::ReadOnly.to_string().into();
     }
     for w in &loaded.warnings {
       eprintln!("warning: {w}");
@@ -480,7 +657,9 @@ impl Viewer {
     self.title = Some(crate::window_title(Some(&index.name)));
     self.commands.clear();
     self.doc = Some(Doc {
-      rows: tree::rows(&index),
+      tree: Tree::new(&index),
+      page_title: String::new(),
+      title: SharedString::default(),
       index,
       assets: Arc::from(loaded.assets),
       editor,
@@ -512,7 +691,25 @@ impl Viewer {
     }
     self.cancel_text_touch();
     self.text_selecting = false;
+    if let (Some(doc), Some(id)) = (&mut self.doc, page) {
+      match doc.editor.open_page(id) {
+        // it asks for what is done below
+        Ok(()) => drop(doc.editor.take_delta()),
+        Err(e) => {
+          let stays = doc.editor.page_id().is_some();
+          self.edit_failed(&e, Some("Page not opened"));
+          // what could not be saved stays in sight, on its page
+          if stays {
+            self.apply_delta(cx);
+            return;
+          }
+        }
+      }
+    }
     self.selected = page;
+    if let Some(doc) = &mut self.doc {
+      doc.title_for(page);
+    }
     self.reset_view = true;
     self.nav.stop();
     self.since_prepare.clear();
@@ -521,13 +718,6 @@ impl Viewer {
       self
         .host
         .with_canvas(&mut |device, queue, canvas| canvas.unlift(device, queue, true));
-    }
-    if let (Some(doc), Some(id)) = (&mut self.doc, self.selected) {
-      match doc.editor.open_page(id) {
-        // it asks for what is done below
-        Ok(()) => drop(doc.editor.take_delta()),
-        Err(e) => self.status = e.to_string(),
-      }
     }
     self.flush_snapshot(cx);
     self.generation += 1;
@@ -547,6 +737,10 @@ impl Viewer {
     }
     let Some(doc) = &self.doc else { return };
     let Some(snapshot) = doc.editor.page_snapshot() else {
+      // Keep the displayed page while its log is away. Its return triggers a fresh reload.
+      self.requested = self.generation;
+      self.prepared = self.generation;
+      self.for_pause = ForPause::No;
       return;
     };
     // the page as edited, with only what preparing it reads from the notebook
@@ -671,7 +865,9 @@ impl Viewer {
     });
     self.canvas_bounds = bounds;
     self.set_view_size(bounds, window);
-    if self.host.step_touchpad() {
+    let touchpad = self.host.step_touchpad();
+    self.gestures.host(touchpad, Instant::now());
+    if touchpad {
       window.request_animation_frame();
     }
     // a pen or finger that touched since the last frame stops the animation before it moves the view again
@@ -1053,18 +1249,189 @@ impl Viewer {
     Sample::new(at.x, at.y, t)
   }
 
-  fn record_edit_result(&mut self, result: EditResult) {
-    if result.is_ok() && !self.doc.as_ref().is_some_and(|d| d.editor.needs_tick()) {
-      self.close_error = None;
+  /// Takes the place of the last one, but not of one that waits for its turn.
+  fn feedback(&mut self, message: String) {
+    if let Some(seen) = &self.around.notice {
+      self.notices.remove(&seen.text);
     }
-    if let Err(e) = result {
-      if matches!(
-        e,
-        EditorError::Store(StoreError::OwnLogUnreadable | StoreError::ReadOnly)
-      ) {
-        self.show_paused(e.to_string());
-      } else {
-        self.status = e.to_string();
+    self.notices.push(message);
+  }
+
+  fn fail(&mut self, message: String) {
+    let gone = self.failures.push(message);
+    // pushed out, not dismissed: the next look tells it again
+    if gone.is_some() && gone.as_deref() == self.refresh_error.as_deref() {
+      self.refresh_error = None;
+    }
+  }
+
+  /// Something the user made was not stored: told until it is dismissed.
+  fn lose(&mut self, message: String) {
+    self.losses += 1;
+    self.failures.push_lost(message);
+  }
+
+  /// Tells `e`, the end of any call into the editor. `undone`: what a command did not do, `None` for a gesture, typing
+  /// and what stores them, which the editor keeps if it can and stores later.
+  fn edit_failed(&mut self, e: &EditorError, undone: Option<&str>) {
+    let failed = failed(e);
+    let kept = undone.is_none() && self.doc.as_ref().is_some_and(|d| d.editor.has_pending_input());
+    match (failed, undone) {
+      (Failed::Notice, _) => self.feedback(e.to_string()),
+      (Failed::Failure, None) => self.fail(e.to_string()),
+      (Failed::Failure, Some(undone)) => self.fail(format!("{undone}. {e}")),
+      (_, Some(undone)) => self.lose(format!("{undone}. {}", cause(e))),
+      (Failed::Unstored, None) if kept => self.wait_for(&cause(e)),
+      (Failed::Unstored, None) => {
+        self.lose(format!("The last change was not saved and has to be done again. {e}"));
+      }
+      (Failed::Paused, None) => {}
+    }
+    if failed == Failed::Paused {
+      // told once: unsaved text is tried again and again, and the panel may have been closed since
+      match self.refused {
+        true => self.update_sync(),
+        false => self.show_paused(),
+      }
+    }
+  }
+
+  /// Once for each cause: it is tried again and again.
+  fn wait_for(&mut self, cause: &str) {
+    if self.waiting.as_ref().is_some_and(|(told, _)| told == cause) {
+      return;
+    }
+    self.waits_no_more();
+    let text = SharedString::from(format!(
+      "Changes are waiting to be saved. oxnote keeps trying. ({cause})"
+    ));
+    self.failures.push_lost(text.clone());
+    self.waiting = Some((cause.into(), text));
+  }
+
+  fn waits_no_more(&mut self) {
+    if let Some((_, text)) = self.waiting.take() {
+      self.failures.remove(&text);
+    }
+  }
+
+  /// Takes away what was told about unsaved changes once they are saved.
+  fn look_what_waits(&mut self) {
+    if self.waiting.is_none() && self.close_error.is_none() {
+      return;
+    }
+    let editor = self.doc.as_ref().map(|d| &d.editor);
+    let pending = editor.is_some_and(|e| e.has_pending_input());
+    // a gesture that only runs keeps nothing from closing
+    let unsaved = editor.is_some_and(|e| e.has_waiting() || e.needs_tick()) || !self.reading.is_empty();
+    if !pending {
+      self.waits_no_more();
+    }
+    if !unsaved {
+      self.close_error = None;
+      self.at_stake = None;
+    }
+  }
+
+  /// The state of the notebook. Messages have their own place and are not repeated here: they would outlive it.
+  fn status(&self) -> SharedString {
+    if let Some(why) = self.paused.as_ref().filter(|_| self.refused) {
+      why.clone()
+    } else if self.loading.path().is_some() {
+      self.loading_line.clone()
+    } else if self.close_error.is_some() {
+      SharedString::new_static("Notebook kept open")
+    } else {
+      self.summary.clone()
+    }
+  }
+
+  /// Whether there is room for the navigation and it is not hidden.
+  fn nav_shown(&self) -> bool {
+    !self.hide_nav && !(self.narrow && (self.settings_open || self.sync_open))
+  }
+
+  /// Lays out what came or went around the canvas, but not while the canvas is touched: it would shrink or move under
+  /// the pointer.
+  fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let a = &self.around;
+    let nav = self.nav_shown();
+    if (
+      a.notice.as_ref(),
+      a.failure.as_ref(),
+      &a.close_error,
+      &a.trace_note,
+      a.sync,
+      a.nav,
+    ) == (
+      self.notices.newest(),
+      self.failures.newest(),
+      &self.close_error,
+      &self.trace_note,
+      self.sync_open,
+      nav,
+    ) {
+      return;
+    }
+    if self.touched() {
+      return self.settle_later(window, cx);
+    }
+    self.around = Around {
+      notice: self.notices.newest().cloned(),
+      failure: self.failures.newest().cloned(),
+      close_error: self.close_error.clone(),
+      trace_note: self.trace_note.clone(),
+      sync: self.sync_open,
+      nav,
+    };
+    self.redraw = true;
+  }
+
+  /// Runs `command`, which moves or resizes the canvas, once nothing touches the canvas any more.
+  fn lay_out_by(
+    &mut self,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+    command: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+  ) {
+    if !self.touched() && self.layout_commands.is_empty() {
+      return command(self, window, cx);
+    }
+    self.layout_commands.push(Box::new(command));
+    self.settle_later(window, cx);
+  }
+
+  /// Not every end of a touch draws a frame.
+  fn settle_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if std::mem::replace(&mut self.settle_scheduled, true) {
+      return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+      loop {
+        cx.background_executor().timer(PAUSE_LOOK).await;
+        let touched = this.update_in(cx, |this, window, cx| {
+          this.settle_scheduled = this.touched();
+          if !this.settle_scheduled {
+            for command in std::mem::take(&mut this.layout_commands) {
+              command(this, window, cx);
+            }
+            cx.notify();
+          }
+          this.settle_scheduled
+        });
+        if !matches!(touched, Ok(true)) {
+          return;
+        }
+      }
+    })
+    .detach();
+  }
+
+  fn edit_ended(&mut self, result: EditResult, undone: Option<&str>) {
+    match result {
+      Ok(()) => self.look_what_waits(),
+      Err(e) => {
+        self.edit_failed(&e, undone);
         self.update_sync();
       }
     }
@@ -1129,18 +1496,50 @@ impl Viewer {
     }
   }
 
-  fn run_editor_no_delta(&mut self, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+  /// Text typed before that cannot be written now does not stop `f`: the editor keeps it.
+  fn with_editor<T>(
+    &mut self,
+    f: impl FnOnce(&mut NotebookEditor) -> Result<T, EditorError>,
+  ) -> Option<Result<T, EditorError>> {
     let now = self.now_ms();
-    let Some(doc) = &mut self.doc else { return };
+    let doc = self.doc.as_mut()?;
     self.last_edit = Instant::now();
     doc.editor.set_zoom(self.view.zoom);
-    let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
-    self.record_edit_result(result);
+    if let Err(e) = doc.editor.tick(now) {
+      self.edit_ended(Err(e), None);
+    }
+    Some(f(&mut self.doc.as_mut()?.editor))
+  }
+
+  fn run_editor_no_delta(&mut self, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+    if let Some(result) = self.with_editor(f) {
+      self.edit_ended(result, None);
+    }
   }
 
   /// Runs an editor command, then shows what it changed; errors go to the status line.
   fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
     self.run_editor_no_delta(f);
+    self.edited(cx);
+  }
+
+  /// [`Viewer::edit`] for what the editor does not keep if it fails: whether it was done, else says that it is `undone`.
+  fn command(
+    &mut self,
+    cx: &mut Context<Self>,
+    undone: &str,
+    f: impl FnOnce(&mut NotebookEditor) -> EditResult,
+  ) -> bool {
+    let Some(result) = self.with_editor(f) else {
+      return false;
+    };
+    let done = result.is_ok();
+    self.edit_ended(result, Some(undone));
+    self.edited(cx);
+    done
+  }
+
+  fn edited(&mut self, cx: &mut Context<Self>) {
     self.apply_delta(cx);
     self.schedule_tick(cx);
     self.schedule_hold(cx);
@@ -1155,24 +1554,26 @@ impl Viewer {
     }
   }
 
-  /// True (and says why) while this device's own log cannot be read: an edit started now could not be saved, so a
+  /// True (and says why) while the store has paused edits: an edit started now could not be saved, so a
   /// stroke would vanish at pointer-up. Asks the store, not the cached status, which polls only every 2 s. Also true
   /// while the canvas is blank, which shows by itself.
   fn refuse_paused(&mut self, cx: &mut Context<Self>) -> bool {
     if self.blank {
       return true;
     }
-    let Some(why) = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())) else {
+    if sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_none() {
       return false;
-    };
-    self.show_paused(why);
+    }
+    self.show_paused();
+    // this touch does nothing, so it says why at once
+    self.around.sync = true;
     cx.notify();
     true
   }
 
   /// The header has little room for the status line, so paused edits also open the sync panel, which says why.
-  fn show_paused(&mut self, why: String) {
-    self.status = why;
+  fn show_paused(&mut self) {
+    self.refused = true;
     self.sync_open = true;
     self.dismiss_settings();
     self.redraw = true;
@@ -1305,11 +1706,7 @@ impl Viewer {
     self.tool = tool;
     match tool {
       Some(t) => self.edit(cx, |e| e.set_tool(t)),
-      // the pen keeps writing with the editor's tool: never the text tool, which also closes an open text box
-      None => self.edit(cx, |e| {
-        let t = e.pen_tool();
-        e.set_tool(t)
-      }),
+      None => self.edit(cx, |e| e.set_tool(e.pen_tool())),
     }
     // the window procedure may see the pen before the next paint
     self.sync_pen();
@@ -1374,13 +1771,18 @@ impl Viewer {
     }
   }
 
-  /// Whether nothing is being done to the page or the view, nor waits for the next paint.
-  fn undisturbed(&self) -> bool {
+  /// Whether a pen, finger or mouse button is down on the canvas, or fingers on a trackpad move it.
+  fn touched(&self) -> bool {
     let pressed = match self.host.pen_input() {
       Some(pen) => pen.router.borrow().pressed(),
       None => self.router.pressed(),
     };
-    let moves = pressed || self.inking || self.drag.is_some() || self.nav.animating();
+    pressed || self.inking || self.drag.is_some() || self.gestures.active(Instant::now())
+  }
+
+  /// Whether nothing is being done to the page or the view, nor waits for the next paint.
+  fn undisturbed(&self) -> bool {
+    let moves = self.touched() || self.nav.animating();
     !moves && !self.redraw && self.commands.is_empty() && self.host.hover().rests(HITS_CALM, Instant::now())
   }
 
@@ -1591,19 +1993,60 @@ impl Viewer {
     }
   }
 
+  /// The window or the app lost the focus: what the mouse, its keys and the trackpad began here ends, as their
+  /// releases may go elsewhere. A pen or finger ends by itself.
+  fn activation_changed(&mut self, active: bool, window: &Window, cx: &mut Context<Self>) {
+    if !active {
+      if let Some(id) = self.mouse {
+        self.mouse_up(id, cx);
+      }
+      self.drag = None;
+      self.gestures.clear();
+      self.cancel_text_touch();
+      self.text_selecting = false;
+    }
+    self.host.hover().set_active(active);
+    let ctrl = window.modifiers().control || window.modifiers().platform;
+    self.pan_keys(self.space && active, ctrl, cx);
+    cx.notify();
+  }
+
+  /// Whether a wheel moved by whole notches. X11 reports fingers on a trackpad in lines too, but in parts of a notch.
+  /// Windows is asked for the user's setting, but only where scrolling needs it.
+  #[cfg_attr(not(gui_test), allow(clippy::unused_self, reason = "tests count what is asked"))]
+  fn is_notch(&mut self, delta: ScrollDelta, ctrl: bool) -> bool {
+    let ScrollDelta::Lines(l) = delta else { return false };
+    let (lines, chars) = if ctrl || self.inking {
+      (LINES_PER_NOTCH, LINES_PER_NOTCH)
+    } else {
+      #[cfg(gui_test)]
+      {
+        self.notch_queries += 1;
+      }
+      crate::refresh::wheel_notch()
+    };
+    (l.x == 0.0 || notches_of(l.x, chars)) && (l.y == 0.0 || notches_of(l.y, lines))
+  }
+
   /// Wheel or touchpad scroll at `at` (canvas pixels): scrolls, Ctrl zooms (a notch animated, precise deltas
   /// directly); Shift scrolls sideways where the platform does not already do it. Nothing during a stroke.
+  /// `phase` tells how long fingers go on; automation has none.
   fn wheel(
     &mut self,
     delta: ScrollDelta,
+    phase: Option<gpui::TouchPhase>,
     at: (f32, f32),
-    ctrl: bool,
-    shift: bool,
+    m: gpui::Modifiers,
     window: &Window,
     cx: &mut Context<Self>,
   ) {
     // a pen that touched just before draws already
     self.drain_pen(cx);
+    let (ctrl, shift) = (m.control || m.platform, m.shift);
+    let notch = self.is_notch(delta, ctrl);
+    if let Some(phase) = phase {
+      self.gestures.event(Pad::Scroll, phase, !notch, Instant::now());
+    }
     if self.inking || matches!(delta, ScrollDelta::Pixels(p) if p == point(px(0.0), px(0.0))) {
       return;
     }
@@ -1629,13 +2072,6 @@ impl Viewer {
         if shift && d.x == px(0.0) {
           d = point(d.y, px(0.0));
         }
-        let notch = match delta {
-          ScrollDelta::Lines(l) => {
-            let (lines, chars) = crate::refresh::wheel_notch();
-            (l.x == 0.0 || notches_of(l.x, chars)) && (l.y == 0.0 || notches_of(l.y, lines))
-          }
-          ScrollDelta::Pixels(_) => false,
-        };
         let (s, now) = (window.scale_factor(), self.nav_ms());
         self
           .nav
@@ -1757,7 +2193,30 @@ impl Viewer {
     }
     self.inking = true;
     self.rest.sample(Instant::now());
-    self.edit(cx, |ed| ed.pointer_down(PointerKind::Mouse, sample));
+    self.start_gesture(PointerKind::Mouse, sample, cx);
+  }
+
+  fn start_gesture(&mut self, kind: PointerKind, sample: Sample, cx: &mut Context<Self>) {
+    let Some(result) = self.with_editor(|ed| ed.pointer_down(kind, sample)) else {
+      return;
+    };
+    let editor = self.doc.as_ref().map(|d| &d.editor);
+    let began = editor.is_some_and(|e| e.in_gesture());
+    self.made += u64::from(began);
+    let undone = match editor.map(|e| e.tool()) {
+      _ if kind == PointerKind::Eraser => "Not erased",
+      Some(Tool::Eraser) => "Not erased",
+      Some(Tool::Lasso) => "Nothing selected",
+      Some(Tool::Text) => "The text was not opened",
+      _ => "The last stroke was not drawn",
+    };
+    // nothing begins while a gesture before it waits
+    let refused = result.is_err() && !began;
+    if refused && let Some(pen) = self.host.pen_input() {
+      pen.forget_stroke();
+    }
+    self.edit_ended(result, refused.then_some(undone));
+    self.edited(cx);
   }
 
   fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1808,9 +2267,9 @@ impl Viewer {
     }
     match e {
       PenEvent::Down(kind, sample) => {
+        self.focus_canvas = true;
         if self.settings_open {
-          self.dismiss_settings();
-          self.redraw = true;
+          self.dismiss_for_canvas();
           cx.notify();
         }
         // a stroke during a fling or zoom draws where it touched
@@ -1831,7 +2290,7 @@ impl Viewer {
         self.inking = true;
         self.host.hover().point(None);
         self.rest.sample(Instant::now());
-        self.edit(cx, |ed| ed.pointer_down(kind, sample));
+        self.start_gesture(kind, sample, cx);
       }
       PenEvent::Move(samples) => {
         if let Some(touch) = &mut self.text_touch {
@@ -1886,8 +2345,7 @@ impl Viewer {
         t_ms,
       } => {
         if self.settings_open {
-          self.dismiss_settings();
-          self.redraw = true;
+          self.dismiss_for_canvas();
         }
         self.view_input(dx, dy, factor, at, Some(t_ms));
         if self.host.pen_input().is_none() {
@@ -1904,8 +2362,7 @@ impl Viewer {
       }
       PenEvent::Contact => {
         if self.settings_open {
-          self.dismiss_settings();
-          self.redraw = true;
+          self.dismiss_for_canvas();
         }
         self.nav.stop();
         cx.notify();
@@ -1916,6 +2373,9 @@ impl Viewer {
         ctrl,
         shift,
       } => {
+        self
+          .gestures
+          .event(Pad::Host, gpui::TouchPhase::Moved, true, Instant::now());
         if self.inking {
           return;
         }
@@ -1934,7 +2394,11 @@ impl Viewer {
         self.pen_erases = on;
         cx.notify();
       }
-      PenEvent::Retract(since) => self.edit(cx, |ed| ed.retract_touch(since).map(drop)),
+      PenEvent::Retract(since) => {
+        self.command(cx, "The ink of the hand was not removed", |ed| {
+          ed.retract_touch(since).map(drop)
+        });
+      }
       PenEvent::PenSeen => {}
     }
   }
@@ -2117,6 +2581,7 @@ impl Viewer {
     if self.refuse_paused(cx) {
       return;
     }
+    let place = self.place();
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: true,
       directories: false,
@@ -2125,61 +2590,89 @@ impl Viewer {
     });
     cx.spawn(async move |this, cx| {
       let Ok(Ok(Some(paths))) = paths.await else { return };
-      let _ = this.update(cx, |this, cx| this.insert_files(paths, cx));
+      let _ = this.update(cx, |this, cx| this.insert_files(paths, place, cx));
     })
     .detach();
   }
 
-  /// Reads `paths` in the background and inserts each: PDFs as stacked pages, everything else as an image.
-  fn insert_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-    if self.refuse_paused(cx) {
+  fn place(&self) -> Place {
+    Place {
+      watch: self.watch,
+      page: self.doc.as_ref().and_then(|d| d.editor.page_id()),
+    }
+  }
+
+  /// Whether files for `place` can still go there, else says that they do not.
+  fn inserts_at(&mut self, place: Place, paths: &[PathBuf], cx: &mut Context<Self>) -> bool {
+    if self.place() == place {
+      return true;
+    }
+    self.lose(format!(
+      "{} not inserted: the page was closed before the file was read",
+      file_names(paths)
+    ));
+    cx.notify();
+    false
+  }
+
+  /// Reads `paths` in the background and inserts each into `place`: PDFs as stacked pages, everything else as an image.
+  fn insert_files(&mut self, paths: Vec<PathBuf>, place: Place, cx: &mut Context<Self>) {
+    if !self.inserts_at(place, &paths, cx) || self.refuse_paused(cx) {
       return;
     }
+    let reading = self.reads(file_names(&paths));
     let read = cx.background_executor().spawn(async move {
-      paths
-        .into_iter()
-        .map(|p| {
-          let bytes = std::fs::read(&p);
-          (p, bytes)
-        })
-        .collect::<Vec<_>>()
+      let bytes: Vec<_> = paths.iter().map(std::fs::read).collect();
+      (paths, bytes)
     });
     cx.spawn(async move |this, cx| {
-      let files = read.await;
+      let (paths, bytes) = read.await;
       let _ = this.update(cx, |this, cx| {
-        for (path, bytes) in files {
-          match bytes {
-            Ok(bytes) => this.insert_file(&path, &bytes, cx),
-            Err(e) => this.status = format!("{}: {e}", path.display()),
+        this.reading.retain(|(id, _)| *id != reading);
+        if this.inserts_at(place, &paths, cx) {
+          for (path, bytes) in paths.iter().zip(bytes) {
+            match bytes {
+              Ok(bytes) => this.insert_file(path, &bytes, cx),
+              Err(e) => this.fail(format!("{}: {e}", path.display())),
+            }
           }
         }
+        this.look_what_waits();
         cx.notify();
       });
     })
     .detach();
   }
 
+  /// Until it is taken out of [`Viewer::reading`] the notebook closes only if the user gives it up.
+  fn reads(&mut self, names: String) -> u64 {
+    self.made += 1;
+    self.reading.push((self.made, names));
+    self.made
+  }
+
   fn insert_file(&mut self, path: &std::path::Path, bytes: &[u8], cx: &mut Context<Self>) {
     self.flush_commands(None, None, cx);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let name = file_name(path);
+    let undone = format!("{name} not inserted");
     let at = oxnote_core::Point::new(self.view.origin.x + 24.0, self.view.origin.y + 24.0);
     if bytes.starts_with(b"%PDF") {
       let options = PdfInsert {
-        file_name: name,
+        file_name: Some(name.clone()),
         ..Default::default()
       };
-      self.edit(cx, |e| e.insert_pdf(bytes, at, options).map(|_| ()));
+      self.command(cx, &undone, |e| e.insert_pdf(bytes, at, options).map(drop));
       return;
     }
     let Some(dims) = oxnote_canvas::image_size(bytes) else {
-      self.status = format!("{}: not an image or PDF", path.display());
+      self.feedback(format!("{}: not an image or PDF", path.display()));
       return;
     };
     // at most 80 % of the visible width
     let visible = f32::from(self.canvas_bounds.size.width) / (oxnote_canvas::PX_PER_PT * self.view.zoom.max(0.01));
-    self.edit(cx, |e| {
-      e.insert_image(bytes, dims, at, visible * 0.8, name.as_deref())
-        .map(|_| ())
+    self.command(cx, &undone, |e| {
+      e.insert_image(bytes, dims, at, visible * 0.8, Some(name.as_str()))
+        .map(drop)
     });
   }
 
@@ -2189,16 +2682,62 @@ impl Viewer {
       .as_ref()
       .and_then(|d| d.editor.store())
       .map(|s| s.sync_status());
+    self.sync_label = chrome::SyncButton::of(self.sync.as_ref());
+    let why = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store()));
+    self.refused &= why.is_some();
+    self.paused = why.map(Into::into);
   }
 
-  fn toggle_sync(&mut self, cx: &mut Context<Self>) {
-    self.sync_open = !self.sync_open;
-    if self.sync_open {
-      self.dismiss_settings();
-      self.update_sync();
-    }
-    self.redraw = true;
-    cx.notify();
+  fn toggle_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let watch = self.watch;
+    self.lay_out_by(window, cx, move |this, _, cx| {
+      // another notebook by now
+      if this.watch != watch {
+        return;
+      }
+      this.sync_open = !this.sync_open;
+      if this.sync_open {
+        this.dismiss_settings();
+        this.update_sync();
+      }
+      this.redraw = true;
+      cx.notify();
+    });
+  }
+
+  fn toggle_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.lay_out_by(window, cx, |this, _, cx| {
+      this.hide_nav = this.nav_shown();
+      this.dismiss_settings();
+      if this.narrow {
+        this.sync_open = false;
+      }
+      this.redraw = true;
+      cx.notify();
+    });
+  }
+
+  /// Escape.
+  fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.lay_out_by(window, cx, |this, window, cx| {
+      if this.settings_open {
+        return this.close_settings(true, window, cx);
+      }
+      if this.sync_open {
+        this.sync_open = false;
+        this.redraw = true;
+      } else {
+        this.more = false;
+      }
+      cx.notify();
+    });
+  }
+
+  fn toggle_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.lay_out_by(window, cx, |this, _, cx| {
+      this.more = !this.more;
+      cx.notify();
+    });
   }
 
   fn pressure_index(&self) -> usize {
@@ -2211,8 +2750,14 @@ impl Viewer {
   }
 
   pub(super) fn focused_control_name(&self, window: &Window) -> Option<&'static str> {
+    if self.tree_focus.is_focused(window) {
+      return Some("tree");
+    }
     if self.settings_button_focus.is_focused(window) {
       return Some("settings_button");
+    }
+    if self.nav_focus.is_focused(window) {
+      return Some("nav_button");
     }
     if let Some(i) = self.focused_pressure_index(window) {
       return Some(match PRESSURE_OPTIONS[i].response {
@@ -2225,6 +2770,14 @@ impl Viewer {
       return Some("viewer");
     }
     None
+  }
+
+  fn dismiss_for_canvas(&mut self) {
+    // Reopening the tree under the pen would shift the page during the stroke.
+    self.hide_nav |= self.narrow;
+    self.dismiss_settings();
+    self.focus_canvas = true;
+    self.redraw = true;
   }
 
   fn dismiss_settings(&mut self) {
@@ -2248,11 +2801,11 @@ impl Viewer {
     }
     self.sync_open = false;
     self.settings_open = true;
-    self.settings_return_focus = Some(if from_button {
-      self.settings_button_focus.clone()
+    self.settings_return_focus = if from_button {
+      Some(self.settings_button_focus.clone())
     } else {
-      self.focus.clone()
-    });
+      window.focused(cx)
+    };
     window.focus(&self.settings_option_focus[self.pressure_index()], cx);
     self.redraw = true;
     cx.notify();
@@ -2263,21 +2816,38 @@ impl Viewer {
     let had_option_focus = self.focused_pressure_index(window).is_some();
     self.dismiss_settings();
     if restore_focus {
-      let back = target.unwrap_or_else(|| self.settings_button_focus.clone());
+      let back = target
+        .filter(|opener| {
+          // Settings temporarily hides the tree on narrow windows.
+          if opener == &self.tree_focus {
+            !self.hide_nav && self.doc.as_ref().is_some_and(|doc| !doc.tree.visible.is_empty())
+          } else {
+            opener.is_rendered(window)
+          }
+        })
+        .unwrap_or_else(|| self.settings_button_focus.clone());
       window.focus(&back, cx);
-    } else if had_option_focus {
+    } else if had_option_focus || !self.focus.is_focused(window) {
       window.focus(&self.focus, cx);
     }
     self.redraw = true;
     cx.notify();
   }
 
-  fn toggle_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
-    if self.settings_open {
-      self.close_settings(true, window, cx);
-    } else {
-      self.open_settings(from_button, window, cx);
+  fn released_beside_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if std::mem::take(&mut self.settings_closing) && self.settings_open {
+      self.close_settings(false, window, cx);
     }
+  }
+
+  fn toggle_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    self.lay_out_by(window, cx, move |this, window, cx| {
+      if this.settings_open {
+        this.close_settings(true, window, cx);
+      } else {
+        this.open_settings(from_button, window, cx);
+      }
+    });
   }
 
   fn set_pressure_response(&mut self, response: Response, cx: &mut Context<Self>) {
@@ -2291,7 +2861,74 @@ impl Viewer {
     cx.notify();
   }
 
+  /// What happened, below the canvas. It scrolls rather than take the canvas away in a low window.
+  fn messages(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    let (a, p) = (&self.around, self.palette());
+    if a.trace_note.is_none() && a.close_error.is_none() && a.failure.is_none() && a.notice.is_none() {
+      return None;
+    }
+    Some(
+      div()
+        .id("messages")
+        .flex_none()
+        .max_h(window.viewport_size().height * 0.2)
+        .overflow_y_scroll()
+        .bg(rgb(p.rail))
+        .flex()
+        .flex_col()
+        .when_some(a.trace_note.clone(), |d, note| {
+          d.child(div().flex_none().px_2().py_1().child(note))
+        })
+        .when_some(a.close_error.clone(), |d, message| {
+          let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
+          let button = p.button("give-up", "Close and lose them").on_click(give_up);
+          d.child(
+            div()
+              .flex()
+              .flex_none()
+              .items_start()
+              .gap_2()
+              .px_2()
+              .text_color(rgb(p.warning))
+              .child(div().flex_1().min_w_0().py(px(7.)).child(message))
+              .child(button.relative().child(bounds_probe(self.give_up_button.clone()))),
+          )
+        })
+        .when_some(a.failure.clone(), |d, message| {
+          let shown = message.text.clone();
+          let dismiss = cx.listener(move |this, _, _, cx| {
+            this.failures.remove(&shown);
+            cx.notify();
+          });
+          d.child(p.banner(
+            ["failure", "dismiss-failure"],
+            message,
+            self.banners[0].clone(),
+            dismiss,
+          ))
+        })
+        .when_some(a.notice.clone(), |d, message| {
+          let shown = message.text.clone();
+          let dismiss = cx.listener(move |this, _, _, cx| {
+            this.notices.remove(&shown);
+            cx.notify();
+          });
+          d.child(p.banner(["notice", "dismiss-notice"], message, self.banners[1].clone(), dismiss))
+        }),
+    )
+  }
+
+  fn panel_width(&self, window: &Window) -> Pixels {
+    let dock = if self.settings_file.appearance.dock == Dock::Top {
+      0.
+    } else {
+      96.
+    };
+    px((f32::from(window.viewport_size().width) - dock - 112.).clamp(220., 320.))
+  }
+
   fn settings_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let p = self.palette();
     let current = self.settings.pressure_response();
     let mut names = Vec::with_capacity(PRESSURE_OPTIONS.len());
     let mut options = Vec::with_capacity(PRESSURE_OPTIONS.len());
@@ -2299,23 +2936,22 @@ impl Viewer {
       let selected = opt.response == current;
       let focused = self.settings_option_focus[i].is_focused(window);
       names.push(format!("response:{}", opt.name));
-      let [base, hover] = if selected {
-        [0x3d5a80, 0x4a6c98]
-      } else {
-        [0x2b2f36, 0x363b45]
-      };
+      let [base, hover] = p.fills(selected);
       options.push(
         div()
           .id(("settings-response", i))
           .track_focus(&self.settings_option_focus[i])
+          .role(gpui::Role::RadioButton)
+          .aria_label(opt.label)
+          .aria_selected(selected)
           .w_full()
           .px(px(10.0))
           .py(px(8.0))
           .rounded_md()
           .border_2()
-          .border_color(if focused { rgb(0x88b4e8) } else { rgba(0) })
-          .bg(rgb(base))
-          .hover(move |s| s.bg(rgb(hover)))
+          .border_color(if focused { rgb(p.accent) } else { rgba(0) })
+          .bg(base)
+          .hover(move |s| s.bg(hover))
           .cursor_pointer()
           .flex()
           .flex_col()
@@ -2332,12 +2968,12 @@ impl Viewer {
                   .flex_none()
                   .rounded_full()
                   .border_2()
-                  .border_color(rgb(if selected { 0xe6e6e6 } else { 0x9aa0aa }))
+                  .border_color(rgb(if selected { p.text } else { p.muted }))
                   .flex()
                   .items_center()
                   .justify_center()
                   .when(selected, |d| {
-                    d.child(div().size(px(6.0)).rounded_full().bg(rgb(0xe6e6e6)))
+                    d.child(div().size(px(6.0)).rounded_full().bg(rgb(p.text)))
                   }),
               )
               .child(opt.label),
@@ -2346,7 +2982,7 @@ impl Viewer {
             div()
               .pl(px(22.0))
               .text_xs()
-              .text_color(rgb(if selected { 0xd0d6e0 } else { 0x9aa0aa }))
+              .text_color(rgb(if selected { p.text } else { p.muted }))
               .child(opt.description),
           )
           .on_click(cx.listener(move |this, _, window, cx| {
@@ -2357,71 +2993,92 @@ impl Viewer {
     }
     let panel_bounds = self.settings_panel.clone();
     let item_bounds = self.settings_items.clone();
-    let win_w = f32::from(window.viewport_size().width);
-    let panel_w = if win_w > 0.0 && win_w < 600.0 {
-      (win_w - 280.0).clamp(200.0, 320.0)
-    } else {
-      320.0
-    };
     div()
       .id("settings-panel")
       .relative()
-      .w(px(panel_w))
+      .w(self.panel_width(window))
       .flex_none()
       .h_full()
-      .overflow_y_scroll()
-      .border_l_1()
-      .border_color(rgb(0x30343c))
-      .px(px(10.0))
-      .py(px(6.0))
-      .flex()
-      .flex_col()
-      .gap_3()
       .child(bounds_probe(panel_bounds))
       .child(
         div()
-          .text_xs()
-          .font_weight(gpui::FontWeight::SEMIBOLD)
-          .text_color(rgb(0x9aa0aa))
-          .child("Settings"),
-      )
-      .child(
-        div()
+          .id("settings-scroll")
+          .size_full()
+          .overflow_y_scroll()
+          .border_l_1()
+          .border_color(rgb(p.line))
+          .px(px(10.0))
+          .py(px(6.0))
           .flex()
           .flex_col()
-          .gap(px(6.0))
-          .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Pen pressure"))
+          .gap_3()
+          .child(
+            div()
+              .font_weight(gpui::FontWeight::SEMIBOLD)
+              .text_size(px(16.))
+              .child("Settings"),
+          )
+          .child(self.appearance_controls(cx))
           .child(
             div()
               .flex()
               .flex_col()
               .gap(px(6.0))
-              .on_children_prepainted(move |b, _, _| *item_bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
-              .children(options),
+              .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Pen pressure"))
+              .child(
+                div()
+                  .flex()
+                  .flex_col()
+                  .gap(px(6.0))
+                  .on_children_prepainted(move |b, _, _| {
+                    *item_bounds.borrow_mut() = names.iter().cloned().zip(b).collect()
+                  })
+                  .children(options),
+              ),
           ),
       )
   }
 
-  fn sync_panel(&self) -> impl IntoElement {
-    let rows = self.sync.as_ref().map(sync_panel::rows).unwrap_or_default();
+  fn sync_panel(&self, window: &Window) -> impl IntoElement {
+    let p = self.palette();
+    let rows = self.sync.as_ref().map(SyncStatus::lines).unwrap_or_default();
     let summary = self.sync.as_ref().map_or_else(
       || "This notebook is imported from OneNote and is not synced.".to_string(),
       |s| s.summary(),
     );
     div()
       .id("sync-panel")
-      .w(px(320.0))
+      .w(self.panel_width(window))
       .flex_none()
       .h_full()
       .overflow_y_scroll()
       .border_l_1()
-      .border_color(rgb(0x30343c))
+      .border_color(rgb(p.line))
       .p_2()
       .flex()
       .flex_col()
       .gap_1()
+      .child(
+        div()
+          .text_size(px(16.))
+          .font_weight(gpui::FontWeight::SEMIBOLD)
+          .child("Sync"),
+      )
       .child(div().pb_1().child(summary))
-      .children(rows.into_iter().map(|r| div().text_color(rgb(r.color)).child(r.text)))
+      .child(
+        div()
+          .text_color(rgb(p.muted))
+          .child(self.paused.clone().unwrap_or_else(|| self.status())),
+      )
+      .children(rows.into_iter().map(|r| {
+        div()
+          .text_color(rgb(match r.level {
+            oxnote_store::Level::Problem => p.warning,
+            oxnote_store::Level::Ok => p.muted,
+            oxnote_store::Level::Info => p.text,
+          }))
+          .child(r.text)
+      }))
   }
 
   /// Reads what other devices wrote into the notebook folder (a sync client delivers their logs), every 2 s while
@@ -2437,6 +3094,8 @@ impl Viewer {
       loop {
         cx.background_executor().timer(pause).await;
         let busy = comparing.as_ref().is_some_and(|t| !t.is_ready());
+        #[cfg(gui_test)]
+        let waited = pause;
         pause = LOOK;
         let check = this.update(cx, |this, cx| {
           if this.watch != id {
@@ -2448,28 +3107,26 @@ impl Viewer {
           }
           // a gesture in progress finishes first, but who writes without a pause must not put the look off for long
           if this.inking || !this.commands.is_empty() {
-            if took < QUICK_LOOK || looked.elapsed() >= LOOK_AT_LATEST {
+            if took < quick_look() || looked.elapsed() >= LOOK_AT_LATEST {
               pause = LOOK / 10;
+            }
+            #[cfg(gui_test)]
+            {
+              this.looks.0 += 1;
             }
             return Some(None);
           }
           looked = Instant::now();
-          let refreshed = doc.editor.refresh();
+          let (changed, unread) = this.look_at_folder(cx);
           took = looked.elapsed();
-          let changed = matches!(refreshed, Ok(n) if n > 0);
-          let failed = refreshed.is_err();
+          #[cfg(gui_test)]
+          if changed {
+            this.looks.1 = waited;
+          }
+          let doc = this.doc.as_mut()?;
           let writable = doc.editor.store().map(|s| s.writable());
           let check = doc.editor.store().filter(|_| !busy).and_then(Store::prepare_check);
-          match refreshed {
-            Ok(0) => {}
-            Ok(n) => {
-              this.status = format!("{n} changes from other devices");
-              this.rebuild_tree();
-              this.apply_delta(cx);
-            }
-            Err(e) => this.status = e.to_string(),
-          }
-          if sync_panel::needs_update(this.sync.as_ref(), writable, changed, failed, this.sync_open) {
+          if sync_panel::needs_update(this.sync.as_ref(), writable, changed, unread, this.sync_open) {
             this.update_sync();
             cx.notify();
           }
@@ -2505,34 +3162,146 @@ impl Viewer {
     .detach();
   }
 
-  /// The tree after other devices added, renamed or removed pages; the selected page stays selected.
-  fn rebuild_tree(&mut self) {
-    let Some(doc) = &mut self.doc else { return };
-    doc.index = doc.editor.index();
-    doc.rows = tree::rows(&doc.index);
-    self.selected = self.selected.filter(|id| doc.index.page(*id).is_some());
+  /// Reads what others wrote and stores what waits. Whether something came, and whether it failed.
+  fn look_at_folder(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
+    let Some(doc) = &mut self.doc else {
+      return (false, false);
+    };
+    let kept = doc.editor.has_pending_input();
+    let refreshed = doc.editor.refresh();
+    let waits = doc.editor.has_pending_input();
+    let dropped = self.tell_dropped();
+    // an error does not tell whether reading or writing failed
+    let concerns_work = waits || kept && !dropped;
+    let done = (matches!(refreshed, Ok(n) if n > 0), refreshed.is_err());
+    if self.waiting.is_some() || self.close_error.is_some() {
+      self.look_what_waits();
+      cx.notify();
+    }
+    match refreshed {
+      Ok(n) => {
+        self.refreshed(None);
+        if n > 0 {
+          self.rebuild_tree(cx);
+          self.apply_delta(cx);
+        }
+      }
+      Err(e) if failed(&e) == Failed::Paused => self.refreshed(None),
+      Err(e) if concerns_work => {
+        self.refreshed(None);
+        self.edit_failed(&e, None);
+      }
+      Err(e) => self.refreshed(Some(e.to_string())),
+    }
+    done
   }
 
-  fn save_doc(&mut self) -> EditResult {
-    if let Some(doc) = &mut self.doc {
-      doc.editor.text_blur()?;
+  /// Says what another device deleted the text box or page of before it was stored. No call into the editor fails for it.
+  fn tell_dropped(&mut self) -> bool {
+    let Some(doc) = &mut self.doc else { return false };
+    let Dropped { texts, strokes } = doc.editor.take_dropped();
+    let message = match (texts, strokes) {
+      (0, 0) => return false,
+      (_, 0) => "Your last text was not saved: its text box or page was deleted on another device.",
+      (0, 1) => "Your last stroke was not saved: its page was deleted on another device.",
+      (0, _) => "Your last strokes were not saved: their page was deleted on another device.",
+      _ => "Your last text and strokes were not saved: what they were on was deleted on another device.",
+    };
+    eprintln!("{message}");
+    self.lose(message.into());
+    true
+  }
+
+  fn refreshed(&mut self, error: Option<String>) {
+    if self.refresh_error != error
+      && let Some(e) = &error
+    {
+      self.fail(e.clone());
     }
+    self.refresh_error = error;
+  }
+
+  /// The tree after other devices added, renamed or removed pages. The open page stays open, also while the log that has
+  /// it is away; if it was deleted, the first one follows, or an empty canvas.
+  fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
+    let Some(doc) = &mut self.doc else { return };
+    doc.index = doc.editor.index();
+    doc.tree.rebuild(&doc.index);
+    let page = doc.editor.page_id();
+    if page.is_some() {
+      self.selected = page;
+      doc.title_for(page);
+    } else if let Some(first) = tree::pages(&doc.index).first().copied() {
+      self.select(Some(first), cx);
+    } else {
+      self.selected = None;
+      doc.title_for(None);
+      if !self.blank {
+        self.clear_canvas();
+      }
+    }
+  }
+
+  fn save_doc(&mut self) -> Result<(), String> {
+    let saved = self.save_edits();
+    self.tell_dropped();
+    if !self.reading.is_empty() {
+      let names: Vec<_> = self.reading.iter().map(|(_, names)| names.as_str()).collect();
+      let reading = format!("Still being read: {}.", names.join(", "));
+      return Err(match saved {
+        Ok(()) => reading,
+        Err(e) => format!("{e} {reading}"),
+      });
+    }
+    saved?;
     self.close_error = None;
     Ok(())
   }
 
-  fn close_doc(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+  fn save_edits(&mut self) -> Result<(), String> {
+    if let Some(doc) = &mut self.doc {
+      if let Err(e) = doc.editor.text_blur() {
+        return Err(format!("Text not saved. {e}."));
+      }
+      if doc.editor.has_pending_input() {
+        let why = sync_panel::edit_refusal(doc.editor.store());
+        let why = why.or(self.waiting.as_ref().map(|(cause, _)| format!("{cause}.")));
+        let why = why.unwrap_or_else(|| EditorError::NotStored.to_string());
+        return Err(format!("Changes not saved. {why}"));
+      }
+    }
+    Ok(())
+  }
+
+  /// Everything of the open notebook is saved, or it stays open and the user may give that up ([`Viewer::give_up`]).
+  fn close_doc(&mut self, closing: Closing, cx: &mut Context<Self>) -> Result<(), String> {
+    let losses = self.losses;
     // input still queued and a stroke in progress belong to the page they were made on
     self.drain_pen(cx);
     self.cancel_text_touch();
     self.text_selecting = false;
     self.pointer_up(cx);
     self.flush_commands(None, None, cx);
-    if let Err(e) = self.save_doc() {
-      let message = format!("Text not saved. Notebook kept open. Fix the write error and try again. {e}");
+    let mut saved = self.save_doc();
+    if saved.is_err() {
+      // it may be possible again since the last look
+      self.look_at_folder(cx);
+      saved = self.save_doc();
+    }
+    // what was made last is lost: said before the window is gone, the next try closes
+    if saved.is_ok() && self.losses != losses {
+      saved = Err("The last changes could not be saved.".into());
+    }
+    if let Err(e) = saved {
+      // the editor shows the stroke that ended here; the pen may still be down
+      if let Some(pen) = self.host.pen_input() {
+        pen.forget_stroke();
+      }
+      let message = format!("{e} Notebook kept open.");
       eprintln!("{message}");
-      self.status = "Notebook kept open".into();
-      self.close_error = Some(message.clone());
+      self.closing = Some(closing);
+      self.at_stake = Some(self.made_by_now());
+      self.close_error = Some(message.clone().into());
       cx.notify();
       return Err(message);
     }
@@ -2540,13 +3309,41 @@ impl Viewer {
   }
 
   /// Lets go of the open notebook, which finishes its writes in the background; false if it has to stay open.
-  fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
-    if let Err(message) = self.close_doc(cx) {
+  fn close_for_open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+    if let Err(message) = self.close_doc(Closing::Open(path), cx) {
       if let Some(a) = &mut self.automation {
         a.opened(crate::automation::protocol::Response::err(message));
       }
       return false;
     }
+    self.release_doc(cx);
+    true
+  }
+
+  fn made_by_now(&self) -> Made {
+    (self.made, self.doc.as_ref().map_or(0, |d| d.editor.text_edits()))
+  }
+
+  /// The user closes the notebook all the same, and what they were asked about is lost. If they made more since then, or
+  /// that is saved by now, this is one more try to close: it loses nothing without asking.
+  fn give_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(closing) = self.closing.take() else { return };
+    if decide_give_up(&mut ViewerGiveUp { viewer: self, cx }) {
+      self.close_error = None;
+      self.release_doc(cx);
+    }
+    match closing {
+      Closing::Window => {
+        self.try_shutdown(window, cx);
+      }
+      Closing::Open(path) => self.open(path, cx),
+    }
+    cx.notify();
+  }
+
+  fn release_doc(&mut self, cx: &mut Context<Self>) {
+    self.waits_no_more();
+    self.reading.clear();
     self.draining.retain(|task| !task.is_ready());
     if let Some(mut doc) = self.doc.take() {
       self.draining.push(cx.background_executor().spawn(async move {
@@ -2554,8 +3351,8 @@ impl Viewer {
         drop(doc);
       }));
       self.clear_canvas();
+      self.watch += 1;
     }
-    true
   }
 
   /// Whether the empty canvas says that a page is coming.
@@ -2564,8 +3361,7 @@ impl Viewer {
     self.blank && (open || self.loading.path().is_some())
   }
 
-  /// The notebook on the canvas is not open any more: its page, PDF tiles and images are freed, and what is still being
-  /// prepared, rendered or decoded for it is dropped.
+  /// The notebook closed or lost its last page. Release the canvas data and discard pending work.
   fn clear_canvas(&mut self) {
     self.blank = true;
     self.cancel_text_touch();
@@ -2584,7 +3380,6 @@ impl Viewer {
       canvas.clear_notebook();
       canvas.set_wet(device, queue, &[]);
     });
-    self.watch += 1;
     self.still = None;
     self.pdf_tiles = PdfTiles::default();
     self.image_worker = ImageWorker::default();
@@ -2632,7 +3427,7 @@ impl Viewer {
                 }
               }
               Err(e) => {
-                this.status = format!("writing the snapshot cache: {e}");
+                this.fail(format!("writing the snapshot cache: {e}"));
                 this.flush_backoff.failed(Instant::now());
               }
             }
@@ -2745,7 +3540,7 @@ impl Viewer {
         _ => ranges.push((d, i..i + 1)),
       }
     }
-    self.run_editor_no_delta(|e| {
+    let result = self.with_editor(|e| {
       e.clear_selection();
       for (d, r) in ranges {
         e.delete_pdf_pages(d, r)?;
@@ -2756,6 +3551,10 @@ impl Viewer {
       e.select(rest);
       e.delete_selection()
     });
+    if let Some(result) = result {
+      self.made += 1;
+      self.edit_ended(result, Some("Not deleted"));
+    }
     true
   }
 
@@ -2766,10 +3565,11 @@ impl Viewer {
       return;
     }
     let Some((document, _)) = self.split_selection().0.first().copied() else {
-      self.status = "select a PDF page (Lasso) to replace its PDF".into();
+      self.feedback("Select a PDF page with Lasso to replace its PDF.".into());
       cx.notify();
       return;
     };
+    let watch = self.watch;
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: true,
       directories: false,
@@ -2779,62 +3579,166 @@ impl Viewer {
     cx.spawn(async move |this, cx| {
       let Ok(Ok(Some(mut paths))) = paths.await else { return };
       let Some(path) = paths.pop() else { return };
-      let bytes = cx
-        .background_executor()
-        .spawn(async move { std::fs::read(&path) })
-        .await;
-      let _ = this.update(cx, |this, cx| match bytes {
-        Ok(bytes) => this.replace_pdf(document, bytes, cx),
-        Err(e) => {
-          this.status = e.to_string();
-          cx.notify();
+      let _ = this.update(cx, |this, cx| this.replace_pdf_by(document, path, watch, cx));
+    })
+    .detach();
+  }
+
+  /// `watch`: the notebook the document is in, also if a copy of it is open by now. The page may be another one: the
+  /// document stays where it is.
+  fn replace_pdf_by(&mut self, document: DocumentId, path: PathBuf, watch: u64, cx: &mut Context<Self>) {
+    // chosen in the dialog for a notebook that is closed by now: nothing here waits for it
+    let reading = (self.watch == watch).then(|| self.reads(file_name(&path)));
+    let read = cx.background_executor().spawn(async move {
+      let bytes = std::fs::read(&path);
+      (path, bytes)
+    });
+    cx.spawn(async move |this, cx| {
+      let (path, bytes) = read.await;
+      let _ = this.update(cx, |this, cx| {
+        this.reading.retain(|(id, _)| Some(*id) != reading);
+        match bytes {
+          _ if this.watch != watch => {
+            let name = file_name(&path);
+            this.lose(format!(
+              "PDF not replaced by {name}: its notebook was closed before the file was read"
+            ));
+          }
+          Ok(bytes) => this.replace_pdf(document, bytes, cx),
+          Err(e) => this.fail(format!("{}: {e}", path.display())),
         }
+        this.look_what_waits();
+        cx.notify();
       });
     })
     .detach();
   }
 
   fn replace_pdf(&mut self, document: DocumentId, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    const UNDONE: &str = "PDF not replaced";
     self.flush_commands(None, None, cx);
     let Some(doc) = &self.doc else { return };
     // the plan reads both PDFs' text; fine for lecture-sized files on the UI thread, a worker later for huge ones
     let plan = match doc.editor.replace_pdf_plan(document, bytes) {
       Ok(plan) => plan,
       Err(e) => {
-        self.status = e.to_string();
+        self.edit_failed(&e, Some(UNDONE));
         cx.notify();
         return;
       }
     };
     let (same, changed, new, removed) = plan.plan.counts();
-    self.edit(cx, |e| e.apply_replace(&plan, true));
-    self.status = format!("PDF replaced: {same} unchanged, {changed} changed, {new} new, {removed} hidden pages");
+    if self.command(cx, UNDONE, |e| e.apply_replace(&plan, true)) {
+      self.feedback(format!(
+        "PDF replaced: {same} unchanged, {changed} changed, {new} new, {removed} hidden pages"
+      ));
+    }
   }
 
   fn tool_button(
-    &self,
+    s: &chrome::DockState,
     id: &'static str,
     label: &'static str,
     tool: Option<Tool>,
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
-    toggle(id, label, self.shown_tool() == tool).on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
+    Palette::new(s.light)
+      .toggle(
+        id,
+        if tool == Some(Tool::Eraser) && s.shown != s.tool {
+          if label.is_empty() { "*" } else { "Temp" }
+        } else {
+          label
+        },
+        s.shown == tool,
+      )
+      .aria_label(if tool == Some(Tool::Eraser) && s.shown != s.tool {
+        "Temporary eraser"
+      } else {
+        id.trim_start_matches("t-")
+      })
+      .when(tool == Some(Tool::Eraser), |d| {
+        d.w(px(if label.is_empty() { 44. } else { 84. }))
+      })
+      .when(s.place != Dock::Top, |d| d.w(px(92.)))
+      .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
-  /// Colour and width of the selected writing tool. The row keeps its place while another tool is selected: the canvas
-  /// would jump with every tool change.
-  fn pen_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+  fn commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let p = self.palette();
+    div()
+      .on_children_prepainted({
+        let toolbar = self.toolbar.clone();
+        move |bounds, _, _| *toolbar.borrow_mut() = bounds
+      })
+      .id("commands")
+      .flex()
+      .flex_none()
+      .items_center()
+      .flex_wrap()
+      .min_w_0()
+      .child(
+        p.button("open-file", "Open file")
+          .on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
+      )
+      .child(
+        p.button("open-folder", "Open folder")
+          .on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
+      )
+      .child(
+        p.button("fit", "Fit width")
+          .on_click(cx.listener(|this, _, window, cx| {
+            this.fit_width(window);
+            cx.notify();
+          })),
+      )
+      .when_some(self.host.pen_input(), |d, pen| {
+        let draws = pen.router.borrow().touch_draws();
+        d.child(
+          p.toggle("touch", if draws { "Touch: draw" } else { "Touch: pan" }, draws)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
+        )
+      })
+      .child(
+        p.button("insert", "Insert...")
+          .on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
+      )
+      .child(
+        p.button("replace-pdf", "Replace PDF...")
+          .on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
+      )
+      .child(
+        p.button("undo", "Undo")
+          .on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
+      )
+      .child(
+        p.button("redo", "Redo")
+          .on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
+      )
+  }
+  /// Reserve the same space for every tool, even when it has no presets.
+  fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let (p, width) = (Palette::new(s.light), s.width);
+    let side = s.place != Dock::Top;
+    let compact = !side && width < 610.;
     let mut names = Vec::new();
     let mut items = Vec::new();
-    if let Some(tool) = self.tool.and_then(Tool::ink) {
-      let (presets, chosen) = (Presets::of(tool), *self.settings.tool(tool));
+    if let Some((tool, chosen)) = s.pen {
+      let presets = Presets::of(tool);
       for (i, color) in presets.colors.iter().copied().enumerate() {
         names.push(format!("color:{}", color.name));
         let c = color.color;
-        let ring = if chosen.color == color { 0xe6e6e6 } else { 0x1e2127 };
+        let ring = if chosen.color == color { p.accent } else { p.panel };
         items.push(
           div()
             .id(("color", i))
+            .tab_index(12)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .role(gpui::Role::Button)
+            .aria_label(color.name)
+            .aria_selected(chosen.color == color)
+            .flex_none()
+            .focus_visible(move |s| s.bg(rgb(p.accent)))
             .p(px(2.0))
             .border_2()
             .border_color(rgb(ring))
@@ -2853,41 +3757,151 @@ impl Viewer {
         );
       }
       for (i, width) in presets.widths_mm.iter().copied().enumerate() {
+        let [base, hover] = p.fills(chosen.width_mm == width);
         names.push(format!("width:{width}"));
         items.push(
           div()
             .id(("width", i))
-            .when(i == 0, |d| d.ml_3())
+            .tab_index(13)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .role(gpui::Role::Button)
+            .aria_label(format!("{width} mm"))
+            .aria_selected(chosen.width_mm == width)
+            .flex_none()
+            .border_2()
+            .border_color(rgba(0))
+            .focus_visible(move |s| s.border_color(rgb(p.accent)))
             .size(px(26.0))
             .flex()
             .items_center()
             .justify_center()
             .rounded_md()
             .cursor_pointer()
-            .map(|d| highlight(d, chosen.width_mm == width, 0x1e2127))
-            .child(
-              div()
-                .size(px(16.0 * presets.dot(width)))
-                .rounded_full()
-                .bg(rgb(0xe6e6e6)),
-            )
+            .bg(base)
+            .hover(move |s| s.bg(hover))
+            .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
             .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)))
             .into_any_element(),
         );
       }
+      items.push(
+        div()
+          .flex_none()
+          .w(px(62.))
+          .flex()
+          .flex_col()
+          .items_center()
+          .text_size(px(11.))
+          .child(
+            div()
+              .h(px(chrome::SAMPLE_HEIGHT))
+              .flex()
+              .items_center()
+              .child(p.stroke_sample(chosen.color.color, chosen.width_mm)),
+          )
+          .child(format!("{} mm", chosen.width_mm))
+          .into_any_element(),
+      );
     }
     let bounds = self.pen_row.clone();
     div()
-      .h(px(36.0))
+      .id("dock")
       .flex()
       .flex_none()
       .items_center()
-      .gap_1()
-      .px_2()
-      .border_b_1()
-      .border_color(rgb(0x30343c))
-      .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
-      .children(items)
+      .gap(px(2.))
+      .border_color(rgb(p.line))
+      .map(|d| {
+        if side {
+          d.flex_col()
+            .w(px(s.thickness()))
+            .h_full()
+            .py_1()
+            .overflow_y_scroll()
+            .border_x_1()
+        } else {
+          d.h(px(s.thickness()))
+            .w_full()
+            .px_2()
+            .overflow_x_scroll()
+            .border_b_1()
+            .when(width < 1050., |d| d.flex_col().items_start().justify_center())
+        }
+      })
+      .child(
+        div()
+          .flex()
+          .flex_none()
+          .gap(px(2.))
+          .when(side, |d| d.flex_col())
+          .child(Self::tool_button(
+            s,
+            "t-hand",
+            if compact { "" } else { "Hand" },
+            None,
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-pen",
+            if compact { "" } else { "Pen" },
+            Some(Tool::Pen),
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-pencil",
+            if compact { "" } else { "Pencil" },
+            Some(Tool::Pencil),
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-marker",
+            if compact { "" } else { "Marker" },
+            Some(Tool::Highlighter),
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-eraser",
+            if compact { "" } else { "Eraser" },
+            Some(Tool::Eraser),
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-lasso",
+            if compact { "" } else { "Lasso" },
+            Some(Tool::Lasso),
+            cx,
+          ))
+          .child(Self::tool_button(
+            s,
+            "t-text",
+            if compact { "" } else { "Text" },
+            Some(Tool::Text),
+            cx,
+          )),
+      )
+      .child(
+        div()
+          .flex()
+          .flex_none()
+          .items_center()
+          .gap(px(if width < 490. && !side { 1. } else { 4. }))
+          .map(|d| {
+            if side {
+              d.flex_col().mt_2()
+            } else if width < 1050. {
+              d.h(px(32.))
+            } else {
+              d.ml_3()
+            }
+          })
+          .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
+          .children(items),
+      )
   }
 
   fn bench_step(&mut self, t0: Instant, rendered: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2947,7 +3961,7 @@ impl Viewer {
   }
 
   fn try_shutdown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-    if self.close_doc(cx).is_err() {
+    if self.close_doc(Closing::Window, cx).is_err() {
       return false;
     }
     self.shutdown(window, cx);
@@ -2972,7 +3986,7 @@ impl Viewer {
   /// Starts a frame trace beside the settings, or ends it (Ctrl+Shift+T).
   fn toggle_trace(&mut self, cx: &mut Context<Self>) {
     self.trace_writers.retain(|h| !h.is_finished());
-    self.trace_note = Some(match trace::stop() {
+    let note = match trace::stop() {
       Some((path, writer)) => {
         self.trace_writers.push(writer);
         format!("Frame trace saved: {}", path.display())
@@ -2986,74 +4000,167 @@ impl Viewer {
           Err(e) => format!("No frame trace: {}: {e}", path.display()),
         }
       }
-    });
+    };
+    self.trace_note = Some(note.into());
     self.redraw = true;
     cx.notify();
   }
 
-  fn rows(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+  fn tree_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    let Some(Doc { tree, .. }) = &mut self.doc else {
+      return false;
+    };
+    let Some(&i) = tree.visible.get(tree.cursor) else {
+      return false;
+    };
+    let row = &tree.rows[i];
+    let kind = row.kind;
+    let last = tree.visible.len() - 1;
+    let branch = tree.rows.get(i + 1).is_some_and(|next| next.depth > row.depth);
+    let open = !tree.collapsed.contains(&kind);
+    match key {
+      "up" => tree.cursor = tree.cursor.saturating_sub(1),
+      "down" => tree.cursor = (tree.cursor + 1).min(last),
+      "home" => tree.cursor = 0,
+      "end" => tree.cursor = last,
+      "left" if branch && open => tree.disclose(kind),
+      "left" => {
+        if let Some(parent) = tree.visible[..tree.cursor]
+          .iter()
+          .rposition(|j| tree.rows[*j].depth < row.depth)
+        {
+          tree.cursor = parent;
+        }
+      }
+      "right" if branch && !open => tree.disclose(kind),
+      "right" if branch => tree.cursor += 1,
+      "enter" | "space" => {
+        if let RowKind::Page(id) = kind {
+          // the page is open: Space pans it
+          if key == "space" && self.selected == Some(id) {
+            return false;
+          }
+          self.select(Some(id), cx);
+          return true;
+        } else if branch {
+          tree.disclose(kind);
+        }
+      }
+      _ => return false,
+    }
+    self
+      .tree_scroll
+      .scroll_to_item(tree.cursor, gpui::ScrollStrategy::Nearest);
+    // also where the cursor stays and only scrolls into view
+    self.tree_pane.notify(cx);
+    cx.notify();
+    true
+  }
+
+  fn rows(&mut self, range: std::ops::Range<usize>, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
     let Some(doc) = &self.doc else { return Vec::new() };
     let rows: Vec<_> = range
-      .filter_map(|i| Some(self.row(i, doc.rows.get(i)?, cx).into_any_element()))
+      .filter_map(|i| {
+        Some(
+          self
+            .row(
+              *doc.tree.visible.get(i)?,
+              &doc.tree,
+              i == doc.tree.cursor && self.tree_focus.is_focused(window),
+              cx,
+            )
+            .into_any_element(),
+        )
+      })
       .collect();
     self.tree_rows_built += rows.len() as u64;
     rows
   }
 
-  fn row(&self, i: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
-    let selected = matches!(&row.kind, RowKind::Page(id) if Some(*id) == self.selected);
-    let base = div()
-      .id(i)
-      .w_full()
-      .pl(px(8.0 + 14.0 * row.depth as f32))
-      .pr_2()
-      .py(px(3.0))
-      .whitespace_nowrap()
-      .overflow_hidden()
-      .text_ellipsis()
-      .child(row.label.clone());
-    match &row.kind {
-      RowKind::Group => base.text_color(rgb(0x9aa0aa)),
-      RowKind::Section => base.font_weight(gpui::FontWeight::SEMIBOLD),
-      RowKind::Page(id) => {
-        let id = *id;
-        base
-          .cursor_pointer()
-          .when(selected, |d| d.bg(rgb(0x3d5a80)))
-          .when(!selected, |d| d.hover(|s| s.bg(rgb(0x2e3440))))
-          .on_click(cx.listener(move |this, _, _, cx| this.select(Some(id), cx)))
+  fn row(&self, i: usize, tree: &Tree, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    let p = self.palette();
+    let row = &tree.rows[i];
+    let kind = row.kind;
+    let selected = matches!(kind, RowKind::Page(id) if Some(id) == self.selected);
+    let branch = tree.rows.get(i + 1).is_some_and(|next| next.depth > row.depth);
+    let expanded = !tree.collapsed.contains(&kind);
+    let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+      if let Some(doc) = &mut this.doc {
+        doc.tree.disclose(kind);
+        cx.notify();
       }
-    }
-  }
-}
-
-fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-  toggle(id, label, false)
-}
-
-fn toggle(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-  highlight(div().id(id), selected, 0x3a3f4b)
-    .flex_none()
-    .whitespace_nowrap()
-    .px_2()
-    .py_1()
-    .rounded_md()
-    .cursor_pointer()
-    .child(label)
-}
-
-/// Background of a control. The hover style wins over the base style, and after a tap the pointer still rests on the
-/// control, so a selected one needs a hover colour that still shows the selection.
-fn highlight(d: gpui::Stateful<gpui::Div>, selected: bool, idle: u32) -> gpui::Stateful<gpui::Div> {
-  let [base, hover] = highlight_colors(selected, idle);
-  d.bg(rgb(base)).hover(move |s| s.bg(rgb(hover)))
-}
-
-fn highlight_colors(selected: bool, idle: u32) -> [u32; 2] {
-  if selected {
-    [0x3d5a80, 0x4a6c98]
-  } else {
-    [idle, 0x50586a]
+    };
+    div()
+      .id(("row", i))
+      .w_full()
+      .h(px(32.))
+      .flex()
+      .items_center()
+      .pl(px(4. + 14. * row.depth.min(8) as f32))
+      .pr_1()
+      .rounded(px(5.))
+      .when(selected, |d| {
+        d.bg(rgb(p.selected))
+          .text_color(rgb(p.accent))
+          .font_weight(gpui::FontWeight::SEMIBOLD)
+      })
+      .when(!selected, |d| d.hover(move |s| s.bg(rgb(p.hover))))
+      .when(!matches!(kind, RowKind::Page(_)), |d| {
+        d.font_weight(gpui::FontWeight::BOLD)
+      })
+      .child(
+        div()
+          .id(("expand", i))
+          .flex_none()
+          .w(px(26.))
+          .h_full()
+          .flex()
+          .justify_center()
+          .items_center()
+          .when(branch, |d| {
+            d.role(gpui::Role::Button)
+              .aria_expanded(expanded)
+              .aria_label(format!("Toggle {}", row.label))
+              .focus_visible(move |s| s.bg(rgb(p.selected)))
+              .cursor_pointer()
+              .text_color(rgb(p.muted))
+              .child(if expanded { "⌄" } else { "›" })
+              .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+          }),
+      )
+      .child(
+        div()
+          .id(("label", i))
+          .flex_1()
+          .min_w_0()
+          .truncate()
+          .line_height(px(28.))
+          .border_2()
+          .border_color(if focused { rgb(p.accent) } else { rgba(0) })
+          .rounded(px(4.))
+          .focus_visible(move |s| s.border_color(rgb(p.accent)))
+          .aria_label(row.label.clone())
+          .child(row.label.clone())
+          .when(branch || matches!(kind, RowKind::Page(_)), |d| {
+            d.role(gpui::Role::TreeItem)
+              .aria_selected(selected)
+              .cursor_pointer()
+              .on_click(cx.listener(move |this, _, window, cx| {
+                if let RowKind::Page(id) = kind {
+                  if let Some(doc) = &mut this.doc {
+                    doc.tree.go_to(kind);
+                  }
+                  this.select(Some(id), cx);
+                  // the arrows go on from here, unless a text that could not be saved kept its box open
+                  if !this.editing_text() {
+                    window.focus(&this.tree_focus, cx);
+                  }
+                } else {
+                  toggle(this, cx)
+                }
+              }))
+          }),
+      )
   }
 }
 
@@ -3081,46 +4188,67 @@ fn bounds_probe(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
 impl Render for Viewer {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     trace::gpui_begins();
+    #[cfg(gui_test)]
+    self.caption_told.clear();
     self.host.hover().begins(Some(Instant::now()));
     // Non-window close paths (PenEvent::Down/Contact/View, toggle_sync, show_paused) unmount the panel: recover focus.
-    if std::mem::take(&mut self.focus_canvas) || (!self.settings_open && self.focused_pressure_index(window).is_some())
+    if (std::mem::take(&mut self.focus_canvas) && !self.focus.is_focused(window))
+      || (!self.settings_open && self.focused_pressure_index(window).is_some())
     {
       window.focus(&self.focus, cx);
     }
+    let width = f32::from(window.viewport_size().width);
+    self.narrow = width < 820.;
+    self.settle(window, cx);
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
-    let rows = self.doc.as_ref().map_or(0, |d| d.rows.len());
-    let info = format!(
-      "{} | {} | zoom {:.0}%{}",
-      self.status,
-      self.host.name(),
-      self.view.zoom * 100.0,
-      self
-        .last_switch_ms
-        .map(|ms| format!(" | page switch {ms:.1} ms"))
-        .unwrap_or_default()
-    );
+    let p = self.palette();
+    let compact = width < 1140.;
+    let dock = self.settings_file.appearance.dock;
+    let nav = self.around.nav;
     let paint_entity = entity.clone();
+    // a pen stroke draws a frame per sample, in which none of these changes
+    let title_bar = self.title_bar.show(self.title_state(nav, compact, window), window);
+    let tree_pane = nav.then(|| self.tree_pane.show(self.tree_state(width, window), window));
+    let mut place = |at| (dock == at).then(|| self.dock.show(self.dock_state(width), window));
+    let (top, left, right) = (place(Dock::Top), place(Dock::Left), place(Dock::Right));
     div()
       .track_focus(&self.focus)
       .size_full()
       .flex()
       .flex_col()
-      .bg(rgb(0x1e2127))
-      .text_color(rgb(0xe6e6e6))
-      .text_sm()
+      .font_family("Noto Sans")
+      .bg(rgb(p.panel))
+      .text_color(rgb(p.text))
+      .text_size(px(13.))
       // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+        this.title_drag.set(false);
+        // fingers that press do not pan
+        this.gestures.clear();
         this.keep_touch_strokes();
-        if this.settings_open {
-          let inside_panel = this.settings_panel.borrow().is_some_and(|b| b.contains(&e.position));
-          let inside_button = this.settings_button.borrow().is_some_and(|b| b.contains(&e.position));
-          if !inside_panel && !inside_button {
+        this.settings_closing = false;
+        // the last two close it themselves
+        let own = [&this.settings_panel, &this.settings_button, &this.nav_button];
+        if this.settings_open && !own.iter().any(|b| b.borrow().is_some_and(|b| b.contains(&e.position))) {
+          let canvas = this.canvas_bounds;
+          if canvas.contains(&e.position) {
+            this.dismiss_for_canvas();
+            cx.notify();
+          } else if (canvas.top()..canvas.bottom()).contains(&e.position.y) {
+            // a side dock moves when Settings closes, and the release has to find the same button
+            this.settings_closing = true;
+          } else {
             this.close_settings(false, window, cx);
           }
         }
       }))
+      .capture_any_mouse_up(cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)))
+      .on_mouse_up_out(
+        MouseButton::Left,
+        cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)),
+      )
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
       .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
         if this.last_modifiers.pressed(e) {
@@ -3142,7 +4270,7 @@ impl Render for Viewer {
         let ctrl = k.modifiers.control || k.modifiers.platform;
         if this.settings_open {
           if k.key == "escape" {
-            this.close_settings(true, window, cx);
+            this.close_panel(window, cx);
             return;
           }
           if let Some(i) = this.focused_pressure_index(window) {
@@ -3177,14 +4305,18 @@ impl Render for Viewer {
                 }
                 cx.notify();
               }
-              (",", true) if !repeat => this.close_settings(true, window, cx),
+              (",", true) if !repeat => this.toggle_settings(false, window, cx),
               _ => {}
             }
             // Do not leak unhandled keys into text_key or canvas shortcuts while focused inside Settings.
             return;
           }
         }
-        if this.text_key(e, window, cx) {
+        if !ctrl && this.tree_focus.is_focused(window) && !this.editing_text() && this.tree_key(&k.key, cx) {
+          return;
+        }
+        let canvas_focused = this.focus.is_focused(window);
+        if canvas_focused && this.text_key(e, window, cx) {
           return;
         }
         if this.settings_button_focus.is_focused(window) && !ctrl && matches!(k.key.as_str(), "enter" | "space") {
@@ -3194,6 +4326,11 @@ impl Render for Viewer {
           return;
         }
         match (k.key.as_str(), ctrl) {
+          ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
+            this.close_panel(window, cx)
+          }
+          ("space", false) if this.tree_focus.is_focused(window) => this.pan_keys(true, this.ctrl, cx),
+          ("space" | "enter", false) if !this.focus.is_focused(window) => {}
           ("escape", false) => this.ignore_pending_text_touch(),
           (",", true) if !repeat => this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx),
           ("tab", false) if !this.editing_text() => {
@@ -3211,7 +4348,9 @@ impl Render for Viewer {
           ("z", true) => this.queue_undo(repeat, cx),
           ("t", true) if k.modifiers.shift => this.toggle_trace(cx),
           ("y", true) => this.queue_redo(repeat, cx),
-          ("delete" | "backspace", false) => this.queue_command(|q| q.push_delete_selection(repeat), cx),
+          ("delete" | "backspace", false) if canvas_focused => {
+            this.queue_command(|q| q.push_delete_selection(repeat), cx)
+          }
           _ => {}
         }
       }))
@@ -3232,153 +4371,24 @@ impl Render for Viewer {
           _ => this.commands.cancel_repeats(KeyGroup::TextEdit),
         }),
       )
-      .child(
-        div()
-          .min_h(px(36.0))
-          .flex()
-          .flex_wrap()
-          .flex_none()
-          .items_center()
-          .gap_1()
-          .px_2()
-          .py(px(4.0))
-          .border_b_1()
-          .border_color(rgb(0x30343c))
-          .on_children_prepainted({
-            let toolbar = self.toolbar.clone();
-            move |bounds, _, _| *toolbar.borrow_mut() = bounds
-          })
-          .child(button("open-file", "Open file").on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))))
-          .child(
-            button("open-folder", "Open folder").on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
-          )
-          .child(button("fit", "Fit width").on_click(cx.listener(|this, _, window, cx| {
-            this.fit_width(window);
-            cx.notify();
-          })))
-          .child(self.tool_button("t-hand", "Hand", None, cx))
-          .child(self.tool_button("t-pen", "Pen", Some(Tool::Pen), cx))
-          .child(self.tool_button("t-pencil", "Pencil", Some(Tool::Pencil), cx))
-          .child(self.tool_button("t-marker", "Marker", Some(Tool::Highlighter), cx))
-          .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
-          .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
-          .child(self.tool_button("t-text", "Text", Some(Tool::Text), cx))
-          .when_some(self.host.pen_input(), |d, pen| {
-            let draws = pen.router.borrow().touch_draws();
-            d.child(
-              toggle("touch", if draws { "Touch: draw" } else { "Touch: pan" }, draws)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
-            )
-          })
-          .child(button("insert", "Insert...").on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))))
-          .child(
-            button("replace-pdf", "Replace PDF...").on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
-          )
-          .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))))
-          .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))))
-          .when(self.doc.is_some(), |d| {
-            let problems = self.sync.as_ref().is_some_and(|s| s.problems() > 0);
-            d.child(
-              div()
-                .id("sync")
-                .flex_none()
-                .whitespace_nowrap()
-                .px_2()
-                .py_1()
-                .map(|d| highlight(d, self.sync_open, 0x3a3f4b))
-                .rounded_md()
-                .cursor_pointer()
-                .when(problems, |b| b.text_color(rgb(0xe5a50a)))
-                .child(sync_panel::label(self.sync.as_ref()))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_sync(cx))),
-            )
-          })
-          .child(
-            div()
-              .flex_1()
-              .min_w_0()
-              .overflow_hidden()
-              .whitespace_nowrap()
-              .text_ellipsis()
-              .child(info),
-          )
-          .child({
-            let gear_bounds = self.settings_button.clone();
-            let gear_focused = self.settings_button_focus.is_focused(window);
-            div()
-              .id("settings")
-              .relative()
-              .track_focus(&self.settings_button_focus)
-              .flex_none()
-              .size(px(28.0))
-              .flex()
-              .items_center()
-              .justify_center()
-              .rounded_md()
-              .border_2()
-              .border_color(if gear_focused { rgb(0x88b4e8) } else { rgba(0) })
-              .cursor_pointer()
-              .map(|d| highlight(d, self.settings_open, 0x3a3f4b))
-              .child(bounds_probe(gear_bounds))
-              .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(0xe6e6e6)))
-              .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)))
-          }),
-      )
-      .child(self.pen_row(cx))
-      .when_some(self.trace_note.clone(), |d, note| {
-        d.child(div().flex_none().bg(rgb(0x2b2f36)).px_2().py_1().child(note))
-      })
-      .when_some(self.close_error.clone(), |d, message| {
-        d.child(div().flex_none().bg(rgb(0x802d2d)).p_2().child(message))
-      })
+      .child(title_bar)
+      .when(cfg!(any(windows, gui_test)), |d| d.child(self.caption_areas(cx)))
+      .when(compact && self.more, |d| d.child(self.commands(cx)))
+      .children(top)
       .child(
         div()
           .flex()
           .flex_1()
           .min_h_0()
-          .child(
-            div()
-              .relative()
-              .w(px(280.0))
-              .flex_none()
-              .h_full()
-              .border_r_1()
-              .border_color(rgb(0x30343c))
-              .py_1()
-              // builds only the rows in view: a frame must not cost more in a larger notebook
-              .child(
-                uniform_list(
-                  "tree",
-                  rows,
-                  cx.processor(|this, range: std::ops::Range<usize>, _, cx| this.rows(range, cx)),
-                )
-                .size_full(),
-              )
-              .when(self.doc.is_none(), |d| {
-                let hint = match self.loading.path() {
-                  Some(path) => format!(
-                    "Loading {}...",
-                    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
-                  ),
-                  None => "Open a .oxnote folder, a .one or .onetoc2 file or a folder of them (Ctrl+O, Ctrl+Shift+O)"
-                    .to_string(),
-                };
-                d.child(
-                  div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(280.0))
-                    .p_3()
-                    .text_color(rgb(0x9aa0aa))
-                    .child(hint),
-                )
-              }),
-          )
+          .children(tree_pane)
+          .children(left)
           .child(
             div()
               .id("canvas")
-              .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.insert_files(paths.paths().to_vec(), cx)))
+              .min_w_0()
+              .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.insert_files(paths.paths().to_vec(), this.place(), cx)
+              }))
               .flex_1()
               .h_full()
               .relative()
@@ -3389,10 +4399,10 @@ impl Render for Viewer {
               }))
               .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                 let at = this.to_canvas(e.position, window);
-                let m = e.modifiers;
-                this.wheel(e.delta, at, m.control || m.platform, m.shift, window, cx);
+                this.wheel(e.delta, Some(e.touch_phase), at, e.modifiers, window, cx);
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                this.gestures.event(Pad::Pinch, e.phase, true, Instant::now());
                 this.drain_pen(cx);
                 if this.inking {
                   return;
@@ -3444,7 +4454,7 @@ impl Render for Viewer {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(0x2b2f36))
+                    .bg(rgb(p.rail))
                     .child(overlay_probe(entity.clone()))
                     .child("Loading..."),
                 )
@@ -3457,14 +4467,25 @@ impl Render for Viewer {
                   .px_2()
                   .py_1()
                   .rounded_md()
-                  .bg(rgb(0x2b2f36))
+                  .bg(rgb(p.rail))
                   .child(overlay_probe(entity))
                   .child(format!("{:.0}%", self.view.zoom * 100.0)),
               ),
           )
-          .when(self.sync_open && self.doc.is_some(), |d| d.child(self.sync_panel()))
+          .children(right)
+          .when(self.around.sync && self.doc.is_some(), |d| {
+            d.child(self.sync_panel(window))
+          })
           .when(self.settings_open, |d| d.child(self.settings_panel(window, cx))),
       )
+      // below the canvas, so that its origin stays
+      .children(self.messages(window, cx))
+      .children(chrome::resize_edges(window))
+      .map(|d| {
+        #[cfg(gui_test)]
+        let d = d.child(self.refreshes.clone().cached(chrome::Refreshes::size()));
+        d
+      })
   }
 }
 
@@ -3481,6 +4502,12 @@ fn unlimited_frames() -> WindowOptions {
 pub fn run(mut opts: Options) {
   let automation_channel = opts.automation.take();
   gpui_platform::application().run(move |cx: &mut App| {
+    if let Err(err) = cx.text_system().add_fonts(vec![
+      std::borrow::Cow::Borrowed(include_bytes!("../../oxnote-canvas/fonts/NotoSans-Regular.ttf")),
+      std::borrow::Cow::Borrowed(include_bytes!("../../oxnote-canvas/fonts/NotoSans-Bold.ttf")),
+    ]) {
+      eprintln!("UI fonts: {err}");
+    }
     let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
     let window = cx
       .open_window(
@@ -3494,13 +4521,31 @@ pub fn run(mut opts: Options) {
               .into_rgba8(),
           )),
           window_bounds: Some(WindowBounds::Windowed(bounds)),
+          titlebar: Some(gpui::TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(11.))),
+          }),
+          app_owns_titlebar_drag: true,
+          window_min_size: Some(size(px(440.), px(320.))),
+          window_decorations: Some(gpui::WindowDecorations::Client),
           ..unlimited_frames()
         },
         |window, cx| {
           cx.new(|cx| {
-            let settings_file = SettingsFile::new(oxnote_store::local::settings_file());
+            let mut settings_file = SettingsFile::new(oxnote_store::local::settings_file());
             let settings = settings_file.load();
             let mut v = Viewer {
+              title_drag: Default::default(),
+              tree_focus: cx.focus_handle().tab_stop(true).tab_index(20),
+              nav_focus: cx.focus_handle().tab_stop(true).tab_index(10),
+              tree_scroll: Default::default(),
+              hide_nav: false,
+              narrow: false,
+              sync_button: Rc::default(),
+              nav_button: Rc::default(),
+              choices: Default::default(),
+              more: false,
               focus: cx.focus_handle().tab_stop(false),
               last_modifiers: ModifierState(Some(gpui::ModifiersChangedEvent {
                 modifiers: window.modifiers(),
@@ -3535,6 +4580,7 @@ pub fn run(mut opts: Options) {
               settings,
               settings_file,
               settings_open: false,
+              settings_closing: false,
               settings_button: Rc::default(),
               settings_panel: Rc::default(),
               settings_items: Rc::default(),
@@ -3548,11 +4594,45 @@ pub fn run(mut opts: Options) {
               ctrl: false,
               router: InputRouter::default(),
               mouse: None,
-              status: "no notebook".into(),
+              notices: Messages::default(),
+              failures: Messages::default(),
+              around: Around {
+                nav: true,
+                ..Default::default()
+              },
+              settle_scheduled: false,
+              layout_commands: Vec::new(),
+              gestures: Gestures::default(),
+              refresh_error: None,
+              losses: 0,
+              #[cfg(gui_test)]
+              looks: Default::default(),
+              waiting: None,
+              closing: None,
+              at_stake: None,
+              made: 0,
+              reading: Vec::new(),
+              summary: "no notebook".into(),
+              paused: None,
+              refused: false,
+              loading_line: SharedString::default(),
               close_error: None,
               trace_note: None,
               trace_writers: Vec::new(),
               tree_rows_built: 0,
+              caption: Default::default(),
+              #[cfg(gui_test)]
+              caption_told: Vec::new(),
+              #[cfg(gui_test)]
+              notch_queries: 0,
+              #[cfg(gui_test)]
+              refreshes: cx.new(|_| chrome::Refreshes(0)),
+              banners: Default::default(),
+              give_up_button: Default::default(),
+              title_bar: chrome::Part::new(Viewer::draw_title_bar, cx),
+              tree_pane: chrome::Part::new(Viewer::draw_tree_pane, cx),
+              dock: chrome::Part::new(Viewer::draw_dock, cx),
+              chrome_built: 0,
               page_switch: None,
               last_switch_ms: None,
               window_ms: None,
@@ -3580,6 +4660,7 @@ pub fn run(mut opts: Options) {
               hits_after_paint: false,
               hits_steps: 0,
               sync: None,
+              sync_label: chrome::SyncButton::of(None),
               sync_open: false,
               page_bounds: None,
               prepared: 0,
@@ -3621,6 +4702,15 @@ pub fn run(mut opts: Options) {
               })
               .detach();
             }
+            // The focused control went away, and keys would reach nobody. Not the canvas while something is selected:
+            // a Delete meant for that control would take it.
+            cx.on_focus_lost(window, |this, window, cx| {
+              let selected = this.doc.as_ref().is_some_and(|d| !d.editor.selection().is_empty());
+              let back = if selected { &this.nav_focus } else { &this.focus };
+              window.focus(back, cx);
+              cx.notify();
+            })
+            .detach();
             // Modifier presses and releases while another app has focus bypass our listener.
             cx.observe_window_activation(window, |this, window, cx| {
               // driven windows run side by side and take the focus from each other
@@ -3628,21 +4718,8 @@ pub fn run(mut opts: Options) {
               if !window.is_window_active() {
                 this.commands.cancel_all_repeats();
               }
-              if !active {
-                if let Some(id) = this.mouse.take() {
-                  this.with_router(|r| r.up(id));
-                }
-                this.cancel_text_touch();
-                this.text_selecting = false;
-              }
-              this.host.hover().set_active(active);
+              this.activation_changed(active, window, cx);
               trace::active(window.is_window_active());
-              this.pan_keys(
-                this.space,
-                window.modifiers().control || window.modifiers().platform,
-                cx,
-              );
-              cx.notify();
               this.last_modifiers.activation_changed(
                 window.is_window_active(),
                 gpui::ModifiersChangedEvent {
@@ -3655,7 +4732,7 @@ pub fn run(mut opts: Options) {
             // A platform quit can bypass window close. GPUI no longer allows a veto here.
             cx.on_app_quit(|this, _| {
               if let Err(e) = this.save_doc() {
-                eprintln!("Text not saved on exit: {e}");
+                eprintln!("Exiting with unsaved changes: {e}");
               }
               // blocks: GPUI gives up on a returned future after 200 ms, and a large page takes longer to save
               pollster::block_on(async {
@@ -3762,22 +4839,18 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
     self.viewer.refuse_paused(self.cx)
   }
 
+  fn undoes_waiting(&self) -> bool {
+    self.viewer.doc.as_ref().is_some_and(|d| d.editor.undoes_waiting())
+  }
+
   fn undo_many(
     &mut self,
     count: usize,
     remaining_budget_us: &mut dyn FnMut() -> u64,
   ) -> Option<Result<UndoBatch, EditorError>> {
-    let now = self.viewer.now_ms();
-    let zoom = self.viewer.view.zoom;
-    let doc = self.viewer.doc.as_mut()?;
-    self.viewer.last_edit = Instant::now();
-    doc.editor.set_zoom(zoom);
-    Some(
-      doc
-        .editor
-        .tick(now)
-        .and_then(|_| doc.editor.undo_many_budget(count, remaining_budget_us)),
-    )
+    self
+      .viewer
+      .with_editor(|e| e.undo_many_budget(count, remaining_budget_us))
   }
 
   fn redo_many(
@@ -3785,17 +4858,9 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
     count: usize,
     remaining_budget_us: &mut dyn FnMut() -> u64,
   ) -> Option<Result<UndoBatch, EditorError>> {
-    let now = self.viewer.now_ms();
-    let zoom = self.viewer.view.zoom;
-    let doc = self.viewer.doc.as_mut()?;
-    self.viewer.last_edit = Instant::now();
-    doc.editor.set_zoom(zoom);
-    Some(
-      doc
-        .editor
-        .tick(now)
-        .and_then(|_| doc.editor.redo_many_budget(count, remaining_budget_us)),
-    )
+    self
+      .viewer
+      .with_editor(|e| e.redo_many_budget(count, remaining_budget_us))
   }
 
   fn delete_selection(&mut self) -> bool {
@@ -3882,7 +4947,28 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
   }
 
   fn record_result(&mut self, res: Result<(), EditorError>) {
-    self.viewer.record_edit_result(res);
+    self.viewer.made += 1;
+    self.viewer.edit_ended(res, Some("Not undone or redone"));
+  }
+}
+
+struct ViewerGiveUp<'a, 'c> {
+  viewer: &'a mut Viewer,
+  cx: &'a mut Context<'c, Viewer>,
+}
+
+impl GiveUpHost for ViewerGiveUp<'_, '_> {
+  fn drain_pen(&mut self) {
+    self.viewer.drain_pen(self.cx);
+  }
+  fn flush_commands(&mut self) {
+    self.viewer.flush_commands(None, None, self.cx);
+  }
+  fn made_by_now(&self) -> Made {
+    self.viewer.made_by_now()
+  }
+  fn at_stake(&mut self) -> &mut Option<Made> {
+    &mut self.viewer.at_stake
   }
 }
 
@@ -3897,14 +4983,5 @@ mod tests {
       (options.inactive_frame_interval, options.low_power_frame_interval),
       (None, None)
     );
-  }
-
-  /// The pointer still rests on a control after a tap: it must look selected under it too.
-  #[test]
-  fn a_selected_control_looks_selected_under_the_pointer() {
-    let [_, hovered] = highlight_colors(false, 0x3a3f4b);
-    let [selected, selected_hovered] = highlight_colors(true, 0x3a3f4b);
-    assert_ne!(selected_hovered, hovered);
-    assert_ne!(selected, 0x3a3f4b);
   }
 }

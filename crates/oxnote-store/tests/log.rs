@@ -373,6 +373,50 @@ mod snapshots {
     assert!(w.len() == 1 && w[0].message.contains("another format"), "{w:?}");
   }
 
+  /// A build of folder format 6 that ran while the folder got format 7 skipped edits of the tree as unknown lines and
+  /// wrote a snapshot that says it has read them.
+  #[test]
+  fn a_snapshot_that_skipped_edits_of_the_tree_is_not_used() {
+    let index = format!("v4/{}/index.bin", device(1));
+    // the head: a length and JSON behind the magic and the format
+    let head = |bytes: &[u8]| -> (usize, serde_json::Value) {
+      let end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+      (end, serde_json::from_slice(&bytes[12..end]).unwrap())
+    };
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+    a.apply(pages(4, s), 1).unwrap();
+    a.write_snapshot().unwrap();
+    let mut cache = a.cache().unwrap().clone();
+    let before = cache.files()[&index].clone();
+    let gone: Vec<_> = a.notebook().pages().skip(1).map(|p| p.id).collect();
+    let edits = gone.iter().map(|id| Op::DeletePage { id: *id }).collect();
+    a.apply(vec![Op::TreeEdits { edits }], 2).unwrap();
+    a.write_snapshot().unwrap();
+    let (_, after) = head(&a.cache().unwrap().files()[&index]);
+
+    let (end, mut skipped) = head(&before);
+    for read in ["last", "clock", "applied", "segments", "latest"] {
+      skipped[read] = after[read].clone();
+    }
+    // numbers `Value` rounds; without them the store compares the bytes
+    for seg in skipped["segments"].as_object_mut().unwrap().values_mut() {
+      (seg["version"], seg["looked"]) = Default::default();
+    }
+    let skipped = serde_json::to_vec(&skipped).unwrap();
+    let mut bad = before[..8].to_vec();
+    bad.extend_from_slice(&(skipped.len() as u32).to_le_bytes());
+    bad.extend_from_slice(&skipped);
+    bad.extend_from_slice(&before[end..]);
+    cache.put(&index, with_format(&bad, 18));
+
+    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert_eq!(reopened.notebook().pages().count(), 1);
+    assert_eq!(reopened.notebook(), a.notebook());
+    assert!(!reopened.cache_warm());
+  }
+
   /// Up to format 7 a text document in a snapshot could lack marks that the log does not say were deleted (M19-8).
   #[test]
   fn a_snapshot_from_before_text_documents_kept_their_marks_is_not_used() {
@@ -1111,4 +1155,46 @@ mod page_cache {
     assert_eq!(reopened.op_count(), a.op_count());
     assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
   }
+}
+
+#[test]
+fn edits_that_belong_together_are_one_line_and_only_of_the_tree() {
+  let mut a = replica(device(1));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  let p = [PageId::new(), PageId::new()];
+  let new = |i: usize| create_page(p[i], s, &format!("a{i}"), "p");
+  a.apply(vec![Op::together(vec![new(0), new(1)]).unwrap()], 2).unwrap();
+  assert_eq!((a.op_count(), titles(&a).len()), (2, 2));
+  let deletes = Op::TreeEdits {
+    edits: p.map(|id| Op::DeletePage { id }).into(),
+  };
+  let mixed = [
+    vec![
+      new(0),
+      Op::SetNotebook {
+        name: None,
+        color: None,
+      },
+    ],
+    vec![new(0), deletes.clone()],
+  ];
+  let path = format!("log/{}/00000000.jsonl", device(9));
+  for edits in mixed {
+    let op = Op::TreeEdits { edits };
+    let line = format!(
+      r#"{{"seq":1,"clock":1,"time":0,"op":{}}}"#,
+      serde_json::to_string(&op).unwrap()
+    );
+    assert!(matches!(a.apply(vec![op], 3), Err(StoreError::InvalidOp(_))));
+    let mut storage = a.storage().clone();
+    storage.put(&path, format!("{line}\n").into_bytes());
+    let reader = Store::open(storage, device(2)).unwrap();
+    assert_eq!((reader.warnings().len(), reader.op_count()), (1, 3));
+    assert_eq!(reader.notebook(), a.notebook());
+  }
+  assert_eq!(Op::together(Vec::new()), None);
+  assert_eq!(Op::together(vec![new(0)]), Some(new(0)));
+  a.apply(vec![deletes], 4).unwrap();
+  assert!(titles(&a).is_empty());
 }

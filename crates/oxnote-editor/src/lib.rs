@@ -17,8 +17,8 @@ mod textbox;
 mod textline;
 
 pub use editor::{
-  Context, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted, PdfReplacePlan,
-  ShownBlock, Tool, UndoBatch,
+  Context, Dropped, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted,
+  PdfReplacePlan, ShownBlock, Tool, TreeEdit, TreeFacts, UndoBatch,
 };
 pub use geom::picks_up;
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};

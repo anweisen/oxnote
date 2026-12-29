@@ -221,7 +221,7 @@ jobs:
       - run: cargo build --locked -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
 
   web:
-    name: web viewer (headless Chromium)
+    name: web viewer (build)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -244,7 +244,33 @@ jobs:
           d=00000000-0000-4000-8000-000000000001
           cargo run --locked -p oxnote-cli -- --no-cache import "testdata/onenote-rs/New Section 1.one" target/webtest/smoke.oxnote --device $d
           cargo run --locked -p oxnote-cli -- --no-cache insert-pdf target/webtest/smoke.oxnote testdata/pdf/lecture-v1.pdf --page 1 --at 700,40 --device $d
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-build
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            web/pkg
+            target/webtest
+
+  # the parts of the browser test side by side: one after another they take longer than the build
+  web-test:
+    name: web viewer (headless Chromium, ${{ matrix.part }})
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [canvas, tabs, overlays, shell, pages]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-build
       - working-directory: web/test
+        env:
+          ONLY: ${{ matrix.part }}
         run: |
           npm ci
           npx playwright install --with-deps chromium

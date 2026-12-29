@@ -1116,7 +1116,7 @@ fn random_op(rng: &mut Rng, store: &mut Replica, gone: &mut Vec<BlockId>) -> Opt
   let entries: Vec<_> = groups.iter().chain(&sections).copied().collect();
   let parent = rng.pick(&any_group)?;
   let name = format!("n{}", rng.below(1000));
-  Some(match rng.below(28) {
+  Some(match rng.below(29) {
     0 if groups.len() < 5 => Op::CreateGroup {
       id: SectionGroupId(rng.id()),
       parent,
@@ -1137,6 +1137,15 @@ fn random_op(rng: &mut Rng, store: &mut Replica, gone: &mut Vec<BlockId>) -> Opt
     8 => update_page(rng.pick(&pages)?, Some(&name), None, None),
     9 | 10 => update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
     11 => Op::DeletePage { id: rng.pick(&pages)? },
+    28 => Op::TreeEdits {
+      edits: vec![
+        update_page(rng.pick(&pages)?, Some(&name), None, None),
+        Op::DeletePage { id: rng.pick(&pages)? },
+        delete_entry(rng.pick(&entries)?),
+        Op::DeletePage { id: rng.pick(&pages)? },
+        update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
+      ],
+    },
     12..=14 => {
       let content = if rng.below(2) == 0 {
         text(&name)
@@ -1270,7 +1279,15 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
         *last = (seen, e.missing);
       }
       seen.insert((writer, e.seq), last.clone());
-      ops.push(((e.clock, writer, e.seq), segment, e.text, e.turn, e.op));
+      let edits = match e.op {
+        Op::TreeEdits { edits } => edits,
+        op => vec![op],
+      };
+      ops.extend(
+        edits
+          .into_iter()
+          .map(|op| ((e.clock, writer, e.seq), segment, e.text, e.turn, op)),
+      );
     }
   }
   ops.sort_by_key(|o| o.0);

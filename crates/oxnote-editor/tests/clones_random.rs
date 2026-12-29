@@ -159,7 +159,7 @@ fn lines_of(files: &Files, into: &mut BTreeSet<Vec<u8>>) {
 impl Machine {
   fn folder(&mut self) -> &mut MemoryStorage {
     match &mut self.ed {
-      Some(ed) => &mut folder(ed).files,
+      Some(ed) => folder(ed).files.get_mut(),
       None => &mut self.files,
     }
   }
@@ -224,7 +224,7 @@ impl Machine {
     if let Some(cache) = store.cache() {
       self.cache = cache.clone();
     }
-    self.files = store.into_storage().files;
+    self.files = store.into_storage().files.copy();
     true
   }
 

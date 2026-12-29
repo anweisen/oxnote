@@ -45,6 +45,11 @@ pub trait Storage {
   fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
     Ok(self.len(path)?.map(|len| FileStat { len, version: None }))
   }
+  /// Whether two equal versions of a file mean the same bytes also if somebody else set its times. If not, a refresh
+  /// reads the header of the folder each time.
+  fn versions_prove(&self) -> bool {
+    true
+  }
   /// Append to `path`, creating it (and its folders) if needed.
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
   /// [`Storage::append`] to a file that is `known` (`None`: missing). Returns its version afterwards if it surely was
@@ -241,7 +246,8 @@ mod fs {
       if !rel.is_empty() {
         check(rel)?;
       }
-      let mut p = self.root.clone();
+      let mut p = PathBuf::with_capacity(self.root.as_os_str().len() + 1 + rel.len());
+      p.push(&self.root);
       p.extend(rel.split('/').filter(|c| !c.is_empty()));
       Ok(p)
     }
@@ -290,6 +296,11 @@ mod fs {
   }
 
   impl Storage for FsStorage {
+    /// On Unix they have the time of the last change, which nobody can set.
+    fn versions_prove(&self) -> bool {
+      cfg!(unix)
+    }
+
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
       let Some(entries) = none_if_missing(fs::read_dir(self.path(dir)?))? else {
         return Ok(Vec::new());
@@ -355,7 +366,8 @@ mod fs {
 
     fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
       let path = self.path(path)?;
-      let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+      // creating costs more, also when the file is there
+      let mut file = match OpenOptions::new().append(true).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
           Self::parent_dirs(&path)?;

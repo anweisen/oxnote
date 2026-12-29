@@ -976,12 +976,13 @@ fn a_new_device_id_keeps_the_open_text_box_and_undo() {
     };
     assert_eq!(text(&ed).as_deref(), Some("mine typed on"), "{older}");
     assert!(ed.undo().unwrap());
-    assert_eq!(text(&ed).as_deref(), Some("mine typed"), "{older}");
+    // in the older folder the box waited for the log that made it and was written again as a whole when it closed
+    let before = (!older).then_some("mine typed");
+    assert_eq!(text(&ed).as_deref(), before, "{older}");
     while ed.undo().unwrap() {}
     assert_eq!(text(&ed), None, "{older}");
     assert!(ed.redo().unwrap());
-    // the older folder took the first step along: the box was written again as a whole
-    let first = if older { "mine typed" } else { "mine" };
+    let first = if older { "mine typed on" } else { "mine" };
     assert_eq!(text(&ed).as_deref(), Some(first), "{older}");
     let reopened = Store::open(ed.store().unwrap().storage().clone(), DEVICE).unwrap();
     assert_eq!(reopened.notebook(), ed.notebook(), "{older}");
@@ -3349,4 +3350,23 @@ fn undo_takes_back_all_typing_in_an_imported_text_that_repeats_an_id() {
     texts.push(block_text(&a, id));
   }
   assert_eq!(texts, ["sharedAC\nsharedB", "sharedA\nsharedB", "shared\nsharedB"]);
+}
+
+#[test]
+fn an_unreadable_own_log_at_lift_keeps_the_stroke() {
+  let (store, page) = new_store(DEVICE);
+  let storage = Away {
+    inner: store.into_storage(),
+    away: None,
+  };
+  let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+  ed.open_page(page).unwrap();
+  ed.set_tool(Tool::Pen).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(30., 30., 0)).unwrap();
+  ed.store_mut().unwrap().storage_mut().away = Some(format!("log/{DEVICE}/"));
+  ed.refresh().unwrap();
+  assert!(ed.pointer_up().is_err());
+  ed.store_mut().unwrap().storage_mut().away = None;
+  ed.refresh().unwrap();
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
 }

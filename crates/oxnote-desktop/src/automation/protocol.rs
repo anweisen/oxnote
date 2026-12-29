@@ -8,6 +8,61 @@ use serde_json::{Map, Value};
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
+  /// Simulate an asynchronous status update during an input gesture.
+  #[cfg(gui_test)]
+  Notice {
+    message: Option<String>,
+    /// The error that kept the notebook open instead of an ordinary notice.
+    #[serde(default)]
+    close: bool,
+  },
+  /// What a look at the notebook folder ended with: an error, or none.
+  #[cfg(gui_test)]
+  Refreshed {
+    error: Option<String>,
+  },
+  /// One event of the left mouse button at window point (`x`, `y`), with frames in between, unlike `click`.
+  #[cfg(gui_test)]
+  Mouse {
+    phase: Phase,
+    x: f32,
+    y: f32,
+  },
+  /// One event of fingers on a trackpad over window point (`x`, `y`), which move the view by `d` pixels.
+  #[cfg(gui_test)]
+  Trackpad {
+    pad: WirePad,
+    phase: Phase,
+    x: f32,
+    y: f32,
+    #[serde(default)]
+    d: f32,
+    /// A scroll in lines and without a phase, as X11 reports it, instead of pixels.
+    #[serde(default)]
+    lines: bool,
+    #[serde(default)]
+    ctrl: bool,
+  },
+  /// Files dropped on the canvas.
+  #[cfg(gui_test)]
+  Insert {
+    paths: Vec<std::path::PathBuf>,
+  },
+  /// The file chosen for the PDF of the selected page.
+  #[cfg(gui_test)]
+  ReplacePdf {
+    path: std::path::PathBuf,
+  },
+  /// The window or the app gets or loses the focus, which driven windows take from each other all the time.
+  #[cfg(gui_test)]
+  Activation {
+    active: bool,
+  },
+  /// Releases a key: buttons are clicked by the release of Enter or Space.
+  #[cfg(gui_test)]
+  KeyUp {
+    keys: String,
+  },
   Open {
     path: std::path::PathBuf,
   },
@@ -58,6 +113,12 @@ pub enum Request {
     /// Has the page prepared again, types once it is ready, before the frame that shows it, and asks for one more.
     #[serde(default)]
     on_arrival: bool,
+  },
+  /// Dispatch a scroll in logical window pixels, including panels.
+  ScrollWindow {
+    x: f32,
+    y: f32,
+    dy: f32,
   },
   /// A left click at window point (`x`, `y`) in logical pixels, dispatched as platform input through the whole window
   /// (toolbar, page list and canvas); `state` gives the `toolbar` buttons' and the `canvas` bounds.
@@ -175,6 +236,16 @@ pub enum WireKind {
   Pen,
   Touch,
   Mouse,
+}
+
+#[cfg(gui_test)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WirePad {
+  Scroll,
+  Pinch,
+  /// As the Windows child window sees it.
+  Host,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

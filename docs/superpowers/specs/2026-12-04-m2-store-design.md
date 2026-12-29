@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":6,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":7,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -46,8 +46,8 @@ real OneNote first.
 - A device appends only to its newest segment. When a segment exceeds 4 MiB it starts the next one; older segments are
   never touched again, so sync clients upload small files. Several edits written together (an undo burst, M19-2) may
   start a segment only between two of them, so a failed write never leaves half an edit. If its newest segment ends in a
-  torn line of its own (crash mid-write), the device starts a new segment instead of appending to it; the next segment
-  is never a file that holds something already.
+  torn line of an earlier session (crash mid-write), the device starts a new segment instead of appending to it; the
+  next segment is never a file that holds something already.
 - Conflict copies (M12): a sync client that keeps two versions of a file adds something to its name
   (`00000003 (1).jsonl`, `00000003-<host>.jsonl`, `00000003.sync-conflict-<date>.jsonl`, `... (conflicted copy ...)`).
   Every file in a log folder whose name starts with 8 digits and ends in `.jsonl` is a segment to read, and a folder in
@@ -95,6 +95,9 @@ One JSON object per line:
   write it: field order, white space and unknown fields do not count) matters only for different ops with one key and is
   computed only for those. Every device replays all ops it has in this order, so equal op
   sets give equal state. That makes the whole log a deterministic last-writer-wins CRDT: no op needs to commute.
+- A line whose last byte before its line end is 0x18 (CAN) is void: a write was cut off there, and the next one made it
+  so. Every reader counts its bytes as read and takes nothing from it, without a report. JSON never holds this byte raw
+  (M20).
 - A line that does not parse is skipped with a warning when it is the last line of a segment (upload in progress);
   anywhere else it is an error for that segment, whose remaining ops are skipped with a warning (the rest of the
   notebook still loads). The last line counts as incomplete whether or not it ends in a newline, and is read again on
@@ -205,6 +208,7 @@ later of two moves decides both, and nothing ends up at the place of one and in 
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` / `restore_block {id}` | hide a block, show it again with all that happened to it meanwhile (M12-14, folder format 6), see below |
+| `tree_edits {edits}` | edits of pages, sections and groups that belong together, applied in order (M20, folder format 7). Only `create_group`, `create_section`, `update_entry`, `delete_entry`, `create_page`, `update_page` and `delete_page`, never nested; a line with anything else is skipped |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
 | `move_strokes {from, to}` | strokes go from the ink blocks `from` (a list) to others and keep their ids; `to` is a list of `{block, strokes, after?}` (M18-5, folder format 5), see below |
 | `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
@@ -318,13 +322,15 @@ Conflict rules, all following from replay order:
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
   places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
-  another block (M18-5), 16 for what a writer had not read and the newest write in each segment (M12-11) and 18 for
-  deleted blocks and their turns (M12-14; 17 was given to M18-6). Format 4
+  another block (M18-5), 16 for what a writer had not read and the newest write in each segment (M12-11), 18 for
+  deleted blocks and their turns (M12-14; 17 was given to M18-6) and 19 for edits of the tree in one op (M20). Format 4
   snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
   `snapshot_format_reviewed_for_every_op_and_field` lists `Op`, `Stroke` and `InkPoint`).
+  Bump it with every folder format too: a reader that runs while the folder moves on can skip lines of the new format
+  before it sees the new header.
 - Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
   snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
   1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit
@@ -334,6 +340,41 @@ Conflict rules, all following from replay order:
 - Local edits: `Store::apply(ops, now_ms)` assigns seq and clock, appends to the own log, applies. Applying stays
   incremental while new ops sort after everything applied; a remote op that sorts earlier triggers a full replay
   (all logs are read again; M2 keeps no op history in memory).
+- Before each refresh, replay, append and new asset the store checks `oxnote.json` with one `stat`, and reads it if it
+  changed or changed less than about 3 seconds ago. If it is missing, unreadable, half-written, of another format or of
+  another notebook, reading and writing pause with that reason (`pause_reason`) until it is right again; opening a
+  folder without it fails. A sync client can still replace the folder between the check and the append; that window
+  cannot be closed (M20).
+- A refresh reads the bytes of `oxnote.json` whenever the storage cannot prove from size and times that they are
+  unchanged (`Storage::versions_prove`: true for folders on Unix, false on Windows). An append only looks at size and
+  times, so a replacement with equal ones is found at the next refresh. If following a folder fails, a refused header
+  that came with it still pauses edits until an accepted one is handed in (M20).
+- When a pause ends, the logs are read before anything is written. Whether a failed append arrived is decided by its
+  bytes in the log, not only by its numbers, and only what is missing is written again; if the file cannot be read,
+  nothing is written until it can be (M20).
+- **No segment is ever renamed or deleted:** a sync client can put another file in its place between any look and that.
+  If a failed append ends within a line, the next append of the session, whatever it writes, begins with the bytes 0x18
+  and newline: the cut-off line is **void**, and the new lines follow behind it in the same file. All of it is one
+  append, so if that is cut off too, the next one does the same: tries on a full disk add bytes, never files. What the
+  failed edit wanted plays no part, and what arrived whole is found by reading again and not written twice. Nobody can
+  have read a line without its newline, so the next operation gets its sequence number, also when only the newline was
+  missing.
+- The void is written only if the file still ends with the very bytes the failed append left there. If anything else is
+  there, the next segment is begun, as after a crash, which forgets the bytes: that cut-off line stays and other devices
+  show it as incomplete. A segment that ends with a cut-off line can grow over its limit. A sync client that changes the
+  file between the look and the append meets the same window as every append (M20).
+- What a failed append left behind the last complete line is no operation anywhere: `Store::follow_folder` does not move
+  it to the other folder either, whoever made the edit tries it again (M20).
+- **Limits after a failed append (M20):**
+  - A storage that writes the rest of the failed append much later, at its old offset (a network share), overwrites what
+    was written behind the void line: those edits are lost there. Beginning the next segment instead would keep them,
+    but one of two false reports stays. If the next operation takes the number of the cut-off line, the late line shows
+    as a clash of two installations; if it leaves the number out, every device reports a missing operation until the
+    line comes, which is mostly never. It would also add a file for each try that gets its void line written.
+  - If an append arrived whole although it failed, the file is cut before that is read, and the whole one returns as a
+    conflict copy after the edit was written again, its operation is there twice under one number and reported as a
+    clash. The second one changes nothing: a gesture is written again with the ids of the first try, new ink layers and
+    marks included.
 - `Store::refresh()` reads what arrived from other devices since the last read (per segment: byte offset of the last
   complete line).
 - **What was read of a segment is remembered with a hash of those bytes** (M12, 2026-12-22), kept up while reading and
@@ -414,3 +455,14 @@ Garbage collection of logs and unreferenced assets, encryption, per-character te
 call `refresh`), and a relay. Per-character text merging (Yrs, `docs/research/text-crdt.md`), partially synced folders
 and the sync status came in M6: `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md`, which also lists what is still out of
 scope (garbage collection, encryption, the relay, iOS file coordination).
+
+## Tree commands (M20-7, 2026-12-28)
+
+Two devices that insert at one place write the same `pos`, and the ids decide the order. A later insert between entries
+with equal keys gives the entries after it new keys in the same order (`update_page`, `update_entry`). Page, section and
+group commands are not undoable.
+
+A tree command that needs several edits (a page with its subpages, new order keys) is one line with one seq, so a crash
+or a half-synced file leaves all of it or none. A command with one edit is written as that operation. Lost edits are
+found for each edit in it. An older build would skip the line and show deleted pages, so the folder format is 7 and
+older builds refuse the folder.

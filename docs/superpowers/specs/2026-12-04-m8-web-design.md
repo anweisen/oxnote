@@ -244,3 +244,44 @@ the release dependencies under a key that does not change with the profile and s
 - Known gap: the `web` job builds with `PROFILE=release`, not the `web` profile that ships (`opt-level = "z"`),
   because the `web` profile would compile cold on every run (see Download size). The shipped profile is checked by
   running the browser test on it by hand.
+
+## Tree, scrolling and menu calls (M20-7, 2026-12-28)
+
+Rows carry `id`, `kind` and `color`. `tree_edit` and `tree_facts` take and return JSON; creating a page does not open
+it, the page calls `show_page` for the new row. `view_extent` and `scroll_to` drive the scroll bars, `scroll_to` refuses
+during a stroke or while a page opens and keeps nothing for later. `has_selection`, `can_undo`, `can_redo` and
+`text_select_all` serve the menus.
+
+`tree_edit` and `tree_facts` finish a page that is being opened only if edits wait for it, `text_target` and `text_cut`
+if any input does. If that input cannot be stored, the command is not done: the first two throw the reason, the others
+return `undefined` and `take_error` has it. While edits pause, tree commands are refused and the input keeps waiting.
+`show_page` stores waiting edits first.
+
+`tree_facts` returns `{pages, strokes, sections, revision}`; a delete with `expect: revision` throws an `Error` with
+`code: "changed"` and deletes nothing if that differs. `tree_writable()` is false for OneNote files, while another tab
+writes and while edits pause. `text_target()` names the open text box, its text and selection; `text_cut(token)` and
+`text_paste(text, token)` return false if that changed. `view_version()` changes when `view_state` or `view_extent`
+would.
+
+`follow` and `tree_edit` return `page_away`: the open page is not in the tree now but stays open. The news includes
+`oxnote.json`, including its disappearance. While a page is away, keep its input and leave the tree selection empty.
+With no page open, `page` is null and the canvas is empty. `entry_deleted(id)` tells a deleted page, section or group
+from one whose log is not there now.
+
+The page reads the bytes of `oxnote.json` on every refresh and once more before it commits a file to the folder. Files
+count as seen only when `follow` accepted them, and are handed in again otherwise, the header included.
+`take_dropped()` is asked after each `follow`, also one that throws. A refresh waits for the end of a stroke; a stroke
+whose lift never arrives ends as a lift once another event speaks for the pointer being up. That is a guess: if the
+pointer goes on with contact, so does the stroke, as a new one (`route_on`, `pointer_on`) with the tool, colour and
+width it began with (`pointer_how`). `web/contacts.js` keeps one state per pointer, and its table says what each event
+does to it. It is in JavaScript because every guess comes from what only a browser loses or reports (captures, hidden
+pages, buttons in moves). Which pointer has the canvas stays with the shared router.
+
+`unsaved()` is true for everything not in the folder: changed files, operations not written, and waiting or queued
+input, unless the tab never had the lock. Input for a page that is still opening is held in order through a pause, also
+when the page is opened again, and
+`show_page` returns false rather than leave it: the shell then keeps the open page marked and shows `take_error()`.
+
+`text_edits()` counts the user's changes to text and only grows. The page takes it, with its own count of inserted files
+and page list commands, before it asks whether edits may be lost, and asks again if either is another one by the answer:
+a paste that waited for the clipboard or a file can come while the question is there.
