@@ -1,14 +1,14 @@
 # M21 Languages
 
-Status: open (user request 2026-12-29). Starts with the shared interface rules of M20, before the design revision ends.
+Status: in progress (user request 2026-12-29).
 
-Spec: none.
-Plan: none.
+Spec: `docs/superpowers/specs/2026-12-29-m21-languages-design.md`.
+Plan: the seven tasks at the end of the spec.
 
 Goal: the whole interface in German and English, in the system's language at first, with more languages added by adding
 a file. Notebook content is never translated.
 
-Direction (2026-12-29, to be confirmed by the measurements in M21-1):
+Direction (2026-12-29, confirmed by the measurements of M21-1):
 
 - One place for all platforms: a shared Rust crate holds one directory per language with plain message files. The shells
   ask it for texts and hold none themselves, so web, desktop and the later iPad app cannot drift apart.
@@ -22,14 +22,17 @@ Direction (2026-12-29, to be confirmed by the measurements in M21-1):
 
 ### M21-1 Choose the format and the library
 
-Status: open. Compare Fluent at runtime, Fluent compiled at build time and MessageFormat 2 with our real messages:
+Status: done 2026-12-29: Fluent files compiled into typed Rust functions when building, `fluent-syntax` for the build
+only. English and German add about 26 KB gzip to the web build (estimated from 60 messages).
+
+Task: compare Fluent at runtime, Fluent compiled at build time and MessageFormat 2 with our real messages:
 checks at build time, plurals, download size of the web build, time to start, memory, license, upkeep. Whether the web
 loads only the language it needs. The page list and canvas must not get slower. The choice and its numbers go into the
 spec.
 
 ### M21-2 Move every text into the shared files
 
-Status: open. Menus, tooltips, settings with their search words, dialogs, notices, sync states, accessible names, key
+Status: in progress. Menus, tooltips, settings with their search words, dialogs, notices, sync states, accessible names, key
 names (Ctrl or Strg), default names of new sections and groups. A check finds texts left in the shells.
 
 ### M21-3 German and the language setting
