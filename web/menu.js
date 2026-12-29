@@ -216,9 +216,9 @@ export function swallow({ pointerId, pointerType }) {
   };
   const stop = () => {
     for (const type of pointers) window.removeEventListener(type, keep, true);
-    // its click comes after the release and before the next press
+    // its click comes after the release and before the next press, on a busy page half a second later
     window.addEventListener("pointerdown", away, true);
-    setTimeout(away, 60);
+    setTimeout(away, 1000);
   };
   const drop = (e) => {
     // the click of a key, a script or another pointer

@@ -175,7 +175,10 @@ const cases = {
 
   async "the search of Settings is the first entry of the categories"(page) {
     await page.click("#settings-button");
-    await page.waitForTimeout(300);
+    // however slow the machine is: opened, and nothing on its way to another place or colour
+    const still = () => page.waitForFunction(() => document.getElementById("settings").open &&
+      document.getAnimations().every((a) => a.playState !== "running" || a.effect.getComputedTiming().endTime === Infinity));
+    await still();
     const look = () => page.evaluate(() => {
       const at = (el) => el.getBoundingClientRect();
       const text = (el) => {
@@ -721,13 +724,8 @@ const cases = {
     await page.keyboard.press("Enter");
     const touch = await touches(page);
     const hold = async (at) => {
-      // counted from when the page sees the touch: on a busy machine that is long after it was sent
-      await page.evaluate(() => {
-        window.__held = new Promise((done) => window.addEventListener("pointerdown",
-          () => setTimeout(() => requestAnimationFrame(() => setTimeout(done)), 700), { capture: true, once: true }));
-      });
       await touch("touchStart", at);
-      await page.evaluate(() => window.__held);
+      await passes(page, 700);
       await painted(page);
       const open = await page.locator("#menu").count();
       await touch("touchEnd");
@@ -746,12 +744,60 @@ const cases = {
     assert.equal(await hold([x, y]), false, "a pen that stands still");
     await page.click("#t-hand");
     assert.ok(await hold([x, y]), "the hand");
-    // a finger that moves scrolls
-    await touch("touchStart", [x, y]);
-    for (let i = 1; i < 8; i++) await touch("touchMove", [x, y - i * 6]);
-    await passes(page, 700);
-    assert.equal(await page.locator("#menu").count(), 0);
-    await touch("touchEnd");
+    // a finger that moves scrolls. On a busy machine the page may see the move only after the time of a long touch:
+    // then another go
+    for (let go = 0, seen = Infinity; seen > 400; go++) {
+      assert.ok(go < 10, "the page sees a move in time");
+      await page.evaluate(() => {
+        let [down, from] = [];
+        window.__seen = Infinity;
+        window.addEventListener("pointerdown", (e) => ([down, from] = [performance.now(), e.clientY]),
+          { capture: true, once: true });
+        window.addEventListener("pointermove", (e) => {
+          if (Math.abs(e.clientY - from) > 10) window.__seen = Math.min(window.__seen, performance.now() - down);
+        }, true);
+      });
+      await touch("touchStart", [x, y]);
+      for (let i = 1; i < 8; i++) await touch("touchMove", [x, y - i * 6]);
+      await passes(page, 700);
+      seen = await page.evaluate(() => window.__seen);
+      if (seen <= 400) assert.equal(await page.locator("#menu").count(), 0, "a finger that moves");
+      await touch("touchEnd");
+      await page.keyboard.press("Escape");
+    }
+  },
+
+  async "the click of a long touch does not open the row, however late it comes"(page, tools) {
+    await long(page, tools);
+    await page.click("#new-page");
+    await page.keyboard.press("Enter");
+    const current = () => page.locator("#tree [aria-current]").getAttribute("data-page");
+    const before = await current();
+    const row = await page.locator("#tree .page:not([aria-current])").first().elementHandle();
+    await row.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = { bubbles: true, cancelable: true, clientX: r.left + 80, clientY: r.top + 10, pointerId: 9,
+        pointerType: "touch", isPrimary: true, detail: 1 };
+      window.__late = (type, buttons) => el.dispatchEvent(new PointerEvent(type, { ...at, buttons }));
+      window.__late("pointerdown", 1);
+    });
+    await page.waitForSelector("#menu");
+    await page.evaluate(() => {
+      window.__late("pointerup", 0);
+      return new Promise((done) => setTimeout(done, 400));
+    });
+    await page.evaluate(() => window.__late("click", 0));
+    assert.equal(await current(), before);
+    assert.equal(await page.locator("#menu").count(), 1, "and the menu stays");
+    // the next tap is one again
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      window.__late("pointerdown", 1);
+      window.__late("pointerup", 0);
+      window.__late("click", 0);
+    });
+    await page.waitForFunction((before) =>
+      document.querySelector("#tree [aria-current]")?.dataset.page !== before, before);
   },
 
   async "notices never resize the page, wait for the end of a stroke and leave or stay"(page, tools) {
