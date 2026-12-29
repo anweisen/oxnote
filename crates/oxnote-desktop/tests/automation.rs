@@ -5093,20 +5093,22 @@ fn a_click_in_the_tree_takes_the_keyboard_cursor_along() {
 /// window drawn during each stroke, there is none without.
 fn undisturbed_stroke(c: &mut Client, sample: impl Fn(&str, usize) -> Value) -> (Value, Value, usize) {
   const TRIES: usize = 20;
-  // at the rate of a pen: waiting for each answer makes the stroke long, and the more often disturbed
-  let moves = |c: &mut Client, range: std::ops::Range<usize>| {
+  // at the rate of a pen: waiting for each answer makes the stroke long, and the more often disturbed. Slower where a
+  // frame takes long, so that enough of them are drawn
+  let moves = |c: &mut Client, range: std::ops::Range<usize>, pause: f64| {
     let n = range.len();
     for i in range {
       c.post(&sample("move", i)).unwrap();
-      std::thread::sleep(Duration::from_millis(25));
+      std::thread::sleep(Duration::from_secs_f64(pause / 1e3));
     }
     c.answers(n);
     c.ok(json!({"cmd": "stats"}))
   };
   for tries in 1..=TRIES {
     c.ok(sample("down", 0));
-    let first = moves(c, 1..6);
-    let last = moves(c, 6..31);
+    let first = moves(c, 1..6, 25.0);
+    let frame = first["frame_ms"]["p50"].as_f64().unwrap_or(100.0);
+    let last = moves(c, 6..31, (0.6 * frame).clamp(25.0, 200.0));
     if last["refreshes"] == first["refreshes"] {
       let n = |s: &Value| s["frame_ms"]["n"].as_u64().unwrap();
       assert!(n(&last) >= n(&first) + 8, "too few frames: {first} {last}");
