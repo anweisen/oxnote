@@ -290,7 +290,8 @@ export function menuInput({ open: opens, mayHold, held }) {
         swallow(e);
         open(target, { x, y });
       }), LONG_PRESS_MS);
-    } else if (e.button === 2) press = at;
+    // the side button of a pen erases
+    } else if (e.button === 2 && e.pointerType !== "pen") press = at;
   }, true);
   window.addEventListener("pointermove", (e) => press?.id === e.pointerId && far(e) && drop(), true);
   window.addEventListener("pointercancel", drop, true);

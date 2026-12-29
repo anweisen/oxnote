@@ -280,17 +280,18 @@ async function preparedInSteps(page, check, picture) {
   await page.evaluate(() => window.oxnote.setTool("pen"));
   const preparing = await page.evaluate((bytes) => {
     const v = window.oxnote.viewer();
-    const draw = (kind, [x, y], [toX, toY]) => {
-      v.pointer_down(kind, x, y, -1, NaN, NaN, performance.now());
-      v.pointer_move(toX, toY, -1, NaN, NaN, performance.now() + 20);
+    const draw = ([x, y], [toX, toY]) => {
+      v.pointer_down(0, 1, x, y, -1, NaN, NaN, performance.now());
+      window.oxnote.moveTo(toX, toY, -1, performance.now() + 20);
       v.pointer_up(performance.now() + 40);
     };
-    draw("mouse", [60, 270], [400, 290]);
-    draw("mouse", [60, 300], [400, 320]);
+    draw([60, 270], [400, 290]);
+    draw([60, 300], [400, 320]);
     v.insert_file("p.png", new Uint8Array(bytes));
     const out = [v.preparing()];
     // the page being laid out still has it
-    draw("eraser", [100, 260], [100, 285]);
+    window.oxnote.setTool("eraser");
+    draw([100, 260], [100, 285]);
     out.push(v.preparing());
     return out;
   }, [...picture]);
@@ -1156,8 +1157,8 @@ async function commandsDuringSwitch(page, check) {
     const strokes = count();
     open();
     v.set_tool("pen");
-    v.pointer_down("mouse", 500, 40, -1, NaN, NaN, performance.now());
-    v.pointer_move(600, 70, -1, NaN, NaN, performance.now());
+    v.pointer_down(0, 1, 500, 40, -1, NaN, NaN, performance.now());
+    window.oxnote.moveTo(600, 70, -1, performance.now());
     v.pointer_up(performance.now());
     v.pause("no folder");
     const refused = (run) => {

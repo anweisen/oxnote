@@ -1,6 +1,7 @@
 // What lies over the page: the settings, the menus, the notices and the scroll bars, and what they keep from the page.
 const assert = require("node:assert/strict");
 const pointers = require("./contacts.js");
+const { contract } = require("./contract.js");
 const { focused, list, ops, painted, runCases } = require("./shell.js");
 
 const box = (page, selector) => page.locator(selector).boundingBox();
@@ -49,11 +50,13 @@ const pointer = (page) => page.evaluate(() => {
   const [stage, v] = [document.getElementById("stage"), window.oxnote.viewer()];
   stage.setPointerCapture = () => {};
   const r = stage.getBoundingClientRect();
-  window.send = (type, id, pointerType, x, y, extra = {}) => {
+  // `at`: the time of the event
+  window.send = (type, id, pointerType, x, y, { at, ...extra } = {}) => {
     const e = new PointerEvent(`pointer${type}`, { pointerId: id, pointerType, clientX: r.left + x, clientY: r.top + y,
       isPrimary: true, buttons: type === "up" ? 0 : 1, button: type === "move" ? -1 : 0, bubbles: true,
       pressure: type === "up" ? 0 : 0.5, cancelable: true, ...extra });
     e.getCoalescedEvents = () => [e];
+    if (at !== undefined) Object.defineProperty(e, "timeStamp", { value: at });
     stage.dispatchEvent(e);
   };
   window.strokes = () => v.changed_files().filter((f) => f.endsWith("jsonl"))
@@ -61,7 +64,7 @@ const pointer = (page) => page.evaluate(() => {
     .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op)
     .filter((op) => op.type === "add_strokes").flatMap((op) => op.strokes).length;
   window.begun = [];
-  for (const [name, x] of [["pointer_down", 1], ["pointer_on", 2]]) {
+  for (const [name, x] of [["pointer_down", 2], ["pointer_on", 3]]) {
     const f = v[name].bind(v);
     v[name] = (...a) => (window.begun.push(Math.round(a[x] / devicePixelRatio)), f(...a));
   }
@@ -1214,8 +1217,8 @@ const cases = {
       const r = stage.getBoundingClientRect();
       const { notice } = await import("./notices.js");
       const moves = [];
-      const origMove = v.pointer_move.bind(v);
-      v.pointer_move = (...a) => (moves.push(Math.round(a[0])), origMove(...a));
+      const origMove = v.pointer_moves.bind(v);
+      v.pointer_moves = (n, ...a) => (moves.push(...window.oxnote.movesX(n)), origMove(n, ...a));
       const send = (type, id, pointerType, x, extra = {}) => {
         const e = new PointerEvent(type, {
           pointerId: id, pointerType, clientX: r.left + x, clientY: r.top + 200,
@@ -1250,7 +1253,7 @@ const cases = {
       send("pointermove", 14, "pen", 260);
       send("pointerup", 14, "pen", 260);
       const opsAfterVisResume = v.op_count();
-      v.pointer_move = origMove;
+      v.pointer_moves = origMove;
       return {
         resumedMoves: moves.length,
         grew1: opsAfterResume > opsAfterGuess,
@@ -1288,8 +1291,11 @@ const cases = {
         .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n"))
         .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
       const moves = [];
-      const move = v.pointer_move.bind(v);
-      v.pointer_move = (...a) => (moves.push(Math.round(a[0] / devicePixelRatio)), move(...a));
+      const move = v.pointer_moves.bind(v);
+      v.pointer_moves = (n, ...a) => {
+        moves.push(...window.oxnote.movesX(n).map((x) => Math.round(x / devicePixelRatio)));
+        move(n, ...a);
+      };
       const other = (id, type, x, extra) => (send("down", id, type, x, extra), send("up", id, type, x));
       const between = {
         nothing: away,
@@ -1350,7 +1356,33 @@ const cases = {
     });
   },
 
-  async "a pen draws while it touches, whatever its button does"(page, tools) {
+  async "the buttons of the pen do what the shared cases say"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    for (const { name, strokes, events } of contract("pen-buttons")) {
+      const got = await page.evaluate((events) => {
+        const had = window.strokes();
+        let down = false;
+        const shown = events.map((e, i) => {
+          // W3C Pointer Events: an inverted eraser end reports buttons=32, button=5 without bit 0
+          const buttons = (e.tip !== "air" && !e.eraser) + 2 * !!e.barrel + 32 * !!e.eraser;
+          // one that goes on without landing never lifted: a move without contact only looked like it
+          const guess = events[i + 1]?.tip === "on";
+          const type = e.lost ? "cancel" : e.tip === "lands" ? "down"
+            : e.tip === "air" && down && !buttons && !guess ? "up" : "move";
+          down = e.tip !== "air";
+          const button = type === "move" ? -1 : e.eraser && !e.barrel ? 5 : 0;
+          const more = { buttons, pressure: down ? 0.5 : 0, button, at: e.t };
+          window.send(type, 12, "pen", 100 + 40 * i, 200, more);
+          return document.getElementById("t-eraser").classList.contains("on");
+        });
+        return { strokes: window.strokes() - had, shown };
+      }, events);
+      assert.deepEqual(got, { strokes, shown: events.map((e) => !!e.shows) }, name);
+    }
+  },
+
+  async "a pen whose side button is told as the right button erases, one pressed in the air does nothing"(page, tools) {
     await long(page, tools);
     await pointer(page);
     const got = await page.evaluate(() => {
@@ -1362,18 +1394,210 @@ const cases = {
         "both at once": [["down", { ...barrel, button: 2 }], ["move", barrel], ["move", barrel], ["move", barrel]],
         twice: [["down", { ...air, button: 2 }], ["move", both], ["move", both], ["move", air], ["move", both],
           ["move", both]],
+        "with Ctrl": [["down", { ...tip, ctrlKey: true }], ["move", { ...tip, ctrlKey: true }]],
         eraser: [["down", { buttons: 32, pressure: 0, button: 5 }], ["move", { buttons: 32, pressure: 0 }]],
       };
+      let at = 0;
       return Object.fromEntries(Object.entries(runs).map(([name, events]) => {
         const had = window.strokes();
         window.begun.length = 0;
-        events.forEach(([type, extra], i) => window.send(type, 12, "pen", 100 + 50 * i, 200, extra));
-        window.send("up", 12, "pen", 100 + 50 * events.length, 200);
-        return [name, [window.strokes() - had, window.begun.join(" ")]];
+        const erases = [];
+        events.forEach(([type, extra], i) => {
+          window.send(type, 12, "pen", 100 + 50 * i, 200, { at: (at += 100), ...extra });
+          erases.push(+document.getElementById("t-eraser").classList.contains("on"));
+        });
+        window.send("up", 12, "pen", 100 + 50 * events.length, 200, { at: (at += 100) });
+        erases.push(+document.getElementById("t-eraser").classList.contains("on"));
+        return [name, [window.strokes() - had, window.begun.join(" "), erases.join("")]];
       }));
     });
-    assert.deepEqual(got, { air: [0, ""], "button, tip": [1, "200"], "tip, button": [1, "100"],
-      "both at once": [1, "100"], twice: [2, "150 300"], eraser: [0, ""] });
+    assert.deepEqual(got, { air: [0, "", "1110"], "button, tip": [0, "200", "111110"],
+      "tip, button": [1, "100", "01110"], "both at once": [0, "100", "11110"], twice: [0, "150 300", "1111110"],
+      "with Ctrl": [1, "100", "000"], eraser: [0, "", "110"] });
+  },
+
+  async "the temporary eraser clears on blur, hidden page, lost capture, non-pen press and read-only open"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    const stuck = await page.evaluate(() => {
+      const on = () => document.getElementById("t-eraser").classList.contains("on");
+      const hoverEraser = () => window.send("move", 12, "pen", 200, 200, { buttons: 2, pressure: 0, at: 10 });
+      const out = {};
+      for (const [name, fire] of [
+        ["blur", () => window.dispatchEvent(new Event("blur"))],
+        ["hidden", () => document.dispatchEvent(new Event("visibilitychange"))],
+        ["pagehide", () => window.dispatchEvent(new Event("pagehide"))],
+      ]) {
+        hoverEraser();
+        const before = on();
+        fire();
+        out[name] = [before, on()];
+      }
+      // lost capture mid-stroke without pointerup
+      window.send("down", 12, "pen", 200, 200, { buttons: 3, pressure: 0.5, at: 20 });
+      const beforeLost = on();
+      document.getElementById("stage").dispatchEvent(new PointerEvent("lostpointercapture",
+        { pointerId: 12, pointerType: "pen", bubbles: true }));
+      out.lostCapture = [beforeLost, on()];
+      // mouse press after stuck hover clears temporary eraser
+      hoverEraser();
+      const beforeMouse = on();
+      window.send("down", 2, "mouse", 220, 200, { buttons: 1, pressure: 0.5, at: 30 });
+      window.send("up", 2, "mouse", 220, 200, { buttons: 0, pressure: 0, at: 40 });
+      out.mouseDown = [beforeMouse, on()];
+      // hover again before opening read-only notebook
+      hoverEraser();
+      out.beforeReadOnly = on();
+      return out;
+    });
+    assert.deepEqual(stuck, {
+      blur: [true, false], hidden: [true, false], pagehide: [true, false],
+      lostCapture: [true, false], mouseDown: [true, false], beforeReadOnly: true,
+    });
+    const path = require("node:path");
+    await page.setInputFiles("#pick-files", path.resolve(__dirname, "../../testdata/onenote-rs/New Section 1.one"));
+    await page.waitForFunction(() => !window.oxnote.viewer().editable() && !window.oxnote.viewer().opening());
+    assert.equal(await page.evaluate(() => document.getElementById("t-eraser").classList.contains("on")), false,
+      "read-only open clears temporary eraser");
+  },
+
+  async "in-air lost capture and hidden page clear hover and temporary eraser, keeping resumed strokes"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    await page.evaluate(() => window.oxnote.viewer().pace_tip(false));
+    const state = () => page.evaluate(() => [
+      document.getElementById("t-eraser").classList.contains("on"),
+      window.oxnote.viewer().previewing(),
+    ]);
+    // 1. In-air barrel press enters SILENT via near(); lostpointercapture must clear both toolbar and canvas hover
+    await page.evaluate(() => window.send("down", 12, "pen", 200, 200, { button: 2, buttons: 2, pressure: 0, at: 10 }));
+    await painted(page);
+    assert.deepEqual(await state(), [true, true], "in-air barrel shows eraser and hover");
+    await page.evaluate(() => document.getElementById("stage").dispatchEvent(
+      new PointerEvent("lostpointercapture", { pointerId: 12, pointerType: "pen", bubbles: true }),
+    ));
+    await painted(page);
+    assert.deepEqual(await state(), [false, false], "in-air lost capture clears eraser and hover");
+    // hover works again afterwards
+    await page.evaluate(() => window.send("move", 12, "pen", 210, 200, { buttons: 0, pressure: 0, at: 20 }));
+    await painted(page);
+    assert.deepEqual(await state(), [false, true], "hover resumes after in-air lost capture");
+
+    // 2. Hidden page (visibilitychange without blur) clears both toolbar and canvas hover
+    await page.evaluate(() => window.send("move", 12, "pen", 220, 200, { buttons: 2, pressure: 0, at: 30 }));
+    await painted(page);
+    assert.deepEqual(await state(), [true, true], "barrel hover before visibilitychange");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await painted(page);
+    assert.deepEqual(await state(), [false, false], "visibilitychange clears eraser and hover without blur");
+    // hover works again afterwards
+    await page.evaluate(() => window.send("move", 12, "pen", 230, 200, { buttons: 0, pressure: 0, at: 40 }));
+    await painted(page);
+    assert.deepEqual(await state(), [false, true], "hover resumes after visibilitychange");
+
+    // 3. Lost capture during a stroke keeps the resumable contact and button history
+    const resumed = await page.evaluate(() => {
+      const had = window.strokes();
+      const lost = () => document.getElementById("stage").dispatchEvent(
+        new PointerEvent("lostpointercapture", { pointerId: 12, pointerType: "pen", bubbles: true }),
+      );
+      window.send("down", 12, "pen", 100, 260, { at: 100 });
+      window.send("move", 12, "pen", 150, 260, { at: 200 });
+      lost();
+      window.send("move", 12, "pen", 200, 260, { at: 300 });
+      const same = document.getElementById("t-eraser").classList.contains("on");
+      lost();
+      window.send("move", 12, "pen", 250, 260, { at: 400, buttons: 3 });
+      const erases = document.getElementById("t-eraser").classList.contains("on");
+      window.send("up", 12, "pen", 250, 260, { at: 500 });
+      return [same, erases, window.strokes() - had];
+    });
+    assert.deepEqual(resumed, [false, true, 2], "resumed stroke keeps contact and switches on barrel");
+  },
+
+  async "pressing or releasing the pen side button while hovering in place updates the canvas hover tip"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    const got = await page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const calls = [];
+      const orig = v.hover.bind(v);
+      v.hover = (...a) => (calls.push([a[0], a[1]]), orig(...a));
+      window.send("move", 12, "pen", 200, 200, { buttons: 0, pressure: 0, at: 10 });
+      const afterMove = calls.slice();
+      window.send("down", 12, "pen", 200, 200, { button: 2, buttons: 2, pressure: 0, at: 20 });
+      const afterDown = calls.slice();
+      window.send("up", 12, "pen", 200, 200, { button: 2, buttons: 0, pressure: 0, at: 30 });
+      const afterUp = calls.slice();
+      delete v.hover;
+      return { afterMove, afterDown, afterUp };
+    });
+    assert.deepEqual(got, {
+      afterMove: [[1, 0]],
+      afterDown: [[1, 0], [1, 2]],
+      afterUp: [[1, 0], [1, 2], [1, 0]],
+    });
+  },
+
+  async "a hovering pen keeps its tip when Ctrl is held; a hovering mouse hides it"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    await page.evaluate(() => window.oxnote.viewer().pace_tip(false));
+    await page.evaluate(() => window.send("move", 1, "mouse", 200, 200, { buttons: 0, pressure: 0, at: 10 }));
+    await painted(page);
+    assert.equal(await page.evaluate(() => window.oxnote.viewer().previewing()), true, "mouse hovers");
+    await page.evaluate(() => window.send("move", 1, "mouse", 205, 200, { buttons: 0, pressure: 0, ctrlKey: true, at: 20 }));
+    await painted(page);
+    assert.equal(await page.evaluate(() => window.oxnote.viewer().previewing()), false, "mouse hides on Ctrl");
+    await page.evaluate(() => window.send("move", 12, "pen", 200, 200, { buttons: 0, pressure: 0, at: 30 }));
+    await painted(page);
+    assert.equal(await page.evaluate(() => window.oxnote.viewer().previewing()), true, "pen hovers");
+    await page.keyboard.down("Control");
+    await painted(page);
+    assert.equal(await page.evaluate(() => window.oxnote.viewer().previewing()), true, "pen keeps tip on Ctrl keydown");
+    await page.evaluate(() => window.send("move", 12, "pen", 205, 200, { buttons: 0, pressure: 0, ctrlKey: true, at: 40 }));
+    await painted(page);
+    assert.equal(await page.evaluate(() => window.oxnote.viewer().previewing()), true, "pen keeps tip on Ctrl move");
+    await page.keyboard.up("Control");
+  },
+
+  async "a side button that a guess about the lift hides makes another stroke"(page, tools) {
+    await long(page, tools);
+    await pointer(page);
+    const got = await page.evaluate(() => {
+      const had = window.strokes();
+      window.send("down", 12, "pen", 100, 200, { at: 100 });
+      window.send("move", 12, "pen", 150, 200, { at: 200 });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.send("move", 12, "pen", 200, 200, { at: 300 });
+      const same = document.getElementById("t-eraser").classList.contains("on");
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.send("move", 12, "pen", 250, 200, { at: 400, buttons: 3 });
+      const erases = document.getElementById("t-eraser").classList.contains("on");
+      window.send("up", 12, "pen", 250, 200, { at: 500 });
+      return [same, erases, window.strokes() - had];
+    });
+    // the first two are one contact, the eraser ends on the second one
+    assert.deepEqual(got, [false, true, 2]);
+  },
+
+  async "the side button of a pen opens no menu; the right button of the mouse does"(page, tools) {
+    await long(page, tools);
+    const cdp = await page.context().newCDPSession(page);
+    const right = async (pointerType, x, y) => {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "right", clickCount: 1, pointerType,
+          buttons: type === "mousePressed" ? 2 : 0, force: pointerType === "pen" ? 0.5 : 0 });
+      }
+      await page.waitForTimeout(100);
+      return page.locator("#menu").count();
+    };
+    for (const where of ["#canvas", "#tree .page"]) {
+      const at = await middle(page, where);
+      assert.equal(await right("pen", ...at), 0, where);
+      assert.equal(await right("mouse", ...at), 1, where);
+      await page.keyboard.press("Escape");
+    }
   },
 
   async "choosing the page that is open leaves the stroke alone"(page, tools) {

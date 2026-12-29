@@ -115,8 +115,8 @@ const TABLE_INIT = () => {
   t.stroke = (y) => {
     window.oxnote.setTool("pen");
     const v = t.viewer;
-    v.pointer_down("pen", 60, y, 0.9, NaN, NaN, performance.now());
-    for (let i = 1; i <= 20; i++) v.pointer_move(60 + i * 8, y + (i % 2) * 9, 0.9, NaN, NaN, performance.now());
+    v.pointer_down(1, 1, 60, y, 0.9, NaN, NaN, performance.now());
+    for (let i = 1; i <= 20; i++) window.oxnote.moveTo(60 + i * 8, y + (i % 2) * 9, 0.9, performance.now());
     v.pointer_up(performance.now());
     window.oxnote.setTool("hand");
   };

@@ -79,8 +79,7 @@ const STILL_MS = 500;
 //   moved(contact)        whether the view is another one than when its stroke ended
 //   changed()             `drawing` or `size` is another one
 export function contacts(page) {
-  // id -> {id, type, kind, state, last, moved, how}; `kind`: the type, or eraser; `last`: its last sample, null once
-  // it is apart
+  // id -> {id, type, state, last, moved, how}; `last`: its last sample, null once it is apart
   const all = new Map();
   let drawing = null;
   let size = 0;
@@ -140,9 +139,9 @@ export function contacts(page) {
       }
     },
     // the router took this press on the canvas; `state`: DRAWS or RESTS
-    begin(e, state, kind, at) {
+    begin(e, state, at) {
       const { pointerId: id, pointerType: type, timeStamp: moved } = e;
-      const c = { id, type, kind, state: null, last: at, moved, how: null };
+      const c = { id, type, state: null, last: at, moved, how: null };
       const pinch = c.type === "touch" && state === RESTS;
       for (const o of all.values()) if (pinch && o.type === "touch" && o.state !== SILENT) put(o, RESTS);
       // before the others go: it is never as if all had lifted
@@ -154,7 +153,7 @@ export function contacts(page) {
       const { pointerId: id, pointerType: type, timeStamp: moved } = e;
       const c = all.get(id);
       if (c) c.how = null;
-      else put({ id, type, kind: null, state: null, last: null, moved, how: null }, SILENT);
+      else put({ id, type, state: null, last: null, moved, how: null }, SILENT);
     },
     // a move with contact on the canvas: 0 it draws nothing, 1 it draws, 2 it draws and has begun with `first()`
     touch(e, first) {

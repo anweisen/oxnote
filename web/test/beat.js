@@ -222,8 +222,8 @@ async function beatChecks({
         };
       }
       window.oxnote.setTool("pen");
-      v.pointer_down("pen", 200, 200, 0.5, NaN, NaN, 1000);
-      for (let i = 1; i <= 20; i++) v.pointer_move(200 + i * 3, 200, 0.5, NaN, NaN, 1000 + i * 4);
+      v.pointer_down(1, 1, 200, 200, 0.5, NaN, NaN, 1000);
+      for (let i = 1; i <= 20; i++) window.oxnote.moveTo(200 + i * 3, 200, 0.5, 1000 + i * 4);
       v.frame(performance.now(), 0);
       v.pointer_cancel?.();
       Object.assign(gl, was);
@@ -330,7 +330,7 @@ async function beatChecks({
     );
 
     // input in step with the page's frames, as a held key or a finger: a frame for each, not for every second one
-    const inStep = () => page.evaluate(async () => {
+    const inStep = (way) => page.evaluate(async (way) => {
       const v = window.oxnote.viewer();
       const frame = v.frame.bind(v);
       let frames = 0;
@@ -353,19 +353,23 @@ async function beatChecks({
       window.oxnote.setTool("hand");
       pointer("pointerdown", 0);
       for (let i = 1; i <= 60; i++) {
-        pointer("pointermove", -i);
+        pointer("pointermove", -i * way);
         await next();
       }
-      pointer("pointerup", -60);
+      pointer("pointerup", -60 * way);
       delete v.frame;
       return frames;
-    });
+    }, way);
     // small, for a slow GPU gets fewer; and again on a busy machine
     const whole = page.viewportSize();
     await page.setViewportSize({ width: 420, height: 420 });
     await quiet(page);
-    let got = 0;
-    for (const end = Date.now() + 30000; got <= 45 && Date.now() < end; ) got = Math.max(got, await inStep());
+    let [got, way] = [0, 1];
+    for (const end = Date.now() + 30000; got <= 45 && Date.now() < end; ) {
+      got = Math.max(got, await inStep(way));
+      // back again: many rounds would leave the ink behind
+      way = -way;
+    }
     check(got > 45, `beat=worker: input in step with the frames gets all of them (${got} of 60)`);
     await page.setViewportSize(whole);
     await quiet(page);
@@ -578,7 +582,8 @@ self.cancelAnimationFrame = (id) => clearTimeout(id);
     const afterOnView = await viewState(page);
     const afterOnShot = await page.locator("#canvas").screenshot({ style: PAGE_ONLY });
     const counts = await page.evaluate(() => window.__canvasCounts);
-    const toolAfter = await page.evaluate(() => window.oxnote.viewer().shown_tool());
+    const toolsAfter = await page.evaluate(() => window.oxnote.viewer().tools());
+    const toolAfter = [toolsAfter & 255, toolsAfter >> 8 & 255];
     const canUndoAfter = await page.evaluate(() => window.oxnote.viewer().can_undo());
 
     check(
@@ -591,7 +596,10 @@ self.cancelAnimationFrame = (id) => clearTimeout(id);
         Math.abs(afterOnView.zoom - beforeView.zoom) < 0.001,
       `beat live: view preserved (${JSON.stringify(beforeView)} -> ${JSON.stringify(afterOnView)})`,
     );
-    check(toolAfter === "pen" && canUndoAfter, `beat live: tool (${toolAfter}) and undo (${canUndoAfter}) preserved`);
+    check(
+      toolAfter[0] === 1 && toolAfter[1] === 1 && canUndoAfter,
+      `beat live: tool (${toolAfter.join("/")}) and undo (${canUndoAfter}) preserved`,
+    );
     check(
       counts.length > 0 && counts.every((n) => n >= 1),
       `beat live: canvas never absent from DOM during swap (counts=${JSON.stringify(counts)})`,

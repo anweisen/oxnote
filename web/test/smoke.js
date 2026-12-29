@@ -38,6 +38,8 @@ const {
 const { notebookFiles, tabChecks } = require("./tabs.js");
 // for screenshots that compare the page: without the notices and scroll bars that lie over it
 const PAGE_ONLY = "#over { opacity: 0 !important }";
+// the devices as web/main.js numbers them for the viewer
+const [MOUSE, PEN, TOUCH] = [0, 1, 2];
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = {
@@ -508,7 +510,7 @@ async function hoverChecks(browser, errors) {
     const v = window.oxnote.viewer();
     const hover = v.hover.bind(v);
     const kinds = [];
-    v.hover = (kind, ...at) => (kinds.push(kind), hover(kind, ...at));
+    v.hover = (device, buttons, ...at) => (kinds.push(`${device} ${buttons}`), hover(device, buttons, ...at));
     const stage = document.getElementById("stage");
     const r = stage.getBoundingClientRect();
     const at = { clientX: r.left + 200, clientY: r.top + 200, bubbles: true };
@@ -522,7 +524,7 @@ async function hoverChecks(browser, errors) {
     delete v.hover;
     return kinds;
   });
-  check(kinds.join() === "pen,eraser", `hover: the eraser end shows the eraser, touch nothing (${kinds})`);
+  check(kinds.join() === "1 0,1 32", `hover: the eraser end shows the eraser, touch nothing (${kinds})`);
 
   // the page stops drawing: the cursor comes back, whatever the frame on screen shows
   await is(true, "none", "the eraser end's tip");
@@ -1363,9 +1365,13 @@ server.listen(0, async () => {
       document.getElementById("stage").addEventListener("pointermove", (e) => {
         if (e.pointerType === "mouse") window.__mouseMoves++;
       });
-      for (const name of ["pointer_down", "pointer_move", "pointer_up"]) {
+      for (const name of ["pointer_down", "pointer_moves", "pointer_up"]) {
         const f = v[name].bind(v);
-        v[name] = (...a) => (window.__calls.push([name, name === "pointer_down" ? a[1] : a[0]]), f(...a));
+        v[name] = (...a) => {
+          const at = { pointer_down: () => [a[2]], pointer_moves: () => window.oxnote.movesX(a[0]) }[name]?.() ?? [0];
+          window.__calls.push(...at.map((x) => [name, x]));
+          return f(...a);
+        };
       }
     });
     const cdp = await multi.context().newCDPSession(multi);
@@ -1397,12 +1403,12 @@ server.listen(0, async () => {
     const calls = await multi.evaluate(() => window.__calls);
     const mouseMoves = await multi.evaluate(() => window.__mouseMoves);
     const count = (n) => calls.filter((c) => c[0] === n).length;
-    const stray = calls.filter((c) => c[0] === "pointer_move" && c[1] > mb.width * 0.7 * dpr);
+    const stray = calls.filter((c) => c[0] === "pointer_moves" && c[1] > mb.width * 0.7 * dpr);
     check(mouseMoves > 0, `the mouse moved over the page during the pen stroke (${mouseMoves} events)`);
     const [downs, ups] = [count("pointer_down"), count("pointer_up")];
     check(downs === 1 && ups === 1, `one stroke, ended once (${downs} down, ${ups} up)`);
     check(calls.at(-1)?.[0] === "pointer_up", "the stroke ends with the pen's up, not the mouse's");
-    check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
+    check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_moves")})`);
     await multi.close();
 
     await hoverChecks(browser, errors);
@@ -1948,14 +1954,14 @@ server.listen(0, async () => {
     await drag(tx - 100, ty - 80, 120, 30);
     let got = await taken();
     check(
-      got.length === 2 && got[0][0] === "pointer_down" && got[0][1] === "touch" && got[1][0] === "pointer_up",
+      got.length === 2 && got[0][0] === "pointer_down" && got[0][1] === TOUCH && got[1][0] === "pointer_up",
       `a finger draws before a pen is seen: ${JSON.stringify(got)}`,
     );
     await pen("mousePressed", tx - 100, ty, true);
     for (let i = 1; i <= 10; i++) await pen("mouseMoved", tx - 100 + i * 12, ty, true);
     await pen("mouseReleased", tx + 20, ty, false);
     got = await taken();
-    check(got.length === 2 && got[0][1] === "pen", `the pen draws: ${JSON.stringify(got)}`);
+    check(got.length === 2 && got[0][1] === PEN, `the pen draws: ${JSON.stringify(got)}`);
     check((await touch.textContent("#touch")) === "Touch: pan", "after a pen, touch pans");
     const stored = () => touch.evaluate(() => JSON.parse(localStorage.getItem("oxnote-settings")));
     const remembered = await stored();
@@ -1987,7 +1993,7 @@ server.listen(0, async () => {
     await pen("mouseReleased", tx - 50, ty + 60, false);
     got = await taken();
     check(
-      got.length === 2 && got[0][1] === "pen" && got[1][0] === "pointer_up",
+      got.length === 2 && got[0][1] === PEN && got[1][0] === "pointer_up",
       `a palm neither draws nor ends the pen stroke: ${JSON.stringify(got)}`,
     );
     // the toggle makes fingers draw again
@@ -1995,7 +2001,7 @@ server.listen(0, async () => {
     await touch.waitForTimeout(400);
     await drag(tx - 100, ty - 120, 60, 0);
     got = await taken();
-    check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
+    check(got.length === 2 && got[0][1] === TOUCH, `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await stored()).touch === "draw", "the toggle is remembered");
     // M10-22: a second finger turns what the first one began into pan and zoom, a later one leaves the stroke alone
     const fittedShot = async () => {
@@ -2083,7 +2089,7 @@ server.listen(0, async () => {
     check(calls3.length === 0 && ink3 === blank3, `a 26 mm contact draws nothing (${ink3}): ${JSON.stringify(calls3)}`);
     const [calls4, ink4] = await contact(20);
     check(
-      calls4.length === 2 && calls4[0][1] === "touch" && ink4 > blank3,
+      calls4.length === 2 && calls4[0][1] === TOUCH && ink4 > blank3,
       `an 11 mm fingertip draws (${ink4}): ${JSON.stringify(calls4)}`,
     );
     await touch.waitForTimeout(400);
@@ -2298,7 +2304,7 @@ server.listen(0, async () => {
     check(got.length === 0 && moved(s0, s1), `Ctrl + left drag pans and draws nothing: ${got}, ${JSON.stringify(s1)}`);
     await mouseDrag(nc, nx - 200, ny, 80, 30);
     got = await takeDowns(navPage);
-    check(got.length === 1 && got[0] === "mouse", `a plain left drag draws: ${got}`);
+    check(got.length === 1 && got[0] === MOUSE, `a plain left drag draws: ${got}`);
     s0 = await viewState(navPage);
     await mouseDrag(nc, nx, ny, -40, -60, { button: "middle", buttons: 4 });
     s1 = await viewState(navPage);
@@ -2310,7 +2316,7 @@ server.listen(0, async () => {
     await navPage.evaluate(() => window.oxnote.setTool("hand"));
     await penDrag(nc, nx - 250, ny + 100);
     got = await takeDowns(navPage);
-    check(got.length === 1 && got[0] === "pen", `the pen writes with the hand selected: ${got}`);
+    check(got.length === 1 && got[0] === PEN, `the pen writes with the hand selected: ${got}`);
     await navPage.evaluate(() => window.oxnote.setTool("text"));
     await mouse(nc, "mousePressed", nx - 250, ny + 140, { pointerType: "pen" });
     await mouse(nc, "mouseReleased", nx - 250, ny + 140, { pointerType: "pen", buttons: 0 });
@@ -2321,7 +2327,7 @@ server.listen(0, async () => {
     await penDrag(nc, nx - 250, ny + 160);
     got = await takeDowns(navPage);
     const textBox = await navPage.evaluate(() => window.oxnote.viewer().editing_text());
-    check(got.length === 1 && got[0] === "pen" && !textBox, `text, then hand: the pen writes (${got}, box ${textBox})`);
+    check(got.length === 1 && got[0] === PEN && !textBox, `text, then hand: the pen writes (${got}, box ${textBox})`);
 
     // the toolbar shows the eraser while the pen's eraser end touches, then the selected tool again; CDP has no eraser
     // button (it derives `buttons` from `button`), so these are page events, and their pointer cannot be captured

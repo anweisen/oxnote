@@ -37,6 +37,17 @@ fn every_need_of_a_case_is_known_and_the_desktop_runs_them_all() {
 }
 
 #[test]
+fn what_a_host_lacks_is_the_same_for_tests_that_are_not_in_rust() {
+  let file: Value = serde_json::from_str(include_str!("../contracts/missing.json")).unwrap();
+  for host in Host::ALL {
+    let lacks = Need::ALL
+      .into_iter()
+      .filter_map(|need| Some((need.name().to_owned(), missing(host, need)?.into())));
+    assert_eq!(file[host.name()], Value::Object(lacks.collect()));
+  }
+}
+
+#[test]
 fn shortcuts() {
   for case in cases(include_str!("../contracts/shortcuts.json")) {
     let held = |name: &str| case["held"].as_array().unwrap().iter().any(|h| h == name);

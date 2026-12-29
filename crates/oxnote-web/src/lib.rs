@@ -5,6 +5,7 @@ pub mod how;
 pub mod keys;
 pub mod lazy;
 pub mod notebook;
+pub mod pen;
 pub mod said;
 pub mod scroll;
 pub mod settings;

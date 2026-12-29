@@ -24,7 +24,7 @@ function reach({ contacts, DRAWS, RESTS }, state, type = "pen") {
   });
   if (state !== "none") {
     all.press(event(1, type, 0, { isPrimary: true }));
-    all.begin(event(1, type, 0), state === "rests" ? RESTS : DRAWS, type, "p0");
+    all.begin(event(1, type, 0), state === "rests" ? RESTS : DRAWS, "p0");
     if (state === "cut") all.cut();
     if (state === "silent" || state === "apart") all.hide();
     if (state === "apart") all.hover(event(1, type, 1));
@@ -45,12 +45,12 @@ const TABLE = [
   ["a finger goes down beside", "pen", press(2, "touch", 900, { isPrimary: true }), "draws cut rests silent apart"],
   ["the mouse goes down at once", "pen", press(2, "mouse", 400, { isPrimary: true }), "draws cut rests silent apart"],
   ["the mouse goes down later", "pen", press(2, "mouse", 600, { isPrimary: true }), "silent! silent none silent apart"],
-  ["the pen takes the canvas from a mouse", "mouse", (a, { DRAWS }) => a.begin(event(2, "pen", 9), DRAWS, "pen", "q"),
+  ["the pen takes the canvas from a mouse", "mouse", (a, { DRAWS }) => a.begin(event(2, "pen", 9), DRAWS, "q"),
     "none! none none none none"],
   // the router took the stroke back: nothing to end
-  ["the pen takes the canvas from a finger", "touch", (a, { DRAWS }) => a.begin(event(2, "pen", 9), DRAWS, "pen", "q"),
+  ["the pen takes the canvas from a finger", "touch", (a, { DRAWS }) => a.begin(event(2, "pen", 9), DRAWS, "q"),
     "none none none none none"],
-  ["a second finger pinches", "touch", (a, { RESTS }) => a.begin(event(2, "touch", 9), RESTS, "touch", "q"),
+  ["a second finger pinches", "touch", (a, { RESTS }) => a.begin(event(2, "touch", 9), RESTS, "q"),
     "rests rests rests silent apart"],
   ["it moves on", "pen", move, "draws draws rests draws draws"],
   ["it moves without contact", "pen", (a) => a.hover(event(1, "pen", 9)), "apart! apart none apart apart"],
@@ -131,7 +131,7 @@ async function table() {
   assert.deepEqual(goes("silent", true), [0, ["go silent p0 how"], null]);
   // the canvas goes back to the one that had it first, and the other one does not get it again
   const { all, told } = reach(module, "silent");
-  all.begin(event(2, "mouse", 5), module.DRAWS, "mouse", "q0");
+  all.begin(event(2, "mouse", 5), module.DRAWS, "q0");
   assert.equal(move(all), 1);
   assert.deepEqual(told, ["stop", "free", "go silent p0 how"]);
   assert.equal(all.touch(event(2, "mouse", 9), () => "q1"), 0);
@@ -230,7 +230,7 @@ async function random(seed, steps) {
     if (!state && waited && type !== "touch") fail(`the canvas is stuck: ${id} is ignored`);
     if (!state) return;
     const at = point(id);
-    all.begin(e, state, type, at);
+    all.begin(e, state, at);
     if (state !== DRAWS) return;
     if (stroke) fail(`${id} begins while ${stroke.id} draws`);
     r.drew = true;

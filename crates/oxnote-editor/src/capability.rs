@@ -19,6 +19,17 @@ pub enum Host {
   Web,
 }
 
+impl Host {
+  pub const ALL: [Host; 2] = [Host::Desktop, Host::Web];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Host::Desktop => "desktop",
+      Host::Web => "web",
+    }
+  }
+}
+
 impl Need {
   pub const ALL: [Need; 2] = [Need::PenReport, Need::EventTime];
 
@@ -38,10 +49,7 @@ impl Need {
 /// Why `host` lacks `need`; `None` if it has it.
 pub fn missing(host: Host, need: Need) -> Option<&'static str> {
   match (host, need) {
-    (Host::Desktop, Need::PenReport | Need::EventTime) => None,
+    (Host::Desktop, _) | (Host::Web, Need::EventTime) => None,
     (Host::Web, Need::PenReport) => Some("browsers offer the other collections of the device over WebHID, not the pen"),
-    (Host::Web, Need::EventTime) => {
-      Some("Event.timeStamp cannot be set: the case runs against the wasm module instead")
-    }
   }
 }

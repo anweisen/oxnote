@@ -74,14 +74,14 @@ const prepare = (page, tools) =>
       },
       down: (tool, y, at = performance.now()) => {
         v.set_tool(tool);
-        v.pointer_down("mouse", 500, y, -1, NaN, NaN, at);
+        v.pointer_down(0, 1, 500, y, -1, NaN, NaN, at);
       },
       up: () => v.pointer_up(performance.now()),
       stroke(y) {
         // points keep their time: strokes that are compared have the same
         const at = performance.now();
         t.down("pen", y, at);
-        v.pointer_move(600, y + 30, -1, NaN, NaN, at);
+        window.oxnote.moveTo(600, y + 30, -1, at);
         t.up();
       },
       type(s) {

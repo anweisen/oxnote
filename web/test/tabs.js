@@ -899,7 +899,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         window.oxnote.setTool("pen");
         const v = window.oxnote.viewer();
         window.__calls = [];
-        for (const name of ["pointer_move", "pointer_up", "pointer_cancel"]) {
+        for (const name of ["pointer_moves", "pointer_up", "pointer_cancel"]) {
           const f = v[name].bind(v);
           v[name] = (...a) => (window.__calls.push(name), f(...a));
         }
@@ -2799,9 +2799,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         const v = window.oxnote.viewer();
         window.oxnote.setTool("pen");
         for (let n = 0; n < 300; n++) {
-          v.pointer_down("mouse", 100 + (n % 50) * 10, 100 + n / 4, -1, NaN, NaN, n * 300);
+          v.pointer_down(0, 1, 100 + (n % 50) * 10, 100 + n / 4, -1, NaN, NaN, n * 300);
           for (let i = 1; i < 12; i++) {
-            v.pointer_move(100 + (n % 50) * 10 + i * 9, 100 + n / 4 + (i % 3), -1, NaN, NaN, n * 300 + i * 8);
+            window.oxnote.moveTo(100 + (n % 50) * 10 + i * 9, 100 + n / 4 + (i % 3), -1, n * 300 + i * 8);
           }
           v.pointer_up(n * 300 + 100);
         }
@@ -2819,8 +2819,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         [...document.querySelectorAll("#tree .page")].find((el) => el.textContent === "Slow").click();
         const opening = v.opening();
         performance.now = now;
-        v.pointer_down("mouse", 300, 300, -1, NaN, NaN, 900000);
-        v.pointer_move(350, 340, -1, NaN, NaN, 900010);
+        v.pointer_down(0, 1, 300, 300, -1, NaN, NaN, 900000);
+        window.oxnote.moveTo(350, 340, -1, 900010);
         v.pointer_up(900020);
         v.pause("the drive is away");
         return opening;

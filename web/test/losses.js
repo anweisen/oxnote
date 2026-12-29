@@ -153,8 +153,11 @@ module.exports = async function lossChecks({ browser, start, check, pickFolder, 
       await lose(page);
       await page.waitForFunction(() => window.oxnote.presenter.stats().switches === 1, null, { timeout: 15000 }).catch(() => {});
       await quiet(page).catch(() => {});
-      const after = await page.evaluate(() => [window.oxnote.viewer().view_state(), window.oxnote.viewer().shown_tool()]);
-      check(after[0] === view && after[1] === "lasso", `${name}: view and tool stay (${after[1]})`);
+      const after = await page.evaluate(() => [window.oxnote.viewer().view_state(), window.oxnote.viewer().tools()]);
+      check(
+        after[0] === view && (after[1] & 255) === 5 && (after[1] >> 8 & 255) === 5,
+        `${name}: view and tool stay (${after[1]})`,
+      );
       const px = await changedPixels(page, before, await shot(page));
       check(px < 60, `${name}: the page shows as before without input (${px} px differ)`);
       if (await draws(page, name)) check(is.test(await backend(page)), `${name}: again with it (${await backend(page)})`);

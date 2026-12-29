@@ -151,18 +151,17 @@ const pointersDown = contacts({
     viewer.stop_motion();
     if (c.state === SILENT) {
       const seen = viewer.pen_seen();
-      const route = viewer.route_on(c.id, c.type, at[0], at[1], e.timeStamp, e.width, e.height);
+      const route = viewer.route_on(c.id, deviceOf(e), at[0], at[1], e.timeStamp, e.width, e.height);
       if (seen !== viewer.pen_seen()) saveSettings();
-      if (route === "gesture") return RESTS;
-      if (route === "ignore") return null;
+      if (route === GESTURE) return RESTS;
+      if (route === IGNORED) return null;
       try {
         $("stage").setPointerCapture(c.id);
       } catch {}
     }
-    if (!c.how) c.kind = kindOf(e);
     beginStroke();
-    if (c.how) viewer.pointer_on(c.kind, c.how.stroke, ...at);
-    else viewer.pointer_down(c.kind, ...at);
+    if (c.how) viewer.pointer_on(deviceOf(e), e.buttons, c.how.stroke, ...at);
+    else viewer.pointer_down(deviceOf(e), e.buttons, ...at);
     return DRAWS;
   },
   changed() {
@@ -1437,15 +1436,40 @@ let canvasRect = null;
 const rectOf = () => (canvasRect ??= canvas.getBoundingClientRect());
 const forgetRect = () => (canvasRect = null);
 
-// canvas pixel position, pressure (-1: none), tilt and azimuth (NaN: none), time
-function sample(e) {
+// how the viewer numbers what a pointer is, and what it answers of one that goes down
+const DEVICES = { mouse: 0, pen: 1, touch: 2 };
+const deviceOf = (e) => DEVICES[e.pointerType] ?? DEVICES.mouse;
+const [IGNORED, , PANS, GESTURE] = [0, 1, 2, 3];
+const SAMPLE = 6;
+
+// writes where and how `e` was into `to` from `at` on: x, y, pressure, tilt, azimuth, time
+function read(e, to, at = 0) {
   const dpr = window.devicePixelRatio || 1;
   const r = rectOf();
-  const pressure = e.pointerType === "mouse" ? -1 : e.pressure;
   const pen = e.pointerType === "pen" && e.altitudeAngle !== undefined;
-  const tilt = pen ? Math.PI / 2 - e.altitudeAngle : NaN;
-  const azimuth = pen ? e.azimuthAngle : NaN;
-  return [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr, pressure, tilt, azimuth, e.timeStamp];
+  to[at] = (e.clientX - r.left) * dpr;
+  to[at + 1] = (e.clientY - r.top) * dpr;
+  to[at + 2] = e.pointerType === "mouse" ? -1 : e.pressure;
+  to[at + 3] = pen ? Math.PI / 2 - e.altitudeAngle : NaN;
+  to[at + 4] = pen ? e.azimuthAngle : NaN;
+  to[at + 5] = e.timeStamp;
+  return to;
+}
+const sample = (e) => read(e, new Array(SAMPLE));
+// for what is looked at once and not kept
+const here = new Array(SAMPLE);
+
+// the memory of the module, and in it the place where the viewer reads the samples of a move
+let memory = null;
+let sampled = null;
+let sampledOf = null;
+function samplePlace() {
+  // memory that has grown is another one
+  if (sampledOf !== viewer || sampled.buffer !== memory.buffer) {
+    sampledOf = viewer;
+    sampled = new Float64Array(memory.buffer, viewer.samples(), viewer.samples_max() * SAMPLE);
+  }
+  return sampled;
 }
 
 // this browser's device id (its edits go to its own log in the notebook folder) and how far the logs go that it wrote:
@@ -1551,21 +1575,25 @@ function saveButton() {
   $("save").disabled = !folder || !(n || unsaved());
 }
 
+// the eraser while the pen erases or would, else the selected tool
+function showTool() {
+  const now = viewer.tools();
+  if (now === displayed) return;
+  displayed = now;
+  const [shown, chosen] = [tools[now & 255], tools[now >> 8]];
+  for (const tool of tools) {
+    const button = $("t-" + tool);
+    button.classList.toggle("on", tool === shown);
+    button.setAttribute("aria-pressed", tool === shown);
+  }
+  const temporary = shown === "eraser" && chosen !== shown;
+  $("t-eraser").classList.toggle("temporary", temporary);
+  $("t-eraser").setAttribute("aria-label", temporary ? t.temporary_eraser : t.tool_eraser);
+}
+
 function afterEdit(requestDraw = true) {
   if (!viewer) return;
-  // the eraser while the pen erases, else the selected tool
-  const shown = viewer.shown_tool();
-  if (shown !== displayed) {
-    displayed = shown;
-    for (const tool of tools) {
-      const button = $("t-" + tool);
-      button.classList.toggle("on", tool === shown);
-      button.setAttribute("aria-pressed", tool === shown);
-    }
-    const temporary = shown === "eraser" && chosenTool !== shown;
-    $("t-eraser").classList.toggle("temporary", temporary);
-    $("t-eraser").setAttribute("aria-label", temporary ? t.temporary_eraser : t.tool_eraser);
-  }
+  showTool();
   tellError();
   waitOver();
   saveButton();
@@ -2194,15 +2222,13 @@ window.addEventListener("oxnote-language", () => {
   }
 });
 
-const kindOf = (e) => (e.pointerType === "pen" && (e.buttons & 32 || e.button === 5) ? "eraser" : e.pointerType);
-
 function beginStroke() {
   // The editor takes keyboard input immediately, even before the browser's mousedown moves focus.
   if (document.activeElement.closest("aside, nav")) document.activeElement.blur();
   bars.gone();
 }
 
-// a pen's button or eraser end can be pressed in the air
+// whether the browser says that it touches: a pen's button or eraser end can be pressed in the air
 const touches = ({ pointerType, buttons, pressure }) =>
   pointerType === "touch" || (pointerType === "pen" ? !!(buttons & 1) || (buttons && pressure > 0) : !!(buttons & 5));
 const inAir = (e) => e.pointerType === "pen" && !touches(e);
@@ -2229,12 +2255,16 @@ function input() {
   // the tip of a pen or mouse that hovers over the page, where it would draw (the viewer knows); none for a finger,
   // with Ctrl (pans) or without the window's focus
   let focused = true;
+  let hovers = false;
+  let hoverType = "";
   const unhover = () => {
-    if (viewer?.hover_end()) redraw();
+    if (hovers && viewer?.hover_end()) redraw();
+    hovers = false;
+    hoverType = "";
   };
   const hover = (e) => {
-    // a hovering pen reports its side button or eraser end as pressed, but no pressure
-    const lifted = !e.buttons || (e.pointerType === "pen" && e.pressure === 0);
+    // a hovering pen reports its side button or eraser end as pressed, without contact
+    const lifted = e.pointerType === "pen" ? !touches(e) : !e.buttons;
     const over = e.target === stage || e.target === canvas;
     if (e.pointerType === "touch") return;
     const busy = pointersDown.busy;
@@ -2243,10 +2273,22 @@ function input() {
       overBar = onBar;
       showCursor();
     }
-    if (!focused || !lifted || !over || busy || onBar || e.ctrlKey || e.metaKey) return unhover();
-    const [x, y] = sample(e);
-    if (viewer.hover(e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType, x, y)) redraw();
+    if (!focused || !lifted || !over || busy || onBar || (e.pointerType !== "pen" && (e.ctrlKey || e.metaKey))) {
+      return unhover();
+    }
+    const [x, y] = read(e, here);
+    hovers = true;
+    hoverType = e.pointerType;
+    if (viewer.hover(deviceOf(e), e.buttons, x, y)) redraw();
     showCursor();
+  };
+  // a pen without contact: a palm that drew before it came is dropped by the viewer
+  const air = (e) => {
+    const said = viewer.pen_hover(e.buttons, e.timeStamp);
+    if (said & 1) saveSettings();
+    if (said & 2) pointersDown.palm();
+    if (said & 6) afterEdit();
+    else if (said & 8) showTool();
   };
   // no name for the first canvas here: this scope lives as long as the page and would keep its context
   canvas.addEventListener("webglcontextlost", (e) => canvas === e.target && onContextLost());
@@ -2254,67 +2296,68 @@ function input() {
   window.addEventListener("blur", () => {
     focused = false;
     unhover();
+    if (viewer?.pen_leave()) showTool();
     viewer?.cancel_all_key_repeats();
   });
-  window.addEventListener("keydown", (e) => (e.key === "Control" || e.key === "Meta") && unhover(), true);
+  window.addEventListener("keydown", (e) => (e.key === "Control" || e.key === "Meta") && hoverType !== "pen" && unhover(), true);
   stage.addEventListener("pointerenter", forgetRect);
   new MutationObserver(forgetRect).observe(document.documentElement, { attributeFilter: ["data-dock"] });
   stage.addEventListener("pointerdown", (e) => {
     if (!viewer) return;
     forgetRect();
     if (!pointersDown.busy && bars.press(e)) return stage.setPointerCapture(e.pointerId);
-    if (inAir(e)) return pointersDown.near(e);
+    if (inAir(e)) {
+      air(e);
+      hover(e);
+      return pointersDown.near(e);
+    }
     unhover();
     // a stroke during a fling or zoom draws where it touched
     viewer.stop_motion();
     const seen = viewer.pen_seen();
-    const [x, y, ...rest] = sample(e);
+    const at = sample(e);
+    const [x, y] = at;
     const ctrl = e.ctrlKey || e.metaKey;
-    const route = viewer.route_down(e.pointerId, e.pointerType, x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
+    const route = viewer.route_down(e.pointerId, deviceOf(e), x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
     if (seen !== viewer.pen_seen()) saveSettings();
-    if (route === "ignore") return;
+    if (route === IGNORED) return;
     stage.setPointerCapture(e.pointerId);
-    const kind = kindOf(e);
-    // `pan`: the router drags the view, `gesture`: fingers do; a read-only notebook takes no edits (the pen does
-    // nothing there)
-    const draws = route !== "gesture" && route !== "pan" && selected >= 0 && viewer.editable() && !paused();
-    pointersDown.begin(e, draws ? DRAWS : RESTS, kind, [x, y, ...rest]);
-    if (route === "gesture") afterEdit();
+    // a read-only notebook takes no edits (the pen does nothing there)
+    const draws = route !== GESTURE && route !== PANS && selected >= 0 && viewer.editable() && !paused();
+    pointersDown.begin(e, draws ? DRAWS : RESTS, at);
+    if (route === GESTURE) afterEdit();
     if (!draws) return;
     beginStroke();
-    viewer.pointer_down(kind, x, y, ...rest);
+    viewer.pointer_down(deviceOf(e), e.buttons, ...at);
     afterEdit();
   });
   stage.addEventListener("pointermove", (e) => {
     if (!viewer || bars.move(e)) return;
     const contact = touches(e);
-    const air = !contact && e.pointerType === "pen";
-    if (air) {
-      // a palm that drew before the pen came is dropped by the viewer
-      const hover = viewer.pen_hover(e.timeStamp);
-      if (hover.includes("first")) saveSettings();
-      if (hover.includes("cancel")) pointersDown.palm();
-      if (hover.includes("cancel") || hover.includes("retract")) afterEdit();
-    }
+    const lifted = !contact && e.pointerType === "pen";
+    if (lifted) air(e);
     hover(e);
     // a contact that grows into a palm stops drawing and panning
     if (e.pointerType === "touch" && viewer.touch_size(e.pointerId, e.width, e.height)) {
       pointersDown.grown(e.pointerId);
       afterEdit();
     }
-    if (air && e.buttons) return pointersDown.near(e);
+    if (lifted && e.buttons) return pointersDown.near(e);
     const events = e.getCoalescedEvents?.();
     const samples = events?.length ? events : [e];
     const draws = contact ? pointersDown.touch(e, () => sample(samples[0])) : 0;
-    const [x, y] = sample(e);
-    if (viewer.route_move(e.pointerId, x, y, e.timeStamp) === "view") redrawInput();
+    const [x, y] = read(e, here);
+    if (viewer.route_move(e.pointerId, x, y, e.timeStamp)) redrawInput();
     if (!draws) return;
-    const { drawing } = pointersDown;
     // the first one can have begun the stroke
-    for (let i = draws - 1; i < samples.length; i++) {
-      drawing.last = sample(samples[i]);
-      viewer.pointer_move(...drawing.last);
+    for (let i = draws - 1, n = 0; i < samples.length; i++) {
+      const place = samplePlace();
+      read(samples[i], place, n++ * SAMPLE);
+      if (n * SAMPLE < place.length && i < samples.length - 1) continue;
+      viewer.pointer_moves(n, e.buttons, e.timeStamp);
+      n = 0;
     }
+    read(samples.at(-1), pointersDown.drawing.last);
     afterEdit();
   });
   window.addEventListener("pointermove", (e) => {
@@ -2325,6 +2368,8 @@ function input() {
   // no lift reaches a page that is hidden or frozen
   const allLost = () => {
     pointersDown.hide();
+    unhover();
+    if (viewer?.pen_leave()) showTool();
     bars.leave();
     bars.cancel();
   };
@@ -2332,14 +2377,18 @@ function input() {
   window.addEventListener("pagehide", allLost);
   const up = (e) => {
     if (bars.release(e) || !viewer) return;
-    const route = viewer.route_up(e.pointerId, e.timeStamp);
+    const near = e.pointerType === "pen" && pointersDown.state(e.pointerId) === SILENT;
+    const said = viewer.lift(e.pointerId, deviceOf(e), e.buttons, e.timeStamp);
     // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
-    if (route === "release" && e.type === "pointerup") redrawInput();
-    else if (route === "release") viewer.stop_motion();
+    if (said & 1 && e.type === "pointerup") redrawInput();
+    else if (said & 1) viewer.stop_motion();
+    if (said & 2) showTool();
     pointersDown.up(e);
+    // a button let go in the air; after a stroke the tip waits for the next move
+    if (near && e.type === "pointerup" && !touches(e)) hover(e);
   };
   stage.addEventListener("pointerleave", (e) => {
-    if (e.pointerType === "pen") viewer?.pen_leave();
+    if (e.pointerType === "pen" && viewer?.pen_leave()) showTool();
     if (e.pointerType !== "touch") unhover();
     pointersDown.leave(e.pointerId);
     bars.leave();
@@ -2348,7 +2397,14 @@ function input() {
   stage.addEventListener("pointercancel", up);
   stage.addEventListener("pointercancel", unhover);
   // a pointer that lost its capture without an up (a capture that failed) must not keep the others out
-  stage.addEventListener("lostpointercapture", (e) => bars.release(e) || pointersDown.lost(e.pointerId));
+  stage.addEventListener("lostpointercapture", (e) => {
+    if (bars.release(e)) return;
+    const had = e.pointerType === "pen" && !!pointersDown.state(e.pointerId);
+    pointersDown.lost(e.pointerId);
+    if (!had) return;
+    if (hoverType === "pen") unhover();
+    if (viewer?.pen_leave()) showTool();
+  });
   // a touchpad pinch is a wheel event with ctrlKey set and no Ctrl key held
   let ctrlHeld = false;
   for (const type of ["keydown", "keyup"]) {
@@ -2563,6 +2619,7 @@ async function main() {
   sturdyContexts();
   const early = presenter.early();
   const wasm = await init({ module_or_path: window.wasmModule });
+  memory = wasm.memory;
   $("build").textContent = `oxnote ${build_info()}`; // i18n-ok: build label
   [canvas.width, canvas.height] = presenter.size();
   try {
@@ -2590,6 +2647,13 @@ async function main() {
     open,
     viewer: () => viewer,
     setTool,
+    // what an event of the pointer that draws does
+    moveTo(x, y, pressure, ms) {
+      samplePlace().set([x, y, pressure, NaN, NaN, ms]);
+      viewer.pointer_moves(1, 1, ms);
+    },
+    // the first numbers of the samples that `pointer_moves` gets
+    movesX: (n) => Array.from({ length: n }, (_, i) => samplePlace()[i * SAMPLE]),
     pdfMode: () => (worker ? "worker" : "inline"),
     presenter,
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),

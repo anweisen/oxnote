@@ -500,8 +500,8 @@ Verify: two devices, one marks a cell while the other one types in the same and 
 
 ### M18-13 The side button of the pen erases in the web app as on the desktop
 
-Status: the shared rule is built and the desktop uses it (2026-12-29); the web half is open. The desktop half was fixed
-on 2026-12-21 (M10-11).
+Status: implemented (2026-12-29), one shared rule for desktop and web; the check with real pens is open. The desktop half
+was fixed on 2026-12-21 (M10-11).
 
 Built: `PenButtons` in `oxnote-editor/src/pen.rs`. It takes one report (`PenFlags`: side button and eraser, `PenTip`: in
 the air, lands, on), the kind it draws with and whether the pen's own report spoke, and says what the report means
@@ -510,9 +510,18 @@ rule takes 5.1 ns per event (4.7 ns before). The cases are `oxnote-editor/contra
 runs against the shared code, through the translation of the Windows messages (`oxnote-desktop/src/pen.rs`) and through
 the automation channel of the app.
 
-Open, web half: `web/main.js` (`kindOf`) and `web/contacts.js` translate into `PenFlags` and `PenTip` and call the shared
-rule in the call that passes the pen event anyway; a lift that `contacts.js` only guesses is not told to the rule; the
-cases run in the browser; the side button does not open the menu of the right mouse button.
+Web: the page passes the device and `buttons` as numbers in the calls it makes for a pen event anyway, and the `Viewer`
+asks `PenButtons` (`oxnote-web/src/pen.rs` translates). All samples of a move go over in one call, through a buffer in
+the memory of the wasm module, without an allocation. Pressed while the pen draws, the side button ends the stroke and
+the eraser goes on, and back; over the page the toolbar shows the tool that would come. The side button opens no menu,
+as pointer event or as `contextmenu`. A lift that `contacts.js` only guesses is not told to the rule. The cases run in
+the browser as pointer events (`web/test/overlays.js`); those that need the pen's own report are named as not run, with
+the reason from the capability table (`contracts/missing.json`, which a native test keeps equal to it).
+
+A pen with Ctrl held draws on the web too, as on the desktop: it was taken for a mouse and moved the page.
+
+Differs (open on the desktop): with the Text tool the desktop treats the pen as a mouse, while the web follows the
+shared rule and erases with the side button and the eraser end.
 
 Open, checks: Windows with the real pen (side button pressed in the air, before the touch and while drawing: as before);
 on macOS the desktop app does not read a pen yet, so there is nothing to check.
@@ -520,12 +529,12 @@ on macOS the desktop app does not read a pen yet, so there is nothing to check.
 Report: in the web app the eraser is only chosen if the side button is held before the pen comes near the screen. Pressed
 while the pen hovers or draws, it is ignored.
 
-What the code does:
+What the code did:
 
 - The desktop erases with the side button (barrel) and with the eraser flags, and a press or release while drawing ends
   the stroke and goes on with the other tool (since 2026-12-29 the shared rule above).
-- The web has a rule of its own (`kindOf` in `web/main.js`): only the eraser flag erases (`buttons & 32`), the side button
-  (`buttons & 2`) draws, and the tool is chosen once, when the pen touches.
+- The web had a rule of its own (`kindOf` in `web/main.js`): only the eraser flag erased (`buttons & 32`), the side button
+  (`buttons & 2`) drew, and the tool was chosen once, when the pen touched.
 - Windows fixes the eraser flags of a pointer when the pen comes into range. The desktop reads the reports of the pen
   itself for that.
 - Measured (user, S Pen, Chrome 159 on Windows, 2026-12-29, page with the raw events): pressed while the pen hovers or

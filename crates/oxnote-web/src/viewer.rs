@@ -12,6 +12,7 @@ use oxnote_canvas::{
 use oxnote_core::{
   AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageId, PageResources, Point, Rect, Stroke, StrokeId,
 };
+use oxnote_editor::pen::{PenButtons, PenStep, PenTip};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
 use oxnote_editor::{
@@ -34,6 +35,7 @@ use crate::notebook::{
   AssetFetch, FolderNews, HeldLocks, Inserted, Opened, PageStorage, TreeRefusal, lock_candidates, open_files,
   tree_from_index,
 };
+use crate::pen;
 use crate::said::{self, Reason, Why, sync_json};
 use crate::scroll;
 use crate::settings::merge;
@@ -57,35 +59,31 @@ const LINE_PX: f32 = 40.0;
 /// A CSS pixel is 1/96 inch.
 const MM_PER_CSS_PX: f32 = 25.4 / 96.0;
 
-fn route_name(r: Route) -> &'static str {
+/// What [`Viewer::route_down`] and [`Viewer::route_on`] answer.
+fn route_code(r: Route) -> u8 {
   match r {
-    Route::Ignore => "ignore",
-    Route::Pointer => "pointer",
-    Route::CancelThenPointer => "cancel",
-    Route::EndThenPointer => "end",
-    Route::Pan => "pan",
-    Route::Gesture => "gesture",
-    Route::View { .. } => "view",
-    Route::Release => "release",
+    Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => 1,
+    Route::Pan => 2,
+    Route::Gesture | Route::View { .. } | Route::Release => 3,
+    Route::Ignore => 0,
   }
 }
 
-fn pointer_kind(name: &str) -> PointerKind {
-  match name {
-    "pen" => PointerKind::Pen,
-    "eraser" => PointerKind::Eraser,
-    "touch" => PointerKind::Touch,
-    _ => PointerKind::Mouse,
+/// The tools as [`Viewer::tools`] numbers them, in the order of the toolbar (`tools` in `web/main.js`).
+fn tool_code(tool: Option<Tool>) -> u32 {
+  match tool {
+    None => 0,
+    Some(Tool::Pen) => 1,
+    Some(Tool::Pencil) => 2,
+    Some(Tool::Highlighter) => 3,
+    Some(Tool::Eraser) => 4,
+    Some(Tool::Lasso) => 5,
+    Some(Tool::Text) => 6,
   }
 }
 
-fn device_named(pointer_type: &str) -> Device {
-  match pointer_type {
-    "pen" => Device::Pen,
-    "touch" => Device::Touch,
-    _ => Device::Mouse,
-  }
-}
+/// Pointer samples that fit into [`Viewer::samples`], six numbers each: x, y, pressure, tilt, azimuth, time.
+const SAMPLES: usize = 64;
 
 fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
@@ -182,6 +180,17 @@ pub struct Viewer {
   tiles_inline: u32,
   /// `None`: the hand.
   tool: Option<Tool>,
+  /// What the buttons of the pen mean.
+  pen: PenButtons,
+  /// The pen hovers or draws as an eraser: shown as the tool.
+  pen_erases: bool,
+  /// The pointer whose stroke is in progress is a pen: its buttons may change what it does.
+  pen_draws: bool,
+  /// Written by the page ([`Self::samples`]), and the same as they are read.
+  samples: Box<[f64; SAMPLES * 6]>,
+  moved: Vec<PointerAt>,
+  /// The memory for them on the page.
+  on_page: Vec<Sample>,
   /// What the last `pointer_down` draws with.
   how: How,
   error: Option<Why>,
@@ -509,6 +518,12 @@ impl Viewer {
       pdf_worker: false,
       tiles_inline: 0,
       tool: None,
+      pen: PenButtons::default(),
+      pen_erases: false,
+      pen_draws: false,
+      samples: Box::new([0.0; SAMPLES * 6]),
+      moved: Vec::with_capacity(SAMPLES),
+      on_page: Vec::with_capacity(SAMPLES),
       how: How {
         tool: Tool::Pen,
         settings: Settings::default(),
@@ -1005,6 +1020,9 @@ impl Viewer {
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
+    self.pen.ends();
+    self.pen_draws = false;
+    self.pen_shows(PointerKind::Pen);
     if !self.pages.is_empty() {
       self.show_page(0);
     }
@@ -1183,21 +1201,12 @@ impl Viewer {
     }
   }
 
-  /// The tool the toolbar highlights: `eraser` while the pen erases, else the selected one (`hand` for none).
-  pub fn shown_tool(&self) -> String {
-    if self.opened.as_ref().is_some_and(|o| o.editor.erasing()) {
-      return "eraser".into();
-    }
-    match self.tool {
-      None => "hand",
-      Some(Tool::Highlighter) => "marker",
-      Some(Tool::Eraser) => "eraser",
-      Some(Tool::Lasso) => "lasso",
-      Some(Tool::Text) => "text",
-      Some(Tool::Pen) => "pen",
-      Some(Tool::Pencil) => "pencil",
-    }
-    .into()
+  /// The tool the toolbar highlights (the eraser while the pen erases or hovers as one), and from bit 8 on the selected
+  /// one: 0 the hand, then the others in the order of the toolbar.
+  pub fn tools(&self) -> u32 {
+    let erases = self.pen_erases || self.opened.as_ref().is_some_and(|o| o.editor.erasing());
+    let shown = if erases { Some(Tool::Eraser) } else { self.tool };
+    tool_code(shown) | tool_code(self.tool) << 8
   }
 
   /// Whether pointer input goes to the editor (a tool other than the hand on an editable notebook).
@@ -1205,10 +1214,21 @@ impl Viewer {
     self.tool.is_some() && self.editable()
   }
 
-  /// A pointer goes down at canvas pixel (`x`, `y`). `kind`: `pen`, `eraser`, `touch` or `mouse`; pressure 0..1 (or
-  /// negative for none), tilt and azimuth in radians (NaN for none), `t_ms` from `performance.now()`.
+  /// A pointer goes down at canvas pixel (`x`, `y`). `device`: 0 mouse, 1 pen, 2 touch; `buttons` as
+  /// `PointerEvent.buttons`; pressure 0..1 (or negative for none), tilt and azimuth in radians (NaN for none), `t_ms`
+  /// as `PointerEvent.timeStamp`.
   #[allow(clippy::too_many_arguments)]
-  pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
+  pub fn pointer_down(
+    &mut self,
+    device: u8,
+    buttons: u16,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    tilt: f32,
+    azimuth: f32,
+    t_ms: f64,
+  ) {
     let at = PointerAt {
       x,
       y,
@@ -1217,26 +1237,15 @@ impl Viewer {
       azimuth,
       t_ms,
     };
-    let (kind, tool, now) = (pointer_kind(kind), self.tool, now_ms());
-    self.how = How {
-      tool: match kind {
-        PointerKind::Eraser => Tool::Eraser,
-        _ => tool.unwrap_or_else(|| self.writing_tool()),
-      },
-      settings: self.settings,
-    };
-    let types = tool == Some(Tool::Text) && kind != PointerKind::Eraser && self.editable();
-    let edits = self.paused().is_none();
-    let draws = kind != PointerKind::Eraser && tool.is_some_and(|t| t.ink().is_some());
-    if edits
-      && draws
-      && let Some(p) = self.preparing.as_mut().filter(|p| p.switch)
-    {
-      p.made.strokes += 1;
+    let kind = self.pointer_kind(device, buttons);
+    self.pen_draws = pen::device(device) == Device::Pen;
+    if self.pen_draws {
+      self.pen.step(kind, PenTip::Lands, t_ms as u32);
+      self.pen_shows(kind);
+    } else {
+      self.pen_shows(PointerKind::Pen);
     }
-    if !self.keep(edits, Some(types), move |v| v.press(kind, tool, at, now)) {
-      self.press(kind, tool, at, now);
-    }
+    self.begin(kind, at);
   }
 
   /// What the stroke in progress draws with, for [`Viewer::pointer_on`] once it has ended.
@@ -1247,11 +1256,13 @@ impl Viewer {
   }
 
   /// A stroke that was ended too early goes on, as a new one, from (`x`, `y`): with the tool, colour and width in `how`
-  /// ([`Viewer::pointer_how`]), whatever is selected by now. The rest as for `pointer_down`.
+  /// ([`Viewer::pointer_how`]), whatever is selected by now. If a button of the pen changed meanwhile, it is another
+  /// stroke, with what is selected now. The rest as for `pointer_down`.
   #[allow(clippy::too_many_arguments)]
   pub fn pointer_on(
     &mut self,
-    kind: &str,
+    device: u8,
+    buttons: u16,
     how: &str,
     x: f32,
     y: f32,
@@ -1271,7 +1282,16 @@ impl Viewer {
       azimuth,
       t_ms,
     };
-    let (kind, now) = (pointer_kind(kind), now_ms());
+    let (kind, now) = (self.pointer_kind(device, buttons), now_ms());
+    self.pen_draws = pen::device(device) == Device::Pen;
+    if self.pen_draws {
+      self.pen_shows(kind);
+      if self.pen.step(kind, PenTip::On, t_ms as u32) != PenStep::GoesOn {
+        return self.begin(kind, at);
+      }
+    } else {
+      self.pen_shows(PointerKind::Pen);
+    }
     self.how = kept.how();
     let ink = self.how.tool.ink().is_some();
     if let Some(p) = self.preparing.as_mut().filter(|p| p.switch && ink) {
@@ -1322,27 +1342,32 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| o.editor.snapped())
   }
 
-  /// One pointer move; coalesced samples come as separate calls in order.
-  pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
-    let at = PointerAt {
-      x,
-      y,
-      pressure,
-      tilt,
-      azimuth,
-      t_ms,
-    };
-    let now = now_ms();
-    let Some(p) = self.preparing.as_mut().filter(|p| p.switch) else {
-      return self.moves(&[at], now);
-    };
-    match p.kept.last_mut() {
-      Some(Kept::Moves(moves, last)) => {
-        moves.push(at);
-        *last = now;
-      }
-      _ => p.kept.push(Kept::Moves(vec![at], now)),
-    }
+  /// Where the page writes samples for [`Viewer::pointer_moves`]: an address in the memory of the module, for
+  /// [`Viewer::samples_max`] times six `f64`: x, y, pressure, tilt, azimuth and time, as for `pointer_down`. It stays
+  /// while this viewer lives.
+  pub fn samples(&self) -> *const f64 {
+    self.samples.as_ptr()
+  }
+
+  pub fn samples_max(&self) -> usize {
+    SAMPLES
+  }
+
+  /// The pointer that draws moved: the first `n` of [`Viewer::samples`], in order, all of one event with `buttons` at
+  /// `t_ms`. A button of the pen that changed ends the stroke there, and another one with the other tool goes on.
+  pub fn pointer_moves(&mut self, n: usize, buttons: u16, t_ms: f64) {
+    let mut moves = std::mem::take(&mut self.moved);
+    moves.clear();
+    moves.extend(self.samples.as_chunks::<6>().0.iter().take(n).map(|s| PointerAt {
+      x: s[0] as f32,
+      y: s[1] as f32,
+      pressure: s[2] as f32,
+      tilt: s[3] as f32,
+      azimuth: s[4] as f32,
+      t_ms: s[5],
+    }));
+    self.go_on(&moves, buttons, t_ms);
+    self.moved = moves;
   }
 
   /// The pointer lifted at `t_ms` (`PointerEvent.timeStamp`, NaN if unknown); a touch stroke counts from then when a
@@ -1531,25 +1556,20 @@ impl Viewer {
     self.router.pen_seen()
   }
 
-  /// The pen hovers at `t_ms` (`PointerEvent.timeStamp`). Returns the words that apply, space-separated: `first` (the
-  /// first pen seen), `cancel` (the touch stroke in progress was a palm and is dropped: end it without
-  /// `pointer_up`), `retract` (finger strokes from just before were a palm and are gone).
-  pub fn pen_hover(&mut self, t_ms: f64) -> String {
+  /// The pen hovers at `t_ms` (`PointerEvent.timeStamp`) with `buttons`. Returns the sum of what applies: 1 (the first
+  /// pen seen), 2 (the touch stroke in progress was a palm and is dropped: end it without `pointer_up`), 4 (finger
+  /// strokes from just before were a palm and are gone), 8 ([`Viewer::tools`] shows another one).
+  pub fn pen_hover(&mut self, buttons: u16, t_ms: f64) -> u8 {
+    let shows = self.pen_air(buttons, t_ms);
     let first = self.router.pen_hover(t_ms);
     let palm = self.apply_palm();
-    let words = [
-      (first, "first"),
-      (palm.cancel, "cancel"),
-      (palm.retract_since.is_some(), "retract"),
-    ];
-    let words: Vec<_> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
-    words.join(" ")
+    u8::from(first) | u8::from(palm.cancel) << 1 | u8::from(palm.retract_since.is_some()) << 2 | u8::from(shows) << 3
   }
 
-  /// A pointer (`kind` as in `pointer_down`) hovers at canvas pixel (`x`, `y`): the frames from now on show what it
-  /// would do there. Whether the next one differs.
-  pub fn hover(&mut self, kind: &str, x: f32, y: f32) -> bool {
-    self.hover = Some((pointer_kind(kind), Point::new(x, y)));
+  /// A pointer (`device` and `buttons` as in `pointer_down`) hovers at canvas pixel (`x`, `y`): the frames from now on
+  /// show what it would do there. Whether the next one differs.
+  pub fn hover(&mut self, device: u8, buttons: u16, x: f32, y: f32) -> bool {
+    self.hover = Some((self.pointer_kind(device, buttons), Point::new(x, y)));
     if self.opening() {
       // the tip comes with the page, until then there is the cursor
       return false;
@@ -1591,23 +1611,24 @@ impl Viewer {
     palm
   }
 
-  pub fn pen_leave(&mut self) {
+  /// The pen is out of range. Whether [`Viewer::tools`] shows another one.
+  pub fn pen_leave(&mut self) -> bool {
     self.router.pen_leave();
+    self.pen_shows(PointerKind::Pen)
   }
 
-  /// A pointer (`pointerType` `mouse`, `pen`, `touch`) goes down at canvas pixel (`x`, `y`): `ignore`, `pointer` (to
-  /// `pointer_down`), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as `pointer`), `pan`
-  /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom; the
-  /// stroke of the first finger, if it had begun one, is dropped: end it without `pointer_up`).
-  /// `button` as `PointerEvent.button` (0 left, 1 middle, 2 right, 5 pen eraser); `ctrl`: Ctrl or Cmd held (a left
-  /// drag pans). A read-only notebook pans with mouse and finger as the hand does. `width`, `height`: the contact
+  /// A pointer (`device`: 0 mouse, 1 pen, 2 touch) goes down at canvas pixel (`x`, `y`): 0 it is ignored, 1 it draws
+  /// (to `pointer_down`), 2 it drags the view, 3 it is part of a touch pan or zoom (the stroke of the first finger, if
+  /// it had begun one, is dropped: end it without `pointer_up`).
+  /// `button` as `PointerEvent.button` (0 left, 1 middle, 2 right), `ctrl`: Ctrl or Cmd held (a left drag pans); a pen
+  /// draws with any of them. A read-only notebook pans with mouse and finger as the hand does. `width`, `height`: the contact
   /// size in CSS pixels (`PointerEvent.width`, `height`; 1 where the browser does not know it): a touch larger than a
   /// finger is a palm and ignored. A pen touching down may take back finger strokes from just before (a palm).
   #[allow(clippy::too_many_arguments)]
   pub fn route_down(
     &mut self,
     id: u32,
-    pointer_type: &str,
+    device: u8,
     x: f32,
     y: f32,
     t_ms: f64,
@@ -1615,9 +1636,10 @@ impl Viewer {
     ctrl: bool,
     width: f32,
     height: f32,
-  ) -> String {
-    let device = device_named(pointer_type);
+  ) -> u8 {
+    let device = pen::device(device);
     let button = match button {
+      _ if device == Device::Pen => Button::Primary,
       1 => Button::Middle,
       2..=4 => Button::Secondary,
       _ => Button::Primary,
@@ -1625,7 +1647,7 @@ impl Viewer {
     let press = Press {
       hand: self.tool.is_none() || !self.editable(),
       button,
-      ctrl,
+      ctrl: ctrl && device != Device::Pen,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
     };
     self.route(id, device, (x, y), t_ms, press)
@@ -1633,17 +1655,8 @@ impl Viewer {
 
   /// `route_down` for a pointer whose stroke goes on ([`Viewer::pointer_on`]): it draws, whatever is selected by now.
   #[allow(clippy::too_many_arguments)]
-  pub fn route_on(
-    &mut self,
-    id: u32,
-    pointer_type: &str,
-    x: f32,
-    y: f32,
-    t_ms: f64,
-    width: f32,
-    height: f32,
-  ) -> String {
-    let device = device_named(pointer_type);
+  pub fn route_on(&mut self, id: u32, device: u8, x: f32, y: f32, t_ms: f64, width: f32, height: f32) -> u8 {
+    let device = pen::device(device);
     let press = Press {
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
       ..Default::default()
@@ -1659,9 +1672,8 @@ impl Viewer {
     route
   }
 
-  /// A pointer moves at `t_ms` (`PointerEvent.timeStamp`): `pointer`, `ignore`, or `view` when a touch gesture or
-  /// `pan` drag moved the view (redraw).
-  pub fn route_move(&mut self, id: u32, x: f32, y: f32, t_ms: f64) -> String {
+  /// A pointer moves at `t_ms` (`PointerEvent.timeStamp`): whether a touch gesture or a drag moved the view (redraw).
+  pub fn route_move(&mut self, id: u32, x: f32, y: f32, t_ms: f64) -> bool {
     let route = self.router.moved(id, (x, y));
     if let Route::View { dx, dy, factor, at } = route {
       let mouse = self.mouse_pan == Some(id);
@@ -1678,13 +1690,21 @@ impl Viewer {
       if !self.keep(false, None, drag) {
         drag(self);
       }
+      return true;
     }
-    route_name(route).into()
+    false
   }
 
-  /// A pointer lifts or is cancelled at `t_ms`: `pointer` (end what it did), `gesture`, `release` (last finger of a
-  /// moved touch gesture lifted: the page flings on, `frame` animates it), or `ignore`.
-  pub fn route_up(&mut self, id: u32, t_ms: f64) -> String {
+  /// A pointer lifts or is cancelled at `t_ms`, for certain. The sum of what applies: 1 (the last finger of a touch
+  /// gesture that moved: the page flings on, `frame` animates it), 2 ([`Viewer::tools`] shows another one).
+  pub fn lift(&mut self, id: u32, device: u8, buttons: u16, t_ms: f64) -> u8 {
+    let shows = pen::device(device) == Device::Pen && self.pen_air(buttons, t_ms);
+    u8::from(self.route_up(id, t_ms)) | u8::from(shows) << 1
+  }
+
+  /// A pointer counts as lifted at `t_ms`: whether the page flings on ([`Viewer::lift`]). If the page only guesses so,
+  /// the buttons of the pen do not hear of it.
+  pub fn route_up(&mut self, id: u32, t_ms: f64) -> bool {
     if self.mouse_pan == Some(id) {
       self.mouse_pan = None;
     }
@@ -1692,7 +1712,7 @@ impl Viewer {
     if route == Route::Release && !self.keep(false, None, move |v| v.nav.release(t_ms)) {
       self.nav.release(t_ms);
     }
-    route_name(route).into()
+    route == Route::Release
   }
 
   /// A wheel or touchpad event (`WheelEvent` deltas and `deltaMode`) at canvas pixel (`x`, `y`): scrolls, Shift
@@ -2362,7 +2382,7 @@ impl Viewer {
     s
   }
 
-  fn route(&mut self, id: u32, device: Device, at: (f32, f32), t_ms: f64, press: Press) -> String {
+  fn route(&mut self, id: u32, device: Device, at: (f32, f32), t_ms: f64, press: Press) -> u8 {
     if device == Device::Mouse {
       self.keep_touch_strokes();
     }
@@ -2377,7 +2397,7 @@ impl Viewer {
       Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => self.mouse_pan = None,
       _ => {}
     }
-    route_name(route).into()
+    route_code(route)
   }
 
   /// What a pen writes with while the hand is selected: also what was chosen while the page is being opened.
@@ -2427,6 +2447,84 @@ impl Viewer {
         }
       }
       Kept::Do(f) => f(self),
+    }
+  }
+
+  /// What the pointer does, by the rule for the buttons of the pen.
+  fn pointer_kind(&self, device: u8, buttons: u16) -> PointerKind {
+    match pen::device(device) {
+      Device::Pen => self.pen.kind(pen::flags(buttons)),
+      other => pen::kind(other),
+    }
+  }
+
+  /// The pen does not touch. Whether another tool is shown.
+  fn pen_air(&mut self, buttons: u16, t_ms: f64) -> bool {
+    let kind = self.pen.kind(pen::flags(buttons));
+    self.pen.step(kind, PenTip::Air, t_ms as u32);
+    self.pen_shows(kind)
+  }
+
+  fn pen_shows(&mut self, kind: PointerKind) -> bool {
+    let shows = self.pen.shows(kind, self.editable());
+    self.pen_erases = shows.unwrap_or(self.pen_erases);
+    shows.is_some()
+  }
+
+  /// A stroke begins with the selected tool.
+  fn begin(&mut self, kind: PointerKind, at: PointerAt) {
+    let (tool, now) = (self.tool, now_ms());
+    self.how = How {
+      tool: match kind {
+        PointerKind::Eraser => Tool::Eraser,
+        _ => tool.unwrap_or_else(|| self.writing_tool()),
+      },
+      settings: self.settings,
+    };
+    let types = tool == Some(Tool::Text) && kind != PointerKind::Eraser && self.editable();
+    let edits = self.paused().is_none();
+    let draws = kind != PointerKind::Eraser && tool.is_some_and(|t| t.ink().is_some());
+    if edits
+      && draws
+      && let Some(p) = self.preparing.as_mut().filter(|p| p.switch)
+    {
+      p.made.strokes += 1;
+    }
+    if !self.keep(edits, Some(types), move |v| v.press(kind, tool, at, now)) {
+      self.press(kind, tool, at, now);
+    }
+  }
+
+  fn go_on(&mut self, moves: &[PointerAt], buttons: u16, t_ms: f64) {
+    let Some(&first) = moves.first() else { return };
+    let mut moves = moves;
+    if self.pen_draws {
+      let kind = self.pen.kind(pen::flags(buttons));
+      let step = self.pen.step(kind, PenTip::On, t_ms as u32);
+      match step {
+        PenStep::Restarts => self.pointer_cancel(),
+        PenStep::Switches => self.pointer_up(t_ms),
+        _ => {}
+      }
+      if step != PenStep::GoesOn {
+        self.pen_shows(kind);
+        self.begin(kind, first);
+        moves = &moves[1..];
+      }
+    }
+    if moves.is_empty() {
+      return;
+    }
+    let now = now_ms();
+    let Some(p) = self.preparing.as_mut().filter(|p| p.switch) else {
+      return self.moves(moves, now);
+    };
+    match p.kept.last_mut() {
+      Some(Kept::Moves(kept, last)) => {
+        kept.extend_from_slice(moves);
+        *last = now;
+      }
+      _ => p.kept.push(Kept::Moves(moves.to_vec(), now)),
     }
   }
 
@@ -2482,10 +2580,13 @@ impl Viewer {
 
   /// The pointer moved on, the last time at `now`.
   fn moves(&mut self, moves: &[PointerAt], now: f64) {
-    let samples: Vec<_> = moves.iter().map(|at| self.sample(at)).collect();
+    let mut samples = std::mem::take(&mut self.on_page);
+    samples.clear();
+    samples.extend(moves.iter().map(|at| self.sample(at)));
     self.sampled = now;
     self.sync_text_lines(|e| e.text_lines_for_eraser(&samples));
     self.edit(|e| e.pointer_move(&samples));
+    self.on_page = samples;
   }
 
   fn use_tool(&mut self, tool: Option<Tool>) {
