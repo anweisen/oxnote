@@ -207,8 +207,9 @@ impl Installation for LocalInstallation {
 }
 
 const ACQUIRE_TRIES: u32 = 10;
-/// How often a change of the installation's files waits for another process's.
-const CHANGE_TRIES: u32 = 50;
+/// How often a change of the installation's files waits for another process's: up to 3 seconds. It holds the lock for a
+/// few file operations, but under load it can stand still in between.
+const CHANGE_TRIES: u32 = 300;
 const ACQUIRE_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where the writer lock goes when there is no cache location: the temp folder, one per notebook.
@@ -461,6 +462,20 @@ mod tests {
     drop((a, copy));
     assert_eq!(me.write("copy", "again"), own);
     assert_eq!(me.write("nb", "again"), first);
+  }
+
+  #[test]
+  fn a_busy_machine_that_holds_the_lock_for_a_second_is_waited_for() {
+    let me = Profile::new();
+    let other = me.installation();
+    let held = other.exclusive().unwrap();
+    let holder = std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_secs(1));
+      drop(held);
+    });
+    let id = Uuid::new_v4();
+    assert_eq!(me.installation().replace_device(None, id).unwrap(), id);
+    holder.join().unwrap();
   }
 
   #[test]
