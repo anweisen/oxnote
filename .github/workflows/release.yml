@@ -2,7 +2,7 @@ name: Release
 
 # Manual only. Builds release binaries for Windows and Linux plus the web bundle at the dispatched commit, writes
 # SHA256SUMS over the zips and attests them. With `publish: true` it creates the GitHub release `tag` from exactly
-# those zips (never rebuilds).
+# those zips (never rebuilds), and only after every job of ci.yml has passed on the same commit in this run.
 on:
   workflow_dispatch:
     inputs:
@@ -29,6 +29,12 @@ env:
   CARGO_NET_RETRY: "5"
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
+
   windows:
     name: windows-x86_64
     runs-on: windows-latest
@@ -180,7 +186,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: sums
+    needs: [ci, sums]
     if: inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 10

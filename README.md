@@ -147,7 +147,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 | What | Where | Runs |
 |---|---|---|
-| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS; with MSRV 1.95 weekly (`weekly.yml`), on every push that compiles |
+| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.95 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders (heal on refresh, edits paused while this device's log is unreadable), sync status, conflict report (`seen`, overwritten, delete won, text merged, text replaced, Lamport fallback; random deletes against an oracle: `OXNOTE_LOST_EDITS`), snapshots, 3-replica random convergence with equal conflict lists, random merges of text on two and three devices (`OXNOTE_MERGE_ROUNDS`, `OXNOTE_TEXT_ROUNDS`, several changes per commit: `OXNOTE_RANGE_ROUNDS`), cloned and restored installations (a new device id before the next write, random histories: `OXNOTE_CLONE_SECS`) | `crates/oxnote-store/tests` | `cargo test` |
@@ -165,7 +165,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
-| line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); weekly in CI (`weekly.yml`), summary in the run page, `lcov.info` artifact |
+| line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); by hand in CI (`coverage.yml`), summary in the run page, `lcov.info` artifact |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI; advisories also daily (`audit.yml`) |
 | crates pinned to a git commit: newer crates.io releases, advisories (OSV) | `xtask/src/pins.rs`, `[workspace.metadata.git-pins]` in `Cargo.toml` | `cargo xtask pins` (network), daily (`audit.yml`); `cargo test -p xtask` checks that every pin has an entry |
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-i18n`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI job `web` |
@@ -217,7 +217,8 @@ text check then fails locally. Renormalize once: `git rm -rq --cached . && git r
 `LICENSE-*` and `README.md`, all `--release --locked` at the dispatched commit (`<shortsha>` = 9 hex digits, the same
 commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` over the zips and attests each zip's
 build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
-against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
+against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit. Every run also runs all of `ci.yml` on
+that commit; nothing is published unless all of it passes.
 
 Windows embeds the icon in `oxnote-desktop.exe`. The web viewer ships a light and a dark SVG favicon and
 follows the browser color scheme, with a PNG fallback and a touch icon for iPad and iPhone home screens. To install the

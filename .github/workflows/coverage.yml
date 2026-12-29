@@ -1,16 +1,14 @@
-# What does not need to run on every push: the same tests as in ci.yml, once more in another build.
-name: Weekly
+# Manual only, for information: which lines the tests of ci.yml reach. It finds no fault that ci.yml does not.
+name: Coverage
 
 on:
-  schedule:
-    - cron: "23 3 * * 3"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: weekly-${{ github.ref }}
+  group: coverage-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -19,16 +17,6 @@ env:
   CARGO_NET_RETRY: "5"
 
 jobs:
-  msrv:
-    name: tests with rust 1.95 (MSRV)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.95 --profile minimal
-      - run: cargo +1.95 test --workspace --locked
-
-  # line coverage of the workspace tests, for information
   coverage:
     name: coverage
     runs-on: ubuntu-latest
