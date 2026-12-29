@@ -721,8 +721,13 @@ const cases = {
     await page.keyboard.press("Enter");
     const touch = await touches(page);
     const hold = async (at) => {
+      // counted from when the page sees the touch: on a busy machine that is long after it was sent
+      await page.evaluate(() => {
+        window.__held = new Promise((done) => window.addEventListener("pointerdown",
+          () => setTimeout(() => requestAnimationFrame(() => setTimeout(done)), 700), { capture: true, once: true }));
+      });
       await touch("touchStart", at);
-      await passes(page, 700);
+      await page.evaluate(() => window.__held);
       await painted(page);
       const open = await page.locator("#menu").count();
       await touch("touchEnd");

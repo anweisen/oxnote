@@ -71,6 +71,36 @@ async function faultChecks({
   const go = (page, to) => page.evaluate((to) => window.oxnote.presenter.go(to), to);
 
   const cases = {
+    async "scrolled in the moment it goes over"(name) {
+      const page = await opened();
+      await page.evaluate(() => {
+        const v = window.oxnote.viewer();
+        const commit = v.commit_switch.bind(v);
+        v.commit_switch = (...a) => {
+          delete v.commit_switch;
+          const did = commit(...a);
+          // the canvas that goes has a frame to come yet
+          const init = { deltaY: 40, clientX: 300, clientY: 400, bubbles: true, cancelable: true };
+          document.getElementById("canvas").dispatchEvent(new WheelEvent("wheel", init));
+          return did;
+        };
+      });
+      for (const to of ["worker", "direct"]) {
+        if (to === "worker") check(await go(page, to), `${name}: to the ${to}`);
+        else await go(page, to);
+        await page.waitForTimeout(300);
+        const at = () => page.evaluate(() => window.oxnote.viewer().view_state());
+        const before = await at();
+        const shown = await shot(page);
+        await page.mouse.move(300, 400);
+        await page.mouse.wheel(0, 150);
+        await page.waitForTimeout(500);
+        await quiet(page);
+        const px = await changedPixels(page, shown, await shot(page));
+        check(px > 50 && (await at()) !== before, `${name}: it scrolls on, ${to} (${px} px)`);
+      }
+      return page;
+    },
     async "a script that did not load"(name) {
       const page = await opened();
       let failed = 0;

@@ -95,7 +95,8 @@ const presenter = createPresenter({
     canvas = next;
     forgetRect();
     contextLost = false;
-    pending = false;
+    // a frame asked for in the canvas before does not come: `due` left would hold up every later one
+    pending = due = false;
     if (!fits) resized();
     else if (now) draw(0);
     else redraw();
