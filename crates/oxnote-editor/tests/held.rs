@@ -11,7 +11,7 @@ use oxnote_editor::{
   CommandQueue, Dropped, Editor, EditorError, InkStyle, Item, Motion, PdfInsert, PointerKind, Sample, Tool, TreeEdit,
 };
 use oxnote_pdf::testpdf::{self, TestPage, text_lines};
-use oxnote_store::{MemoryInstallation, MemoryStorage, Op, Storage, Store};
+use oxnote_store::{MemoryInstallation, MemoryStorage, Op, Store};
 
 const HEADER: &str = "oxnote.json";
 const FOREIGN: u128 = 9;
@@ -1703,7 +1703,7 @@ fn a_stroke_waits_for_a_folder_that_cannot_be_written() {
   use std::fs;
   use std::os::unix::fs::PermissionsExt;
 
-  use oxnote_store::FsStorage;
+  use oxnote_store::{FsStorage, Storage};
 
   let dir = tempfile_dir();
   let files = written(MemoryInstallation::new(device(1)));
