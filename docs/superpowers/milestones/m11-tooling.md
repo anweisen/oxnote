@@ -125,19 +125,31 @@ Verify: desktop tests on all three systems, the GUI tests, and a Windows check o
 Approved by the user (2026-12-05, test tooling only): line coverage with `cargo-llvm-cov` (reported, not gated) and a
 spelling check on docs and identifiers.
 
-### M11-8 Behaviour that differs between the platforms is found by a test
+### M11-8 One implementation, and a test for what still differs
 
 Status: open (user, 2026-12-29, after M18-13).
 
 The desktop fix of the side button (M10-11) left the web as it was, with a sentence in the milestone and no open item.
-Input is read twice, in `oxnote-desktop/src/pen.rs` and `web/main.js`, and no test compares the two.
+What pen events mean is decided twice, in `oxnote-desktop/src/pen.rs` and in `web/main.js` with `web/contacts.js`, and no
+test compares the two.
 
-Expected:
+Way: remove the second implementation first, then test the thin rest. A comparison of two implementations finds only the
+cases somebody thought of; one implementation cannot differ from itself.
 
-- A list of the platform behaviour that both shells decide for themselves (pen, touch, mouse, keys, menus, notices,
-  settings), each row either moved to a shared crate, or with a reason and a test on both sides.
-- Input sequences as data (events in, expected edits and shown tool out), run through the automation channel of the
-  desktop and the browser test. A sequence that only one platform runs fails the check unless its reason is in the list.
-- A fix for one platform names the others: done, not affected (why), or an open item.
+1. **List** every decision both shells make for themselves (pen, touch, mouse, keys, gestures, menus, notices, settings,
+   page list). Each row: move it to a shared crate, or keep it, with the number or the incompatibility that is the reason.
+2. **Move:** one event type for all hosts (pointer id, device, phase, position, pressure, buttons, time) and one state
+   machine in `oxnote-editor` for hover, contact, tool and lost lifts, with the cases of `web/contacts.js` and of
+   `pen.rs`. The hosts keep only the translation. Pen event to frame measured before and after.
+3. **Contract tests:** sequences of raw events as data files, each with the expected shared events, edits and shown tool.
+   The same files run against the shared code (fast, all of them), through the automation channel of the desktop and in
+   the browser. This tests the translation, the only part left that can differ.
+4. **Capabilities:** what a system does not report is a value in the code (one enum, one table per host), not a remark in
+   a document. A new entry does not compile until every host answers it, and a test that a host skips needs that entry.
+5. **Check in `cargo xtask ci`:** decisions on raw input in a shell (buttons, keys, pointer types outside the translating
+   file) fail like texts outside the catalog do, with a count per file that may only go down.
 
-Verify: undoing the rule of M18-13 on one platform turns the check red.
+Order: the pen (with M18-13), then touch, mouse and keys, then the rest of the list.
+
+Verify: undoing the rule of M18-13 on one host turns the check red; adding a capability without an answer from every host
+does not build.

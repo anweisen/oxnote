@@ -93,10 +93,15 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 - (2026-12-24) A deleted block is hidden, not gone (M12-14): it keeps its id and content and every op still applies to
   it, undo writes `restore_block`, and the highest `turn` in the logs decides whether it is there. Never copy a block
   under a new id to bring it back: two devices would make two. Pages, sections and groups still end with their delete.
-- (2026-12-29) Shared code first (user): behaviour that more than one platform needs (list rows, search, which menu
-  entries exist and when, the settings list, editing rules) belongs in the shared Rust crates, and the shells only draw
-  it and pass input on. Agents move such code on their own when they meet it, without asking, as long as every platform
-  behaves the same and none gets slower.
+- (2026-12-29) One implementation (user): logic exists once, in the shared Rust crates. A second one is allowed only if
+  the shared one is measurably too slow there, or a platform needs another way that does not fit; the reason and the
+  number stand beside it and in the list of M11-8. A shell is an adapter: it turns what the system reports into the
+  shared events, and draws what the shared code says. It does not decide what an event means (which button erases, what a
+  key does, which menu entries exist, when a gesture ends). Agents move such code on their own when they meet it, as
+  long as every platform behaves the same and none gets slower.
+- (2026-12-29) A fix or feature on one platform names every other one in the milestone (user): done, not affected (why), or
+  an open item of its own. What a system does not report is measured there, with the raw events, before it is written
+  down as a limit.
 
 ## Gotchas
 

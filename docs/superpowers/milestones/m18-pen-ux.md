@@ -512,11 +512,15 @@ What the code does:
 - The web has a rule of its own (`kindOf` in `web/main.js`): only the eraser flag erases (`buttons & 32`), the side button
   (`buttons & 2`) draws, and the tool is chosen once, when the pen touches.
 - Windows fixes the eraser flags of a pointer when the pen comes into range. The desktop reads the reports of the pen
-  itself for that. That browsers get no more than the fixed flags is concluded from this, not measured.
+  itself for that.
+- Measured (user, Chrome 159 on Windows, 2026-12-29, page with the raw events): pressed while the pen hovers or draws, the
+  button changes neither `buttons` nor `button` and sends no event of its own. Windows opens pens exclusively, so WebHID
+  is not expected to read their reports; to be tried once.
 
 Expected: one rule for all platforms in `oxnote-editor`: what the buttons mean, while hovering, at the touch and while
-drawing. The hosts only pass on what the system reports. What a browser does not report is written down as measured, per
-browser and system.
+drawing. The hosts only pass on what the system reports (tip, side button, eraser, and on Windows the pen's own report).
+The web then erases with pens whose side button the browser reports, also when it changes while drawing. Where the
+browser reports nothing, another way to the eraser is decided with the user.
 
 Verify: one table of button sequences, run against the shared rule and through the input of the desktop and of the web;
 the real pen in the browser, first with a page that lists the raw events.
