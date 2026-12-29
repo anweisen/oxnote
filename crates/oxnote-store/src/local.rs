@@ -207,9 +207,9 @@ impl Installation for LocalInstallation {
 }
 
 const ACQUIRE_TRIES: u32 = 10;
-/// How often a change of the installation's files waits for another process's: up to 3 seconds. It holds the lock for a
-/// few file operations, but under load it can stand still in between.
-const CHANGE_TRIES: u32 = 300;
+/// How often a change of the installation's files waits for another process's: up to 10 seconds. It holds the lock for a
+/// few file operations, but on a busy disk a rename alone was measured at 2 seconds.
+const CHANGE_TRIES: u32 = 1000;
 const ACQUIRE_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where the writer lock goes when there is no cache location: the temp folder, one per notebook.
