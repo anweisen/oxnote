@@ -226,6 +226,30 @@ fn pins_check(root: &Path) -> bool {
 }
 
 fn spell_check(root: &Path) -> bool {
+  let english = english_check(root);
+  catalogs_check(root) && english
+}
+
+fn catalogs_check(root: &Path) -> bool {
+  match spell::catalogs(root) {
+    Ok(Some(findings)) => report("spell", &findings),
+    Ok(None) => {
+      let required = spell::required(std::env::var("CI").ok().as_deref());
+      let what = if required { "error" } else { "German skipped" };
+      println!(
+        "spell: {what}: hunspell or its dictionary is not installed: {}",
+        spell::INSTALL_HUNSPELL
+      );
+      !required
+    }
+    Err(e) => {
+      println!("spell: error: {e}");
+      false
+    }
+  }
+}
+
+fn english_check(root: &Path) -> bool {
   match spell::run(root) {
     Ok(Some(ok)) => ok,
     Ok(None) if spell::required(std::env::var("CI").ok().as_deref()) => {

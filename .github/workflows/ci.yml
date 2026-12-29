@@ -98,6 +98,8 @@ jobs:
           OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
       - run: cargo xtask i18n
       - run: cargo xtask layers
+      # typos knows English only
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends hunspell hunspell-de-de
       - run: cargo xtask spell
       # fuzz/ is its own workspace: a stale fuzz/Cargo.lock only showed up in the weekly fuzz run
       - name: fuzz lockfile current

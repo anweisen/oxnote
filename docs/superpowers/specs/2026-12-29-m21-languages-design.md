@@ -316,6 +316,13 @@ Each shell collects an ordered list of BCP-47 tags and hands them to `oxnote_i18
 tries exact match then progressively drops trailing subtags (`de-AT` -> `de`, `de-CH` -> `de`, `en-GB` -> `en`,
 `zh-Hant-TW` -> `zh-Hant` -> `zh`). The first supported `Lang` wins; if none matches, it returns `Lang::En`.
 
+### Spelling
+
+`cargo xtask spell` checks English with typos and every other catalog with Hunspell, which knows German compounds. Right
+words it lacks stand in `words.txt` beside the catalog. A language without a dictionary in `xtask/src/spell.rs` fails.
+Hunspell and its GPL dictionary are tools of the check only and not in the repository. Grammar and wording stay with the
+reviewer.
+
 ### Adding a new language
 
 Add `crates/oxnote-i18n/locales/<tag>/main.ftl` (starting with `# @name <Native Name>`). Regional variants of

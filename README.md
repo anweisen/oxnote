@@ -164,7 +164,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | app icons: shared paths, matching fill and stroke paints, small accents, open `o`, PNG and ICO sizes and transparency, opaque touch icon, live favicon changes, embedded Windows frames | `tools/icons/tests`, `web/test/smoke.js`, `scripts/check-windows-icon.ps1` | `cargo test -p oxnote-icons`, `cargo icons --check`, web and Windows CI, release archive checks |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
-| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
+| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`; German messages with Hunspell, true words in `locales/de/words.txt`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
 | line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); by hand in CI (`coverage.yml`), summary in the run page, `lcov.info` artifact |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI; advisories also daily (`audit.yml`) |
 | crates pinned to a git commit: newer crates.io releases, advisories (OSV) | `xtask/src/pins.rs`, `[workspace.metadata.git-pins]` in `Cargo.toml` | `cargo xtask pins` (network), daily (`audit.yml`); `cargo test -p xtask` checks that every pin has an entry |
@@ -196,7 +196,8 @@ The `gate` job always runs, also on prose-only pushes: `cargo icons --check`, `c
 current (`cargo metadata --locked` on the fuzz workspace) and `commit-msg --range` (subjects, private names) over the
 commits new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is unknown. `cargo xtask
 spell` and `coverage` skip with an install hint when `typos` (`cargo install typos-cli --locked`) or
-`cargo-llvm-cov` is missing locally; on CI (`CI` set) a missing `typos` fails. The CI tools (`typos-cli`,
+`cargo-llvm-cov` is missing locally; on CI (`CI` set) a missing `typos` fails.
+German needs `hunspell` with `de_DE` (`apt install hunspell hunspell-de-de`), with the same rule. The CI tools (`typos-cli`,
 `cargo-llvm-cov`, `cargo-fuzz`) are pinned to exact versions in the workflows; bump them by hand like the toolchain and
 fix new spelling findings there.
 

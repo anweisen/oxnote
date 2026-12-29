@@ -1,0 +1,15 @@
+ID
+Notizbuchnavigation
+Notizbuchordner
+OneNote
+Pink
+Radierer
+Strg
+Sync
+Textmarker
+Touch
+UTF
+Umschalt
+json
+onetoc
+oxnote
