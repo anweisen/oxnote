@@ -194,8 +194,13 @@ impl Viewer {
         Response::ok()
       }
       #[cfg(gui_test)]
-      Request::Mouse { phase, x, y } => {
-        let (position, button, modifiers) = (point(px(x), px(y)), MouseButton::Left, Default::default());
+      Request::Mouse { phase, x, y, button } => {
+        let button = match button {
+          WireButton::Left => MouseButton::Left,
+          WireButton::Middle => MouseButton::Middle,
+          WireButton::Right => MouseButton::Right,
+        };
+        let (position, modifiers) = (point(px(x), px(y)), Default::default());
         let event = match phase {
           Phase::Down => PlatformInput::MouseDown(MouseDownEvent {
             button,
@@ -221,6 +226,33 @@ impl Viewer {
           let _ = reply.send(Response::ok());
         });
         return;
+      }
+      #[cfg(gui_test)]
+      Request::SyncPreview { state, reduced_motion } => {
+        if let Some(rm) = reduced_motion {
+          self.glyphs.reduced_motion_override = Some(rm);
+        }
+        let prev = self.shown_sync_state();
+        let next = match state.as_deref() {
+          Some(name) => match super::glyph::parse_sync_state(name) {
+            Some(s) => Some(s),
+            None => {
+              return {
+                let _ = reply.send(Response::err(format!("unknown sync state: {name}")));
+              };
+            }
+          },
+          None => None,
+        };
+        self.glyphs.sync_preview = next;
+        let target = self.shown_sync_state();
+        if prev != target {
+          self
+            .glyphs
+            .start_sync(prev, target, self.palette(), self.inking, Instant::now());
+        }
+        cx.notify();
+        Response::ok()
       }
       #[cfg(gui_test)]
       Request::Activation { active } => {
@@ -965,6 +997,19 @@ impl Viewer {
       let told = self.caption_told.iter();
       state["tooltip"] = self.tooltip_state();
       state["controls"] = self.control_bounds();
+      state["sync_state"] = json!(self.shown_sync_state().as_str());
+      state["sync_animating"] = json!(self.glyphs.is_animating());
+      state["card"] = json!(self.card.kind.as_str());
+      state["card_items"] = serde_json::Value::Object(
+        self
+          .card
+          .items
+          .borrow()
+          .iter()
+          .map(|(k, b)| (k.clone(), json!(rect(*b))))
+          .collect(),
+      );
+      state["touch_button"] = json!(self.touch_button.borrow().map(rect));
       state["looks"] = json!({"put_off": self.looks.0, "waited_ms": self.looks.1.as_millis() as u64});
       state["notices"] = json!(self.notices.texts());
       state["failures"] = json!(self.failures.texts());

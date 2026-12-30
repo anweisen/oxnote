@@ -52,8 +52,10 @@ use oxnote_canvas::{
 };
 
 mod automation;
+mod card;
 mod chrome;
 mod gestures;
+mod glyph;
 mod hints;
 mod messages;
 use crate::settings::Dock;
@@ -455,6 +457,10 @@ struct Viewer {
   sync: Option<SyncStatus>,
   sync_label: chrome::SyncButton,
   sync_open: bool,
+  seen_conflicts: oxnote_store::SeenConflicts,
+  glyphs: glyph::Glyphs,
+  card: card::CardState,
+  touch_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   /// Generation of the last prepared page the worker returned.
   prepared: u64,
   /// Jobs reading PDF text lines on the background executor.
@@ -697,6 +703,12 @@ impl Viewer {
     }
     self.title = Some(crate::window_title(Some(&index.name)));
     self.commands.clear();
+    self.seen_conflicts = editor
+      .store()
+      .map(|s| oxnote_store::local::load_seen_conflicts(s.notebook_id()))
+      .unwrap_or_default();
+    self.card.close();
+    self.glyphs.cancel_for_stroke();
     self.doc = Some(Doc {
       tree: Tree::new(&index),
       page_title: String::new(),
@@ -708,6 +720,12 @@ impl Viewer {
       saving: None,
       save_again: false,
     });
+    self.sync = self
+      .doc
+      .as_ref()
+      .and_then(|d| d.editor.store())
+      .map(|s| s.sync_status());
+    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts);
     self.update_sync();
     self.watch_folder(cx);
     self.deliver_pdf_tiles(cx);
@@ -2295,6 +2313,7 @@ impl Viewer {
       return;
     }
     self.inking = true;
+    self.glyphs.cancel_for_stroke();
     self.rest.sample(Instant::now());
     self.start_gesture(PointerKind::Mouse, sample, cx);
   }
@@ -2419,6 +2438,7 @@ impl Viewer {
             return;
           }
           self.inking = true;
+          self.glyphs.cancel_for_stroke();
           self.host.hover().point(None);
           self.text_touch = Some(TextTouch::down(sample));
           return;
@@ -2438,6 +2458,7 @@ impl Viewer {
           return;
         }
         self.inking = true;
+        self.glyphs.cancel_for_stroke();
         self.host.hover().point(None);
         self.rest.sample(Instant::now());
         self.start_gesture(kind, sample, cx);
@@ -2576,14 +2597,19 @@ impl Viewer {
   /// Flips between touch drawing and touch panning, remembered on this device.
   fn toggle_touch(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
-    let mut router = pen.router.borrow_mut();
-    let mode = if router.touch_draws() {
-      TouchMode::Pan
-    } else {
-      TouchMode::Draw
-    };
-    router.set_mode(mode);
-    drop(router);
+    let old_draws = pen.router.borrow().touch_draws();
+    let mode = if old_draws { TouchMode::Pan } else { TouchMode::Draw };
+    self.set_touch_mode(mode, cx);
+  }
+
+  fn set_touch_mode(&mut self, mode: TouchMode, cx: &mut Context<Self>) {
+    let Some(pen) = self.host.pen_input() else { return };
+    let old_draws = pen.router.borrow().touch_draws();
+    pen.router.borrow_mut().set_mode(mode);
+    let new_draws = pen.router.borrow().touch_draws();
+    self
+      .glyphs
+      .start_touch(old_draws, new_draws, self.inking, Instant::now());
     self.save_touch();
     cx.notify();
   }
@@ -2849,16 +2875,84 @@ impl Viewer {
     });
   }
 
+  fn shown_sync_state(&self) -> oxnote_store::SyncState {
+    #[cfg(gui_test)]
+    if let Some(preview) = self.glyphs.sync_preview {
+      return preview;
+    }
+    self.sync_label.state
+  }
+
   fn update_sync(&mut self) {
+    let prev = self.sync_label.state;
     self.sync = self
       .doc
       .as_ref()
       .and_then(|d| d.editor.store())
       .map(|s| s.sync_status());
-    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref());
+    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts);
+    if self.doc.is_some() && prev != self.sync_label.state {
+      self
+        .glyphs
+        .start_sync(prev, self.sync_label.state, self.palette(), self.inking, Instant::now());
+    }
     let why = sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store()));
     self.refused &= why.is_some();
     self.paused = why.map(Into::into);
+  }
+
+  fn mark_conflicts_seen(&mut self, cx: &mut Context<Self>) {
+    let Some(status) = &self.sync else { return };
+    if !self.seen_conflicts.mark_seen(status) {
+      return;
+    }
+    if let Some(nb) = self.doc.as_ref().and_then(|d| d.editor.store()).map(Store::notebook_id) {
+      let _ = oxnote_store::local::save_seen_conflicts(nb, &self.seen_conflicts);
+    }
+    self.update_sync();
+    cx.notify();
+  }
+
+  fn retry_sync_now(&mut self, cx: &mut Context<Self>) {
+    let changed = self
+      .doc
+      .as_mut()
+      .and_then(|d| d.editor.store_mut())
+      .and_then(|s| s.refresh().ok())
+      .is_some_and(|n| n > 0);
+    if changed {
+      self.redraw = true;
+    }
+    self.update_sync();
+    cx.notify();
+  }
+
+  fn click_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if self.sync_open {
+      self.toggle_sync(window, cx);
+    } else {
+      self.open_sync_card(cx);
+    }
+  }
+
+  fn open_sync_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if !self.sync_open {
+      self.toggle_sync(window, cx);
+    }
+  }
+
+  fn confirm_save(&mut self, cx: &mut Context<Self>) {
+    if self.doc.is_none() {
+      return;
+    }
+    let ok = self.save_edits().is_ok();
+    self.update_sync();
+    if ok {
+      self
+        .glyphs
+        .start_confirm(self.shown_sync_state(), self.inking, Instant::now());
+    }
+    cx.notify();
   }
 
   fn toggle_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3294,6 +3388,31 @@ impl Viewer {
               .child(msg::settings(self.lang)),
           )
           .child(self.appearance_controls(cx))
+          .when_some(self.host.pen_input(), |d, pen| {
+            let current_touch = pen.router.borrow().mode();
+            d.child(
+              div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_1()
+                .child(msg::touch(self.lang))
+                .child(
+                  div().flex().flex_wrap().gap_1().children(
+                    [
+                      (TouchMode::Auto, "settings-touch-auto"),
+                      (TouchMode::Draw, "settings-touch-draw"),
+                      (TouchMode::Pan, "settings-touch-pan"),
+                    ]
+                    .map(|(mode, id)| {
+                      p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode)
+                        .tab_index(7)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_touch_mode(mode, cx)))
+                    }),
+                  ),
+                ),
+            )
+          })
           .child(
             div()
               .flex()
@@ -3337,7 +3456,7 @@ impl Viewer {
       )
   }
 
-  fn sync_panel(&self, window: &Window) -> impl IntoElement {
+  fn sync_panel(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
     let p = self.palette();
     let rows = self
       .sync
@@ -3359,6 +3478,12 @@ impl Viewer {
       || msg::sync_import(self.lang).to_string(),
       |s| format::sync_summary(self.lang, s),
     );
+    let state = self.shown_sync_state();
+    let show_seen = self.sync_label.can_mark_seen;
+    let show_retry = matches!(
+      state,
+      oxnote_store::SyncState::Paused | oxnote_store::SyncState::OnDevice
+    ) && self.doc.as_ref().is_some_and(|d| d.editor.store().is_some());
     div()
       .id("sync-panel")
       .w(self.panel_width(window))
@@ -3378,6 +3503,31 @@ impl Viewer {
           .child(msg::sync(self.lang)),
       )
       .child(div().pb_1().child(summary))
+      .when(show_seen || show_retry, |d| {
+        d.child(
+          div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pb_1()
+            .when(show_seen, |row| {
+              row.child(
+                p.button("sync-panel-seen", msg::sync_mark_seen(self.lang))
+                  .border_1()
+                  .border_color(rgb(p.line))
+                  .on_click(cx.listener(|this, _, _, cx| this.mark_conflicts_seen(cx))),
+              )
+            })
+            .when(show_retry, |row| {
+              row.child(
+                p.button("sync-panel-retry", msg::sync_retry_now(self.lang))
+                  .border_1()
+                  .border_color(rgb(p.line))
+                  .on_click(cx.listener(|this, _, _, cx| this.retry_sync_now(cx))),
+              )
+            }),
+        )
+      })
       .child(
         div()
           .text_color(rgb(p.muted))
@@ -4046,18 +4196,6 @@ impl Viewer {
           },
         )),
       )
-      .when_some(self.host.pen_input(), |d, pen| {
-        let draws = pen.router.borrow().touch_draws();
-        let label = if draws {
-          msg::touch_draw(lang)
-        } else {
-          msg::touch_pan(lang)
-        };
-        d.child(
-          command(p.toggle("touch", label, draws), "touch", label, None, cx)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
-        )
-      })
       .child(
         button("insert", msg::cmd_insert(lang), None, cx)
           .on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
@@ -4206,9 +4344,76 @@ impl Viewer {
         div()
           .flex()
           .flex_none()
+          .items_center()
           .gap(px(2.))
           .when(side, |d| d.flex_col())
-          .children(TOOLS.map(|tool| Self::tool_button(s, tool, cx))),
+          .children(TOOLS.map(|tool| Self::tool_button(s, tool, cx)))
+          .when_some(s.touch, |d, (draws, mode)| {
+            let now = Instant::now();
+            let auto = matches!(mode, TouchMode::Auto);
+            let label = format::touch_tooltip(s.lang, draws, auto);
+            let color = if draws { p.accent } else { p.muted };
+            let glyph = glyph::touch_glyph(draws, self.glyphs.touch_morph.as_ref(), color, now);
+            let [base, hover] = p.fills(draws);
+            let sep = if side {
+              div().w(px(20.)).h(px(1.)).my(px(4.)).bg(rgb(p.line)).flex_none()
+            } else {
+              div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(rgb(p.line)).flex_none()
+            };
+            let btn = div()
+              .id("touch")
+              .role(gpui::Role::Button)
+              .aria_label(label)
+              .aria_selected(draws)
+              .tab_index(10)
+              .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                  window.prevent_default();
+                  this.begin_card_long_press(card::CardKind::Touch, cx);
+                }),
+              )
+              .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.cancel_card_long_press()),
+              )
+              .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.cancel_card_long_press()),
+              )
+              .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                  window.prevent_default();
+                  this.open_touch_card(cx);
+                }),
+              )
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .size(px(32.))
+              .rounded(px(5.))
+              .cursor_pointer()
+              .border_2()
+              .border_color(rgba(0))
+              .bg(base)
+              .hover(move |d| d.bg(hover))
+              .active(move |d| d.bg(rgb(p.selected)))
+              .focus_visible(move |s| s.border_color(rgb(p.accent)))
+              .relative()
+              .child(bounds_probe(self.touch_button.clone()))
+              .child(glyph)
+              .on_click(cx.listener(|this, _, _, cx| {
+                if !this.take_card_long_pressed() {
+                  this.close_card(cx);
+                  this.dismiss_tooltip(cx);
+                  this.toggle_touch(cx);
+                }
+              }));
+            d.child(sep)
+              .child(hints::hinted(btn, ("touch", 0), label, None, (tips, 2.), cx))
+          }),
       )
       .child(
         div()
@@ -4548,6 +4753,9 @@ impl Render for Viewer {
     self.narrow = width < 820.;
     self.give_tool_back(cx);
     self.settle(window, cx);
+    if self.glyphs.tick(Instant::now()) {
+      window.request_animation_frame();
+    }
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
     let p = self.palette();
@@ -4692,6 +4900,10 @@ impl Render for Viewer {
           KeyPlace::Panel
         };
         match (k.key.as_str(), ctrl) {
+          ("escape", false) if this.card.is_open() => {
+            this.close_card(cx);
+            return;
+          }
           ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
             return this.close_panel(window, cx);
           }
@@ -4709,6 +4921,7 @@ impl Render for Viewer {
         }
         match action_of(e, place) {
           Some(Action::Hand) => this.pan_keys(true, this.ctrl, cx),
+          Some(Action::Save) if !repeat => this.confirm_save(cx),
           Some(Action::Settings) if !repeat => {
             this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx)
           }
@@ -4848,7 +5061,7 @@ impl Render for Viewer {
           )
           .children(right)
           .when(self.around.sync && self.doc.is_some(), |d| {
-            d.child(self.sync_panel(window))
+            d.child(self.sync_panel(window, cx))
           })
           .when(self.settings_open, |d| d.child(self.settings_panel(window, cx))),
       )
@@ -4856,6 +5069,7 @@ impl Render for Viewer {
       .children(self.messages(window, cx))
       .children(chrome::resize_edges(window))
       .map(|d| {
+        let d = d.child(self.card_layer(window, cx));
         let d = d.child(self.tooltip_layer(window, cx));
         #[cfg(gui_test)]
         let d = d.child(self.refreshes.clone().cached(chrome::Refreshes::size()));
@@ -5047,8 +5261,12 @@ pub fn run(mut opts: Options) {
               hits_after_paint: false,
               hits_steps: 0,
               sync: None,
-              sync_label: chrome::SyncButton::of(lang, None),
+              sync_label: chrome::SyncButton::of(lang, None, &oxnote_store::SeenConflicts::default()),
               sync_open: false,
+              seen_conflicts: oxnote_store::SeenConflicts::default(),
+              glyphs: glyph::Glyphs::default(),
+              card: card::CardState::default(),
+              touch_button: Rc::default(),
               page_bounds: None,
               prepared: 0,
               pdf_jobs: 0,

@@ -409,11 +409,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     NO_PAGE_EDITS,
     &[on(Action::DeleteEntry, 0, Key::Delete)],
   ),
-  row(
-    Place::Window,
-    Hosts::Web("the desktop stores every edit by itself"),
-    &[on(Action::Save, CTRL, Key::Char('s'))],
-  ),
+  row(Place::Window, Hosts::Every, &[on(Action::Save, CTRL, Key::Char('s'))]),
   row(Place::Window, Hosts::Every, &[on(Action::Undo, CTRL, Key::Char('z'))]),
   row(
     Place::Window,
@@ -572,7 +568,7 @@ mod tests {
     assert_eq!(page(0, "backspace"), Some(Action::DeleteSelection));
     assert_eq!(page(0, "z"), None);
     assert_eq!(page(ALT, "p"), None);
-    assert_eq!(page(CTRL, "s"), None, "nothing to save on the desktop");
+    assert_eq!(page(CTRL, "s"), Some(Action::Save));
     assert_eq!(at(Place::TextBox, CTRL, "z"), Some(Action::Undo));
     assert_eq!(at(Place::TextBox, CTRL, "b"), Some(Action::Bold));
     assert_eq!(page(CTRL, "b"), None);

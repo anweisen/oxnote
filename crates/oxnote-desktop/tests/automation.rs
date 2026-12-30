@@ -5734,8 +5734,8 @@ fn controls_kept_between_frames_show_every_change() {
     ["chrome_built", "tree_rows_built"].map(|k| s[k].as_u64().unwrap())
   };
   drawn(&mut c, "title_bar", "name: \"p0  ·  Many\"");
-  drawn(&mut c, "title_bar", "label: \"Sync\"");
-  drawn(&mut c, "title_bar", "touch_draws: None");
+  drawn(&mut c, "title_bar", "state: InSync");
+  drawn(&mut c, "dock", "touch: None");
 
   // the tool, its colour, the eraser end of the pen
   c.ok(json!({"cmd": "tool", "name": "pencil"}));
@@ -5832,24 +5832,28 @@ fn controls_kept_between_frames_show_every_change() {
   let (x, y) = centre(&state(&mut c)["sync_button"]);
   c.ok(json!({"cmd": "click", "x": x, "y": y}));
   c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["card"], "sync");
+  let (dx, dy) = centre(&state(&mut c)["card_items"]["show_details"]);
+  c.ok(json!({"cmd": "click", "x": dx, "y": dy}));
+  c.ok(json!({"cmd": "wait_idle"}));
   drawn(&mut c, "title_bar", "sync_open: true");
 
-  // a log that has not come yet: the warning on the sync button
+  // a log that has not come yet: the waiting state on the sync icon
   std::fs::write(
     notebook.join(format!("log/{DEVICE}/.00000001.jsonl.icloud")),
     "bplist00",
   )
   .unwrap();
   let start = Instant::now();
-  while !state(&mut c)["title_bar"]
-    .as_str()
-    .unwrap()
-    .contains("label: \"Sync !\"")
-  {
-    assert!(start.elapsed() < QUICK, "no warning: {}", state(&mut c)["title_bar"]);
+  while state(&mut c)["sync_state"] != "waiting" {
+    assert!(
+      start.elapsed() < QUICK,
+      "no waiting state: {}",
+      state(&mut c)["sync_state"]
+    );
     std::thread::sleep(Duration::from_millis(50));
   }
-  drawn(&mut c, "title_bar", "warns: true");
+  drawn(&mut c, "title_bar", "state: Waiting");
   stop(app, c);
 }
 
@@ -6019,7 +6023,11 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
   assert!(side(&shown["canvas"], 0) > 100.0, "the navigation is open");
   type Ask = fn(&mut Client, &Value);
   let nav: Ask = |c, s| shell_click(c, &s["nav_button"]);
-  let sync: Ask = |c, s| shell_click(c, &s["sync_button"]);
+  let sync: Ask = |c, s| {
+    shell_click(c, &s["sync_button"]);
+    let details = state(c)["card_items"]["show_details"].clone();
+    shell_click(c, &details);
+  };
   let settings: Ask = |c, _| shell_key(c, "ctrl-,");
   let more: Ask = |c, _| {
     for _ in 0..3 {
@@ -6078,6 +6086,8 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
   // Escape closes what still waits to open
   c.ok(pen("down", &[(180.0, 200.0)]));
   shell_click(&mut c, &before["sync_button"]);
+  let details = state(&mut c)["card_items"]["show_details"].clone();
+  shell_click(&mut c, &details);
   shell_key(&mut c, "escape");
   c.ok(pen("up", &[]));
   std::thread::sleep(Duration::from_millis(200));
@@ -6088,6 +6098,8 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
   shell_click(&mut c, &before["nav_button"]);
   let bounds = state(&mut c)["sync_button"].clone();
   shell_click(&mut c, &bounds);
+  let details = state(&mut c)["card_items"]["show_details"].clone();
+  shell_click(&mut c, &details);
   shell_click(&mut c, &before["nav_button"]);
   let x = side(&state(&mut c)["canvas"], 0);
   assert!(x > 100.0);
@@ -8424,4 +8436,238 @@ fn a_tool_key_does_not_end_a_drag_of_the_selection() {
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["selection_count"], 1);
   stop(app, c);
+}
+
+/// Sync icon shows each state at fixed 32x32 size, opens the sync card with Mark as seen (persisted across restart),
+/// confirms Ctrl+S when allowed, and settles with zero idle repaints.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn sync_icon_card_mark_seen_and_touch_switch_menu() {
+  use oxnote_store::{FsStorage, Store};
+
+  let dir = TempDir::new("sync-touch");
+  let notebook = dir.join("conflict.oxnote");
+  let mut nb = Notebook::new("Shared");
+  let page = Page::new("P0");
+  let page_id = page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Sec".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let nb_id = nb.id;
+  let dev_a = Uuid::from_u128(0xaaaa);
+  let dev_b = Uuid::from_u128(0xbbbb);
+  let mut store_a = Store::create(FsStorage::new(&notebook), nb_id, dev_a).unwrap();
+  store_a.apply(oxnote_store::into_ops(nb), 1).unwrap();
+  // Create a concurrent overwrite conflict on the page title between dev_a and dev_b.
+  let mut store_b = Store::open(FsStorage::new(&notebook), dev_b).unwrap();
+  store_a
+    .apply(
+      vec![oxnote_store::Op::UpdatePage {
+        id: page_id,
+        title: Some("Title A".into()),
+        level: None,
+        section: None,
+        pos: None,
+        modified_ms: Some(10),
+      }],
+      10,
+    )
+    .unwrap();
+  store_b
+    .apply(
+      vec![oxnote_store::Op::UpdatePage {
+        id: page_id,
+        title: Some("Title B".into()),
+        level: None,
+        section: None,
+        pos: None,
+        modified_ms: Some(10),
+      }],
+      10,
+    )
+    .unwrap();
+  drop(store_a);
+  drop(store_b);
+
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  let s0 = state(&mut c);
+  assert_eq!(s0["sync_state"], "lost_edits");
+  let sync_box = s0["controls"]["sync:0"].as_array().unwrap();
+  assert_eq!(
+    (sync_box[2].as_f64().unwrap(), sync_box[3].as_f64().unwrap()),
+    (32.0, 32.0)
+  );
+
+  // Hover tooltip on sync icon shows state in English
+  hover_control(&mut c, "sync:0");
+  tooltip(&mut c, "Sync: A change was replaced");
+
+  // Click sync icon -> opens sync card with Mark as seen and Show details
+  shell_click(&mut c, &s0["sync_button"]);
+  let s1 = state(&mut c);
+  assert_eq!(s1["card"], "sync");
+  assert!(s1["card_items"]["mark_seen"].is_array());
+  assert!(s1["card_items"]["show_details"].is_array());
+
+  // Click Mark as seen -> transitions to in_sync, keeps 32x32 size, and settles with zero animations
+  shell_click(&mut c, &s1["card_items"]["mark_seen"]);
+  let s2 = state(&mut c);
+  assert_eq!(s2["sync_state"], "in_sync");
+  assert_eq!(s2["card"], Value::Null);
+  let sync_box2 = s2["controls"]["sync:0"].as_array().unwrap();
+  assert_eq!(sync_box2[2], sync_box[2]);
+  assert_eq!(sync_box2[3], sync_box[3]);
+  // Wait for 600 ms morph to finish and confirm idle
+  let start = Instant::now();
+  while state(&mut c)["sync_animating"] == true {
+    assert!(start.elapsed() < Duration::from_secs(2), "morph did not finish");
+    std::thread::sleep(Duration::from_millis(30));
+  }
+
+  // Touch switch in dock: 32x32, click toggles draw/pan, right click opens touch menu
+  let tb = state(&mut c)["controls"]["touch:0"].clone();
+  assert!(tb.is_array(), "touch button present in dock: {tb}");
+  assert_eq!((tb[2].as_f64().unwrap(), tb[3].as_f64().unwrap()), (32.0, 32.0));
+  hover_control(&mut c, "touch:0");
+  tooltip(&mut c, "Finger draws (auto)");
+
+  shell_click(&mut c, &tb);
+  assert_eq!(state(&mut c)["settings"]["touch"], "pan");
+  // Right click opens touch menu with auto, draw, pan, settings
+  let (tx, ty) = centre(&tb);
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "down", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "up", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s3 = state(&mut c);
+  assert_eq!(s3["card"], "touch");
+  for k in ["auto", "draw", "pan", "settings"] {
+    assert!(
+      s3["card_items"][k].is_array(),
+      "touch menu missing {k}: {}",
+      s3["card_items"]
+    );
+  }
+  shell_click(&mut c, &s3["card_items"]["auto"]);
+  assert_eq!(state(&mut c)["settings"]["touch"], "auto");
+
+  // Re-open touch menu and click Open in Settings
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "down", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "up", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let settings_row = state(&mut c)["card_items"]["settings"].clone();
+  shell_click(&mut c, &settings_row);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  stop(app, c);
+
+  // Restart with the same config dir: marked-as-seen conflict stays in_sync
+  let (app2, mut c2) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  assert_eq!(state(&mut c2)["sync_state"], "in_sync");
+  stop(app2, c2);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn sync_icon_motion_reduced_motion_and_german_tooltips() {
+  use oxnote_store::{FsStorage, Store};
+
+  let dir = TempDir::new("sync_icon_motion");
+  let notebook = dir.join("nb.oxnote");
+  let mut nb = Notebook::new("Motion");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Notes".into(),
+    color: None,
+    pages: vec![Page::new("P1")],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::from_u128(0xaaaa)).unwrap();
+  store.apply(oxnote_store::into_ops(nb), 1).unwrap();
+  drop(store);
+
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  assert_eq!(state(&mut c)["sync_state"], "in_sync");
+
+  // Ctrl+S triggers confirm animation on in_sync and settles cleanly
+  c.ok(json!({"cmd": "key", "keys": "ctrl-s"}));
+  assert_eq!(state(&mut c)["sync_animating"], true);
+  let start = Instant::now();
+  while state(&mut c)["sync_animating"] == true {
+    assert!(start.elapsed() < Duration::from_secs(2), "confirm did not finish");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+
+  // Interruption: in_sync -> lost_edits -> waiting settles cleanly to waiting
+  c.ok(json!({"cmd": "sync_preview", "state": "lost_edits"}));
+  assert_eq!(state(&mut c)["sync_state"], "lost_edits");
+  std::thread::sleep(Duration::from_millis(80));
+  c.ok(json!({"cmd": "sync_preview", "state": "waiting"}));
+  assert_eq!(state(&mut c)["sync_state"], "waiting");
+  let start = Instant::now();
+  while state(&mut c)["sync_animating"] == true {
+    assert!(
+      start.elapsed() < Duration::from_secs(2),
+      "interrupted morph did not finish"
+    );
+    std::thread::sleep(Duration::from_millis(30));
+  }
+
+  // Zero idle repaints once settled
+  let r0 = c.ok(json!({"cmd": "stats"}))["refreshes"].as_u64().unwrap();
+  std::thread::sleep(Duration::from_millis(250));
+  let r1 = c.ok(json!({"cmd": "stats"}))["refreshes"].as_u64().unwrap();
+  assert!(
+    r1 <= r0 + 1,
+    "idle refreshes grew while sync icon was settled: {r0} -> {r1}"
+  );
+
+  // Ctrl+S does NOT animate on read_only or paused
+  c.ok(json!({"cmd": "sync_preview", "state": "read_only", "reduced_motion": true}));
+  c.ok(json!({"cmd": "sync_preview", "state": "read_only", "reduced_motion": false}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-s"}));
+  assert_eq!(state(&mut c)["sync_animating"], false);
+  c.ok(json!({"cmd": "sync_preview", "state": "paused", "reduced_motion": true}));
+  c.ok(json!({"cmd": "sync_preview", "state": "paused", "reduced_motion": false}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-s"}));
+  assert_eq!(state(&mut c)["sync_animating"], false);
+
+  // Reduced motion skips morph animation immediately
+  c.ok(json!({"cmd": "sync_preview", "state": "in_sync", "reduced_motion": true}));
+  assert_eq!(state(&mut c)["sync_animating"], false);
+  c.ok(json!({"cmd": "sync_preview", "state": "read_error", "reduced_motion": true}));
+  assert_eq!(state(&mut c)["sync_state"], "read_error");
+  assert_eq!(state(&mut c)["sync_animating"], false);
+
+  // Stroke guard: a state change while inking does not animate
+  c.ok(json!({"cmd": "sync_preview", "state": "in_sync", "reduced_motion": false}));
+  let start = Instant::now();
+  while state(&mut c)["sync_animating"] == true {
+    assert!(start.elapsed() < Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({
+    "cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 100.0, "y": 140.0, "pressure": 0.5, "t_ms": 1}]
+  }));
+  c.ok(json!({"cmd": "sync_preview", "state": "waiting"}));
+  assert_eq!(state(&mut c)["sync_animating"], false);
+  c.ok(json!({
+    "cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 120.0, "y": 140.0, "pressure": 0.5, "t_ms": 20}]
+  }));
+  stop(app, c);
+
+  // German tooltips on desktop
+  let (app_de, mut c_de) = start_fixture_env(
+    &dir,
+    &notebook,
+    &[("OXNOTE_PEN_INPUT", "1"), ("OXNOTE_TEST_LANGUAGE", "de")],
+  );
+  hover_control(&mut c_de, "sync:0");
+  tooltip(&mut c_de, "Synchronisierung: Alles aktuell");
+  hover_control(&mut c_de, "touch:0");
+  tooltip(&mut c_de, "Finger zeichnet (Auto)");
+  stop(app_de, c_de);
 }

@@ -16,6 +16,7 @@ pub(super) struct Palette {
   pub accent: u32,
   pub selected: u32,
   pub warning: u32,
+  pub bad: u32,
 }
 
 /// A piece of the window that is built again only when its state changes, else shown as it was. What it draws comes
@@ -112,24 +113,26 @@ impl<S: PartState> Part<S> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SyncButton {
-  label: &'static str,
-  summary: SharedString,
-  warns: bool,
+  pub state: oxnote_store::SyncState,
+  pub tooltip: SharedString,
+  pub summary: SharedString,
+  pub can_mark_seen: bool,
 }
 
 impl SyncButton {
-  /// `None` is a OneNote import. A lost edit is no problem of the folder, but the panel may be closed when it happens.
-  pub fn of(lang: Lang, status: Option<&SyncStatus>) -> Self {
-    let (label, warns) = match status {
-      None => (msg::read_only(lang), false),
-      Some(s) if s.problems() > 0 => (msg::sync_alert(lang), true),
-      Some(s) if s.lost_edits() > 0 => (msg::sync_lost_edits(lang), true),
-      Some(_) => (msg::sync(lang), false),
+  /// `None` is an explicit OneNote read-only import. Uses the shared `SyncState::resolve` rule.
+  pub fn of(lang: Lang, status: Option<&SyncStatus>, seen: &oxnote_store::SeenConflicts) -> Self {
+    let has_unseen_lost = status.is_some_and(|s| s.has_unseen_lost(seen));
+    let host = oxnote_store::SyncHost {
+      lost_seen: !has_unseen_lost,
+      ..oxnote_store::SyncHost::default()
     };
+    let state = oxnote_store::SyncState::resolve(status, host);
     Self {
-      label,
+      state,
+      tooltip: format::sync_tooltip(lang, state).into(),
       summary: sync_panel::label(lang, status).into(),
-      warns,
+      can_mark_seen: has_unseen_lost,
     }
   }
 }
@@ -141,11 +144,11 @@ pub(super) struct TitleState {
   nav: bool,
   compact: bool,
   more: bool,
-  /// For the commands: whether a finger draws, where that can be chosen.
-  touch_draws: Option<bool>,
   name: SharedString,
   sync: Option<SyncButton>,
   sync_open: bool,
+  sync_card_open: bool,
+  sync_anim_tick: u64,
   settings_open: bool,
   gear_focused: bool,
   fullscreen: bool,
@@ -182,6 +185,9 @@ pub(super) struct DockState {
   pub tool: Option<Tool>,
   pub shown: Option<Tool>,
   pub pen: Option<(InkTool, ToolSettings)>,
+  /// Whether a finger draws and the active touch mode, when pen/touch input is present.
+  pub touch: Option<(bool, TouchMode)>,
+  pub touch_anim_tick: u64,
 }
 
 const TITLE_HEIGHT: f32 = 36.;
@@ -297,6 +303,7 @@ impl Palette {
         accent: 0x2456b8,
         selected: 0xdae7ff,
         warning: 0x97410e,
+        bad: 0xb3261e,
       }
     } else {
       Self {
@@ -309,6 +316,7 @@ impl Palette {
         accent: 0xb4d2ff,
         selected: 0x284776,
         warning: 0xffc893,
+        bad: 0xff9b91,
       }
     }
   }
@@ -428,19 +436,31 @@ impl Viewer {
     {
       client |= std::env::var_os("OXNOTE_CAPTION").is_some();
     }
+    #[cfg_attr(not(gui_test), allow(unused_mut, reason = "preview overrides state in gui_test"))]
+    let mut sync = self.doc.is_some().then(|| self.sync_label.clone());
+    #[cfg(gui_test)]
+    if let (Some(btn), Some(preview)) = (&mut sync, self.glyphs.sync_preview) {
+      btn.state = preview;
+      btn.tooltip = format::sync_tooltip(self.lang, preview).into();
+    }
     TitleState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
       nav,
       compact,
       more: self.more,
-      touch_draws: self.host.pen_input().map(|pen| pen.router.borrow().touch_draws()),
       name: match &self.doc {
         Some(d) => d.title.clone(),
         None => SharedString::new_static("oxnote"),
       },
-      sync: self.doc.is_some().then(|| self.sync_label.clone()),
+      sync,
       sync_open: self.sync_open,
+      sync_card_open: self.card.kind == card::CardKind::Sync,
+      sync_anim_tick: if self.glyphs.sync_morph.is_some() || self.glyphs.sync_confirm.is_some() {
+        self.glyphs.frame
+      } else {
+        0
+      },
       settings_open: self.settings_open,
       gear_focused: self.settings_button_focus.is_focused(window),
       fullscreen,
@@ -470,6 +490,10 @@ impl Viewer {
 
   pub(super) fn dock_state(&self, width: f32) -> DockState {
     let pen = self.tool.and_then(Tool::ink);
+    let touch = self.host.pen_input().map(|p| {
+      let router = p.router.borrow();
+      (router.touch_draws(), router.mode())
+    });
     DockState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
@@ -478,6 +502,12 @@ impl Viewer {
       tool: self.tool,
       shown: self.shown_tool(),
       pen: pen.map(|t| (t, *self.settings.tool(t))),
+      touch,
+      touch_anim_tick: if self.glyphs.touch_morph.is_some() {
+        self.glyphs.frame
+      } else {
+        0
+      },
     }
   }
 
@@ -528,15 +558,68 @@ impl Viewer {
       .when(!s.compact, |d| d.child(self.commands(false, cx)))
       .child(self.drag_area(&s.name))
       .when_some(s.sync.as_ref(), |d, sync| {
+        let now = Instant::now();
+        let glyph = glyph::sync_glyph(
+          sync.state,
+          self.glyphs.sync_morph.as_ref(),
+          self.glyphs.sync_confirm,
+          p,
+          now,
+        );
+        let [base, hover] = p.fills(s.sync_open || s.sync_card_open);
+        let btn = div()
+          .id("sync")
+          .role(gpui::Role::Button)
+          .aria_label(sync.tooltip.clone())
+          .aria_expanded(s.sync_open || s.sync_card_open)
+          .tab_index(10)
+          .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+              window.prevent_default();
+              this.begin_card_long_press(card::CardKind::Sync, cx);
+            }),
+          )
+          .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.cancel_card_long_press()),
+          )
+          .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.cancel_card_long_press()),
+          )
+          .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+              window.prevent_default();
+              this.open_sync_card(cx);
+            }),
+          )
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .size(px(32.))
+          .rounded(px(5.))
+          .cursor_pointer()
+          .border_2()
+          .border_color(rgba(0))
+          .bg(base)
+          .hover(move |d| d.bg(hover))
+          .active(move |d| d.bg(rgb(p.selected)))
+          .focus_visible(move |s| s.border_color(rgb(p.accent)))
+          .relative()
+          .child(bounds_probe(self.sync_button.clone()))
+          .child(glyph)
+          .on_click(cx.listener(|this, _, window, cx| {
+            if !this.take_card_long_pressed() {
+              this.click_sync(window, cx);
+            }
+          }));
         d.child(hinted(
-          p.toggle("sync", sync.label, s.sync_open)
-            .relative()
-            .child(bounds_probe(self.sync_button.clone()))
-            .aria_label(sync.summary.clone())
-            .when(sync.warns, |b| b.text_color(rgb(p.warning)))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_sync(window, cx))),
+          btn,
           ("sync", 0),
-          sync.summary.clone(),
+          sync.tooltip.clone(),
           None,
           (Side::Below, 2.),
           cx,
@@ -945,28 +1028,38 @@ mod tests {
   }
 
   #[test]
-  fn the_sync_button_warns_of_lost_edits_but_not_of_merged_ones() {
-    use oxnote_store::MemoryStorage;
+  fn the_sync_button_resolves_shared_state_and_seen_conflicts() {
+    use oxnote_store::{ConflictId, ConflictKind, MemoryStorage, OrderKey, SeenConflicts, SyncState};
     let nb = oxnote_core::Notebook::new("N");
     let store = Store::create(MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
     let mut status = store.sync_status();
-    let button = |s: &SyncStatus| {
-      let b = SyncButton::of(Lang::En, Some(s));
-      (b.label, b.warns)
-    };
-    assert_eq!(button(&status), ("Sync", false));
+    let empty = SeenConflicts::default();
+    let state = |s: &SyncStatus, seen: &SeenConflicts| SyncButton::of(Lang::En, Some(s), seen).state;
+    assert_eq!(state(&status, &empty), SyncState::InSync);
     (status.conflict_count, status.merged_count) = (2, 2);
-    assert_eq!(button(&status), ("Sync", false));
-    status.conflict_count = 3;
-    assert_eq!(button(&status), ("Sync: lost edits", true));
-    assert!(
-      SyncButton::of(Lang::En, Some(&status))
-        .summary
-        .contains("1 conflict with lost edits")
+    assert_eq!(state(&status, &empty), SyncState::InSync);
+    let key = |d: u128, seq: u64| OrderKey {
+      clock: seq,
+      device: uuid::Uuid::from_u128(d),
+      seq,
+    };
+    let cid = ConflictId::of(
+      ConflictKind::Overwritten,
+      uuid::Uuid::from_u128(9),
+      Some("title"),
+      key(1, 2),
+      key(2, 1),
     );
+    status.conflict_count = 3;
+    status.lost_ids = vec![cid];
+    assert_eq!(state(&status, &empty), SyncState::LostEdits);
+    let mut seen = SeenConflicts::default();
+    seen.mark_seen(&status);
+    assert_eq!(state(&status, &seen), SyncState::InSync);
     status.writable = false;
-    assert_eq!(button(&status), ("Sync !", true));
-    assert_eq!(SyncButton::of(Lang::En, None).label, "Read-only");
+    assert_eq!(state(&status, &seen), SyncState::Paused);
+    assert_eq!(SyncButton::of(Lang::En, None, &empty).state, SyncState::ReadOnly);
+    assert_eq!(SyncButton::of(Lang::En, None, &empty).tooltip, "Sync: View only");
   }
 
   fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f32 {

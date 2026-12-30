@@ -21,12 +21,22 @@ pub enum Request {
   Refreshed {
     error: Option<String>,
   },
-  /// One event of the left mouse button at window point (`x`, `y`), with frames in between, unlike `click`.
+  /// One event of a mouse button at window point (`x`, `y`), with frames in between, unlike `click`.
   #[cfg(gui_test)]
   Mouse {
     phase: Phase,
     x: f32,
     y: f32,
+    #[serde(default)]
+    button: WireButton,
+  },
+  /// Preview a sync state and/or reduced-motion override for GUI tests and screenshots.
+  #[cfg(gui_test)]
+  SyncPreview {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    reduced_motion: Option<bool>,
   },
   /// One event of fingers on a trackpad over window point (`x`, `y`), which move the view by `d` pixels.
   #[cfg(gui_test)]
