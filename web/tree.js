@@ -43,6 +43,7 @@ let given = [];
 // what the page does: {rename(id, name), add(item), chosen(), show(), ended(to), lost(name, typed), missing(name),
 // found()}: `show` the list if it is closed, `ended`: a name is not edited any more and the focus goes to `to`, `lost`:
 // what it names was deleted, `missing`: it is not in the notebook now, until `found`
+/** @type {TreeActs} */
 let act;
 
 const scrolled = () => ($("pane").hidden ? offset : tree.scrollTop);
@@ -732,6 +733,7 @@ function target(key) {
   return visible.slice(tab.pos + 1).find(starts) ?? visible.find(starts);
 }
 
+/** @param {TreeActs} actions */
 export function treeInput(actions) {
   act = actions;
   const observer = new ResizeObserver(measure);

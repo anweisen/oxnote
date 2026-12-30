@@ -5,7 +5,7 @@ let shown = null;
 
 const frame = () => new Promise((done) => requestAnimationFrame(done));
 
-/** @type {Record<BeatMessage["type"], (data: BeatMessage) => Promise<number[] | void> | void>} */
+/** @type {{[K in BeatMessage["type"]]: (data: BeatMessage) => BeatAnswer[K]}} */
 const answers = {
   // the times between animation frames
   async frames({ count }) {

@@ -23,6 +23,7 @@ let canvas = $("canvas");
 const { t, live, lang } = window.oxLang;
 // A text the page shows is a function that gives it in the language of the moment, with its values taken when it was
 // made: what is on screen changes with the language
+/** @returns {string} */
 const say = (text) => (typeof text === "function" ? text() : text);
 // what Rust said, in every language at once
 const rust = (json) => {
@@ -61,13 +62,15 @@ let asked = 0;
 // notebook opened any other way (dropped, file inputs), which has nowhere to save
 let folder = null;
 // the folder's log files as this page last read or wrote them, by path: {handle, size, date}
+/** @type {Map<string, KnownFile>} */
 let logFiles = new Map();
 // its oxnote.json: {path, handle, size, date, bytes} as it was opened, and the size and date the viewer knows now
+/** @type {HeaderFile | null} */
 let header = null;
 // notebooks opened so far: a save in progress stops when this changes
 let opens = 0;
 // renders PDF tiles off this thread (null: inline in frame()); assets it has for the open notebook; tickets sent
-/** @type {Channel<PdfRequest, PdfReply>} */
+/** @type {Channel<PdfRequest, PdfAnswer>} */
 let worker = null;
 /** @type {Set<string>} */
 const workerAssets = new Set();
@@ -80,6 +83,7 @@ let workerRestarts = 0;
 // tickets still with the worker when another notebook opened (tests)
 let ticketsDropped = 0;
 // the open notebook folder's assets by path: read when a page needs them (viewer.take_asset_requests), not at open
+/** @type {Map<string, File>} */
 let assetFiles = new Map();
 let assetsFetched = 0;
 // reads run at most this many at once, the rest wait in assetQueue: the bytes of one image page never pile up in
@@ -159,7 +163,6 @@ const pointersDown = contacts({
   },
   // what moved the view while a page opens is done once it is open
   moved: (c) => viewer.opening() || c.how?.view !== viewer.view_state(),
-  /** @param {Sample} at */
   go(c, at, e) {
     if (selected < 0 || !viewer.editable() || paused()) return null;
     viewer.stop_motion();
@@ -402,6 +405,7 @@ function draw(waited = 0) {
 
 // what the viewer asks for with a frame, mostly nothing
 const NOTHING = [];
+/** @param {string} json */
 const requests = (json) => (json === "[]" ? NOTHING : JSON.parse(json));
 
 // reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
@@ -410,6 +414,7 @@ function fetchAssets() {
   while (assetReads < MAX_ASSET_READS && assetQueue.length > 0) readAsset(assetQueue.shift());
 }
 
+/** @param {string} path */
 async function readAsset(path) {
   const file = assetFiles.get(path);
   const notebook = opens;
@@ -557,6 +562,7 @@ function startWorker() {
   viewer.set_pdf_worker(true);
 }
 
+/** @param {number} index */
 function select(index) {
   if (index === selected && viewer.page_is_open(index)) return;
   // it stays on a page with writing that cannot be stored now, and says why
@@ -565,6 +571,7 @@ function select(index) {
 }
 
 // the viewer has another page open
+/** @param {number} index */
 function pageShown(index) {
   bars.skip();
   markSelected(index);
@@ -623,6 +630,7 @@ function scheduleWriteCheck() {
   }, ms);
 }
 
+/** @param {boolean} dirty */
 function trackWrites(dirty) {
   if (!viewer) return;
   const changed = viewer.write_dirty(dirty, performance.now());
@@ -688,6 +696,8 @@ function presentedConflicts() {
   };
 }
 
+/** @param {string} nb
+ * @param {string} ids */
 async function markConflictsSeen(nb, ids) {
   const key = seenKey(nb);
   const write = () => {
@@ -912,6 +922,7 @@ async function copy(text, done) {
 
 // one command on pages, sections and groups: {rows, page, id}, null after it was refused and said why, "changed" if
 // what it `expect`s is not so any more
+/** @param {TreeCommand} command */
 function treeEdit(command) {
   if (!viewer?.editable() || paused()) return null;
   pointersDown.cut();
@@ -952,6 +963,8 @@ function followed({ rows, page, page_away: away }) {
   afterEdit();
 }
 
+/** @param {string} id
+ * @returns {TreeFacts | null} */
 function treeFacts(id) {
   try {
     return JSON.parse(viewer.tree_facts(id));
@@ -1227,6 +1240,8 @@ function beginOpen() {
 
 // opens take their locks one after the other: a name asked for twice at once would seem to be another tab's
 let locksTaken = Promise.resolve(null);
+/** @param {Uint8Array} header
+ * @param {Set<string>} mine */
 function takeLocks(header, mine) {
   locksTaken = locksTaken.catch(() => {}).then(() => (mine === openLocks ? locksFor(header, mine) : null));
   return locksTaken;
@@ -1234,6 +1249,8 @@ function takeLocks(header, mine) {
 
 // takes the locks for the notebook with this oxnote.json, whose names go into `mine`: {notebook, devices, spare}, null
 // without a notebook or without Web Locks
+/** @param {Uint8Array} header
+ * @param {Set<string>} mine */
 async function locksFor(header, mine) {
   const known = navigator.locks && viewer.lock_candidates(header, storedInstallation() ?? "");
   if (!known) return null;
@@ -1407,6 +1424,11 @@ async function askToLose(why) {
 // be opened; dir: the folder handle they came from (showDirectoryPicker), which becomes the save target only if they
 // open; locks: what takeLocks gave for it; stored: the installation as it was before the log was listed; mine: what
 // beginOpen gave
+/** @param {ListedFile[]} files
+ * @param {FileSystemDirectoryHandle | null} [dir]
+ * @param {object | null} [locks]
+ * @param {string | null} [stored]
+ * @param {Set<string> | null} [mine] */
 async function open(files, dir = null, locks = null, stored = storedInstallation(), mine = null) {
   if (!viewer || files.length === 0) return;
   mine ??= beginOpen();
@@ -1427,7 +1449,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     } else listed.push({ path, file, handle, error });
   }
   // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
-  /** @param {{path?: string, file?: File, handle?: FileSystemFileHandle, error?: string}} [entry] */
+  /** @param {Partial<ListedFile>} [entry] */
   const read = async ({ path, file, handle, error } = {}) => {
     try {
       if (error) throw new Error(error);
@@ -1674,6 +1696,7 @@ async function openFolder(dir) {
 const insertable = /\.(png|jpe?g|gif|bmp|tiff?|webp|pdf)$/i;
 
 // places images and PDFs on the open page of an editable notebook
+/** @param {File[]} files */
 async function insert(files) {
   if (!viewer?.editable() || selected < 0 || paused()) return;
   const [notebook, page] = [opens, openPage];
@@ -1729,11 +1752,16 @@ const forgetRect = () => (canvasRect = null);
 
 // how the viewer numbers what a pointer is, and what it answers of one that goes down
 const DEVICES = { mouse: 0, pen: 1, touch: 2 };
+/** @param {PointerEvent} e
+ * @returns {number} */
 const deviceOf = (e) => DEVICES[e.pointerType] ?? DEVICES.mouse;
 const [IGNORED, , PANS, GESTURE] = [0, 1, 2, 3];
 const SAMPLE = 6;
 
 // writes where and how `e` was into `to` from `at` on: x, y, pressure, tilt, azimuth, time
+/** @param {PointerEvent} e
+ * @param {any} to
+ * @returns {Sample} */
 function read(e, to, at = 0) {
   const dpr = window.devicePixelRatio || 1;
   const r = rectOf();
@@ -1746,8 +1774,8 @@ function read(e, to, at = 0) {
   to[at + 5] = e.timeStamp;
   return to;
 }
-/** @typedef {[number, number, number, number, number, number]} Sample */
-/** @returns {Sample} */
+/** @param {PointerEvent} e
+ * @returns {Sample} */
 const sample = (e) => read(e, new Array(SAMPLE));
 // for what is looked at once and not kept
 const here = new Array(SAMPLE);
@@ -1780,6 +1808,7 @@ function storedInstallation() {
 // what this tab stored last: something else there is from another tab
 let lastStored = null;
 // not stored: the browser keeps what it had
+/** @param {string | undefined} json */
 function storeInstallation(json) {
   try {
     if (!json) return;
@@ -1797,6 +1826,7 @@ const tools = ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"];
 let displayed;
 const selectedTool = () => tools[(viewer?.tools() ?? 0) >> 8 & 255];
 
+/** @param {string} tool */
 function setTool(tool) {
   viewer?.set_tool(tool);
   displayed = null;
@@ -1935,6 +1965,7 @@ function awaitHold() {
 
 // What the shortcuts do, by the names of the table; all others of the page are tools. Those that repeat queue until the
 // next animation frame, so that bursts coalesce into one canvas update and one redraw. Undo closes a text box first.
+/** @type {Record<string, (e: KeyboardEvent) => unknown>} */
 const actions = {
   NewPage: (e) => !e.repeat && viewer.editable() && newPage(),
   NewSubpage: (e) => !e.repeat && viewer.editable() && newSubpage(),
@@ -1951,6 +1982,8 @@ const actions = {
   },
 };
 
+/** @param {string} action
+ * @param {KeyboardEvent} e */
 function act(action, e) {
   if (actions[action]) {
     e.preventDefault();
@@ -1963,6 +1996,7 @@ function act(action, e) {
 
 let lastKeyRepeat = false;
 
+/** @param {KeyboardEvent} e */
 function textKey(e) {
   lastKeyRepeat = e.repeat;
   if (!viewer || e.isComposing) return;
@@ -1977,8 +2011,10 @@ function textKey(e) {
 // the open text box: keys go to queue_text_key, typed and IME-committed text to queue_text_input, then the textarea
 // is cleared
 function textInput() {
+  /** @type {HTMLTextAreaElement} */
   const text = $("text-input");
   let composing = false;
+  /** @param {string} s */
   const take = (s, repeat = false) => {
     text.value = "";
     if (s) {
@@ -2017,6 +2053,11 @@ function textInput() {
 
 // every file under `dir`, the files of one folder looked at together; without the folder `skip`. A path that is
 // `known` is listed without a look at the file
+/** @param {FileSystemDirectoryHandle} dir
+ * @param {string} [prefix]
+ * @param {string | null} [skip]
+ * @param {Map<string, File> | null} [known]
+ * @returns {Promise<ListedFile[]>} */
 async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null, known = null) {
   const files = [];
   const folders = [];
@@ -2036,10 +2077,17 @@ async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null, known = 
   return out;
 }
 
+/** @returns {string} */
 const messageOf = (e) => e?.message || String(e);
+/** @param {File} file */
 const bytesOf = async (file) => new Uint8Array(await file.arrayBuffer());
+/** @param {FileSystemFileHandle} handle
+ * @param {File} file
+ * @returns {KnownFile} */
 const dated = (handle, file) => ({ handle, size: file.size, date: file.lastModified });
 // there, but never as left: every look says again that it cannot be read
+/** @param {FileSystemFileHandle} handle
+ * @returns {KnownFile} */
 const unread = (handle) => ({ handle });
 const asLeft = (file, known) => file.size === known?.size && file.lastModified === known.date;
 
@@ -2162,6 +2210,7 @@ const headerChanged = () =>
 
 // the notebook of an oxnote.json, null if the store would not open it: it reads the file itself, so nothing passes here
 // that it refuses
+/** @param {Uint8Array} bytes */
 const notebookOf = (bytes) => JSON.parse(viewer.lock_candidates(bytes, "") ?? "null")?.notebook ?? null;
 
 // whether oxnote.json, read now, still is of this notebook and in the format this page writes. It does not matter what
@@ -2354,6 +2403,10 @@ async function writeBack(notebook, pressed, refused, pending) {
 
 // replaces one file of the folder; false, and nothing written, if oxnote.json does not fit or, for a log, the file is
 // not as this page left it. `looks` gets what still has to end before the file is looked at again
+/** @param {FileSystemDirectoryHandle} target
+ * @param {string} path
+ * @param {() => boolean} moved
+ * @param {Promise<unknown>[]} looks */
 async function writeFile(target, path, moved, looks) {
   const isLog = path.startsWith(viewer.own_log());
   let known = logFiles.get(path);
@@ -2387,6 +2440,7 @@ async function writeFile(target, path, moved, looks) {
   // said below, once it is waited for
   beside.catch(() => {});
   const giveUp = () => beside.then((w) => w.abort()).catch(() => {});
+  /** @type {Uint8Array | null} */
   let bytes;
   try {
     // nothing is written for a log that has changed already. This wait also keeps the copy out of the log and the one
@@ -2477,6 +2531,7 @@ function takeSettings() {
   settingsChanged();
 }
 
+/** @param {string} tag */
 function setLanguage(tag) {
   try {
     viewer?.set_language(tag);
@@ -2571,6 +2626,7 @@ function beginStroke() {
 // whether the browser says that it touches: a pen's button or eraser end can be pressed in the air
 const touches = ({ pointerType, buttons, pressure }) =>
   pointerType === "touch" || (pointerType === "pen" ? !!(buttons & 1) || (buttons && pressure > 0) : !!(buttons & 5));
+/** @param {PointerEvent} e */
 const inAir = (e) => e.pointerType === "pen" && !touches(e);
 
 // no key that is let go is seen any more: the tool that one lent goes
@@ -2580,6 +2636,7 @@ function keysLost() {
 }
 
 function input() {
+  /** @type {HTMLElement} */
   const stage = $("stage");
   // a click on the page would take the focus off the text box's input; middle-click must not start autoscroll
   stage.addEventListener("mousedown", (e) => {
@@ -2610,6 +2667,7 @@ function input() {
     hovers = false;
     hoverType = "";
   };
+  /** @param {PointerEvent} e */
   const hover = (e) => {
     // a hovering pen reports its side button or eraser end as pressed, without contact
     const lifted = e.pointerType === "pen" ? !touches(e) : !e.buttons;
@@ -2631,6 +2689,7 @@ function input() {
     showCursor();
   };
   // a pen without contact: a palm that drew before it came is dropped by the viewer
+  /** @param {PointerEvent} e */
   const air = (e) => {
     const said = viewer.pen_hover(e.buttons, e.timeStamp);
     if (said & 1) saveSettings();
@@ -2724,6 +2783,7 @@ function input() {
   };
   for (const type of ["visibilitychange", "freeze", "resume"]) document.addEventListener(type, allLost);
   window.addEventListener("pagehide", allLost);
+  /** @param {PointerEvent} e */
   const up = (e) => {
     if (bars.release(e) || !viewer) return;
     const near = e.pointerType === "pen" && pointersDown.state(e.pointerId) === SILENT;
@@ -2905,6 +2965,7 @@ function input() {
     if (action) act(action, e);
   });
   // The key that was pressed: Alt or Shift can make another one of it before it is let go
+  /** @type {Map<string, string>} */
   const names = new Map();
   window.addEventListener("keydown", (e) => {
     if (!e.repeat) names.set(e.code, e.key);
@@ -3048,6 +3109,10 @@ async function main() {
     viewer: () => viewer,
     setTool,
     // what an event of the pointer that draws does
+    /** @param {number} x
+     * @param {number} y
+     * @param {number} pressure
+     * @param {number} ms */
     moveTo(x, y, pressure, ms) {
       samplePlace().set([x, y, pressure, NaN, NaN, ms]);
       viewer.pointer_moves(1, 1, ms);

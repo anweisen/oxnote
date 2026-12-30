@@ -32,6 +32,7 @@ const table = (of) => {
 };
 
 // what is held with the key, as one number
+/** @returns {number} */
 export const heldWith = (e) =>
   e.ctrlKey + 2 * e.metaKey + 4 * e.altKey + 8 * e.shiftKey + 16 * e.getModifierState("AltGraph");
 

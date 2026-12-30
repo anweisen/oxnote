@@ -11,6 +11,7 @@ const dialog = $("settings");
 const field = $("setting-search");
 // kept while the app runs
 let category = "appearance";
+/** @type {ShellApp} */
 let app;
 
 // the groups of the table with their rows
@@ -183,6 +184,7 @@ export function renderPressure() {
   container.replaceChildren(...items);
 }
 
+/** @param {ShellApp} actions */
 export function settingsInput(actions) {
   app = actions;
   listShortcuts();

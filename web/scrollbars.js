@@ -8,6 +8,7 @@ const NEAR = 18;
 const HIT = 14;
 
 // `app`: {version, extent, opening, rect, scrollTo}; `version`: another number whenever `extent` is another one
+/** @param {BarsApp} app */
 export function scrollBars(app) {
   /** @type {any} */
   const over = document.getElementById("over");

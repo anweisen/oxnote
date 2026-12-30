@@ -16,6 +16,7 @@ const { t, lang } = window.oxLang;
 const say = (text) => (typeof text === "function" ? text() : text);
 const pane = $("pane");
 // what the page can do, see `shell`
+/** @type {ShellApp} */
 let app;
 
 export function preview(row) {
@@ -105,6 +106,7 @@ function edited(done, { open = null, edit = false } = {}) {
   return done;
 }
 
+/** @param {TreeCommand} command */
 const addPage = (command) => {
   const done = app.treeEdit(command);
   return edited(done, { open: done?.id, edit: true });
@@ -469,6 +471,7 @@ function resizePane() {
 }
 
 // `actions`: what the page does with the notebook, see main.js
+/** @param {ShellApp} actions */
 export function shell(actions) {
   app = actions;
   for (const el of document.querySelectorAll("[data-icon]")) {

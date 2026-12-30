@@ -78,6 +78,7 @@ const STILL_MS = 500;
 //                         SILENT one the router does not know yet. Without `contact.how` it is a new stroke
 //   moved(contact)        whether the view is another one than when its stroke ended
 //   changed()             `drawing` or `size` is another one
+/** @param {ContactsPage} page */
 export function contacts(page) {
   // id -> {id, type, state, last, moved, how}; `last`: its last sample, null once it is apart
   const all = new Map();
