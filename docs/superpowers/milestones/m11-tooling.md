@@ -136,6 +136,9 @@ pen (M18-13), and the keys, tool keys and tooltip times (M18-14), with contract 
 and only then may the host skip the case; so far the pen's own report and event times that a test chooses. Shortcuts have
 their hosts in the table. The rest of the list (1), the other moves (2) and the check (5) are open.
 
+The list of everything both shells decide (point 1) is `specs/2026-12-30-m25-decision-list.md`. Its interface rows are work of
+M25 and M26; pen, touch, mouse, keys, text on the page and the course of opening and saving stay here.
+
 The list for pen, keys and tooltips:
 
 | Decision | Where | Why there |

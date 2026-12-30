@@ -34,6 +34,7 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 | `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` | touching the device id, `Installation`, own-log records or the writer lock, conflict copies of segments, device id clashes, files that come late, what a refresh reads of the folder |
 | `docs/superpowers/specs/2026-12-23-m12-text-format-design.md` | touching `oxnote-store/src/text`, how text merges, a new text style or paragraph field, inline objects or comments in text |
 | `docs/superpowers/specs/2026-12-30-m20-motion-and-hints-design.md` | **any change to the interface**: an animation, icon, tooltip, context menu, toggle, on every platform |
+| `docs/superpowers/specs/2026-12-30-m25-one-interface-design.md` (and the decision list beside it) | **any change to the interface**: what the shared code decides and what a platform draws, layout at every size, language of the web layer, speed limits, before adding a decision to a shell |
 | `docs/superpowers/specs/2026-12-29-m21-languages-design.md` | adding or changing any text of the interface, a language, plurals, `oxnote-i18n` |
 | `docs/superpowers/specs/2026-12-04-m5-pdf-design.md` | touching `oxnote-pdf`, PDF insert/replace/delete in the editor, PDF annotation layers, rendering PDF pages in the canvas (integration plan) |
 | `testdata/README.md` | adding or fetching OneNote sample files |
@@ -106,6 +107,9 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
   shared events, and draws what the shared code says. It does not decide what an event means (which button erases, what a
   key does, which menu entries exist, when a gesture ends). Agents move such code on their own when they meet it, as
   long as every platform behaves the same and none gets slower.
+- (2026-12-30) M25: the interface is decided once in Rust (`oxnote-ui`), HTML draws it on the web, GPUI on the desktop; the
+  web layer is strict TypeScript without a framework, file by file as each is rewritten. **No architecture here is fixed**
+  (user): what turns out better, with numbers, replaces it. Looked at again every three months and with each GPUI update.
 - (2026-12-29) A fix or feature on one platform names every other one in the milestone (user): done, not affected (why), or
   an open item of its own. What a system does not report is measured there, with the raw events, before it is written
   down as a limit.

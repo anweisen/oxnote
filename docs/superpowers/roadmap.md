@@ -60,6 +60,8 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
 | M23 | First release | open (after the design is final) | [m23](milestones/m23-first-release.md) | none | none |
 | M24 | Always saved | open (before the design is final) | [m24](milestones/m24-always-saved.md) | none | none |
+| M25 | One interface for all platforms | in progress | [m25](milestones/m25-one-interface.md) | [spec](specs/2026-12-30-m25-one-interface-design.md) | [plan](plans/2026-12-30-m25-one-interface.md) |
+| M26 | Page list and surfaces, once | open (after M25 and the revision of the look) | [m26](milestones/m26-page-list-and-surfaces.md) | [spec](specs/2026-12-30-m25-one-interface-design.md) | none |
 
 Suggested order (2026-12-22): M19 first (user reports), then M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
 M16, M18 (after M10-6 and M16-2), M12, M13; M7 when a Mac is available.
