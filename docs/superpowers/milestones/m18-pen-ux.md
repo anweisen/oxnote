@@ -625,7 +625,8 @@ Status: open (user 2026-12-30). Needs a spec, with a prototype the user tries wi
 Today the eraser removes whole strokes (`Gesture::Erase`, fixed radius of 4 pt). The user likes that and wants it to stay
 the default. New: settings for the eraser like those of the pens, with a second kind that removes only the ink inside a
 circle of adjustable size. OneNote (three sizes of a point eraser and a stroke eraser) and Goodnotes (precision, standard
-and stroke eraser, a filter by kind of ink, back to the last tool on lift) are the reference; the aim is to be better.
+and stroke eraser, a filter by kind of ink, back to the last tool on lift) are the reference. The user's measure for all
+of it: the best experience any note app has. Every choice in the spec is held against that, and tried with the pen.
 
 What users of other apps complain about, so what must be right here:
 - Only a few fixed sizes, the smallest too big for details. Here: any size, with a few quick ones.
@@ -635,6 +636,9 @@ What users of other apps complain about, so what must be right here:
 Expected:
 - Settings in the same place, look and words as the pens': kind (whole strokes, or only inside the circle) and size. The
   circle at the pointer shows the real size while hovering and erasing, and while the size is changed.
+- Only the highlighter (user 2026-12-30, liked in Goodnotes): a switch that works with both kinds. Handwriting under a
+  highlight stays untouched, highlights on typed text (M18-11) go too. While it is on, the circle and the tool in the bar
+  show it, so that nobody wonders why ink does not go away.
 - The pen's eraser end, its side button, the key E tapped or held (M18-14) and the tool in the bar all use these settings.
 - Cut ends look clean: round, with the width and pressure the stroke had there, no jump in what remains, no crumbs
   nobody can see or hit. Highlighter, pencil and curved ink (M18-8) as well.
@@ -647,9 +651,8 @@ To decide in the spec, with measurements where they help:
   doubled or returning ink, and long erasing must not blow up the log. New strokes for the parts or stored cut ranges on
   the old stroke; both change the format.
 - Size in points on the page or on the screen (how it feels at 50 and 400 %), and whether pressure changes it.
-- Shapes from M18-1, highlighter marks on typed text (M18-11), locked or read-only content: cut or whole.
-- Extras, each only if it stays simple: erase only the highlighter, back to the last tool on lift, a quick way between
-  the two kinds.
+- Shapes from M18-1, highlighter marks on typed text, locked or read-only content: cut or whole.
+- Extras, each only if it stays simple: back to the last tool on lift, a quick way between the two kinds.
 - Export and a later way back to OneNote see only ordinary strokes.
 
 Verify: contract cases for desktop and web, merge tests with two devices, golden pictures of cut ends at several zooms,
