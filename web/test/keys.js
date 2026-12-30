@@ -1,4 +1,4 @@
-// The keys of the tools, the table of shortcuts. The contract files run through the page as the events
+// The keys of the tools, the table of shortcuts and the tooltips. The contract files run through the page as the events
 // of a browser; what is typed and pointed at with Playwright beside them goes the whole way. Run by overlays.js.
 const assert = require("node:assert/strict");
 const { contract } = require("./contract.js");
@@ -43,6 +43,24 @@ const events = (page) => page.evaluate(() => {
     .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n"))
     .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
 });
+const tooltip = (page) => page.evaluate(() => {
+  const el = document.querySelector("#tooltip:popover-open");
+  if (!el) return null;
+  return { name: el.firstElementChild.textContent, keys: [...el.querySelectorAll("kbd")].map((k) => k.textContent),
+    box: el.getBoundingClientRect().toJSON() };
+});
+// rests on a control until its tooltip is there
+const point = async (page, selector) => {
+  await page.mouse.move(...(await middle(page, selector)));
+  await page.waitForSelector("#tooltip:popover-open", { state: "attached" });
+  return tooltip(page);
+};
+const away = async (page) => {
+  await page.mouse.move(...(await middle(page, "#canvas")));
+  await page.waitForTimeout(350);
+};
+const language = (page, tag) => page.evaluate((tag) => window.oxLang.change(tag), tag);
+
 exports.cases = {
   async "the keys of the tools do what the shared cases say"(page, tools) {
     await editable(page, tools);
@@ -352,5 +370,251 @@ exports.cases = {
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("l");
     assert.deepEqual([await tool(page), await current()], ["pen", "Lemma"], "fold/unfold activates letter search");
+  },
+
+  async "the page of shortcuts has the groups of the table, and is searched in both languages"(page) {
+    await page.click("#settings-button");
+    await page.click('[data-category="shortcuts"]');
+    const rows = () => page.$$eval("#shortcuts > :not([hidden])", (els) => els.map((el) => el.matches(".setting")
+      ? [el.querySelector("h4").textContent, el.querySelector(".keys").textContent] : el.textContent));
+    const all = await rows();
+    assert.deepEqual(all.slice(0, 4), ["Tools", "Tap to switch, hold to use a tool briefly.", ["Pen", "P"], ["Pencil", "N"]]);
+    assert.deepEqual(all.slice(8, 11), [["Hand", "Space"], "General", ["New page", "CtrlAltN"]]);
+    assert.deepEqual(all.find((r) => /Bold/.test(r[0]))[1], "CtrlBorCtrlI");
+    await language(page, "de");
+    assert.deepEqual((await rows()).slice(0, 3),
+      ["Werkzeuge", "Tippen wechselt das Werkzeug, Halten verwendet es nur kurz.", ["Stift", "P"]]);
+    for (const [words, name] of [["eraser", "Radierer"], ["radierer", "Radierer"], ["ctrl z", "Rückgängig"], ["strg z", "Rückgängig"]]) {
+      await page.fill("#setting-search", words);
+      assert.ok((await rows()).some((r) => r[0] === name), `${words}: ${JSON.stringify(await rows())}`);
+    }
+    await page.fill("#setting-search", "eraser");
+    assert.ok(!(await rows()).includes("Allgemein"), "no heading without a row");
+  },
+
+  async "a tooltip names the control with its keys, looks like the desktop's and is in nobody's way"(page, tools) {
+    await editable(page, tools);
+    await away(page);
+    const started = Date.now();
+    const pen = await point(page, "#t-pen");
+    assert.ok(Date.now() - started >= 450, `after half a second (${Date.now() - started} ms)`);
+    assert.deepEqual([pen.name, pen.keys], ["Pen", ["P"]]);
+    const button = await page.locator("#t-pen").boundingBox();
+    assert.ok(Math.abs(pen.box.top - (button.y + button.height + 6)) < 1, "6 px below");
+    assert.ok(Math.abs(pen.box.left + pen.box.width / 2 - (button.x + button.width / 2)) < 1, "centred");
+    // the next one shows at once
+    await page.mouse.move(...(await middle(page, "#t-eraser")));
+    assert.equal((await tooltip(page)).name, "Eraser");
+    const look = (selector) => page.locator(selector).first().evaluate((el) => {
+      const s = getComputedStyle(el);
+      return [s.height, s.minWidth, s.paddingLeft, s.fontSize, s.borderRadius, s.borderTopColor, s.backgroundColor, s.color];
+    });
+    const cap = await look("#tooltip kbd");
+    assert.deepEqual(cap.slice(0, 5), ["20px", "20px", "6px", "12px", "4px"]);
+    assert.equal(await page.locator("#tooltip").evaluate((el) => getComputedStyle(el).pointerEvents), "none");
+    // a press puts it away, it comes back only with the pointer
+    await page.mouse.down();
+    assert.equal(await tooltip(page), null);
+    await page.mouse.up();
+    await page.waitForTimeout(700);
+    assert.equal(await tooltip(page), null);
+    assert.equal(await tool(page), "eraser", "and the control gets it");
+    // also after a key, and with a dialog that opens under the pointer and closes again
+    await point(page, "#t-lasso");
+    const lassoAt = await middle(page, "#t-lasso");
+    await page.keyboard.press("Control+,");
+    await page.waitForSelector("#settings[open]");
+    // hover leaves #t-lasso while #settings is over it, then comes back under the still pointer on Escape
+    await page.evaluate(([x, y]) => {
+      document.getElementById("settings").dispatchEvent(new PointerEvent("pointerover", {
+        pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, bubbles: true,
+      }));
+    }, lassoAt);
+    assert.equal(await tooltip(page), null);
+    await page.keyboard.press("Escape");
+    await page.evaluate(([x, y]) => {
+      document.getElementById("t-lasso").dispatchEvent(new PointerEvent("pointerover", {
+        pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, bubbles: true,
+      }));
+      // a synthetic zero-movement pointermove must not defeat the still-pointer guard
+      document.getElementById("t-lasso").dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, bubbles: true,
+      }));
+    }, lassoAt);
+    await page.waitForTimeout(700);
+    assert.equal(await tooltip(page), null, "the pointer did not move");
+    // skewed e.timeStamp on pointerover still shows the tooltip (uses consistent clock)
+    await away(page);
+    await page.evaluate(([x, y]) => {
+      const e = new PointerEvent("pointerover", { pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, bubbles: true });
+      Object.defineProperty(e, "timeStamp", { value: performance.now() + 50 });
+      document.getElementById("t-pen").dispatchEvent(e);
+    }, await middle(page, "#t-pen"));
+    await page.waitForTimeout(700);
+    assert.equal((await tooltip(page))?.name, "Pen", "consistent clock ignores skewed event timeStamp");
+    await page.click("#canvas", { button: "right" });
+    assert.deepEqual(await look("#menu kbd"), cap, "the same key cap in the menu");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Control+,");
+    await page.click('[data-category="shortcuts"]');
+    assert.deepEqual(await look("#shortcuts kbd"), cap, "and in the settings");
+    const close = await point(page, "#close-settings");
+    assert.equal(close.name, "Close settings");
+    assert.equal(await page.evaluate(() => document.getElementById("tooltip").matches(":popover-open")), true,
+      "tooltip is open in top layer");
+    const overlap = await page.evaluate((tip) => {
+      const dlg = document.getElementById("settings").getBoundingClientRect();
+      const x = Math.max(tip.left, dlg.left);
+      const y = Math.max(tip.top, dlg.top);
+      const right = Math.min(tip.right, dlg.right);
+      const bottom = Math.min(tip.bottom, dlg.bottom);
+      return { x, y, width: right - x, height: bottom - y };
+    }, close.box);
+    assert.ok(overlap.width > 10 && overlap.height > 10, `tooltip overlaps settings (${JSON.stringify(overlap)})`);
+    const withTip = await page.screenshot({ clip: overlap });
+    await page.mouse.move(4, 4);
+    await page.waitForFunction(() => !document.querySelector("#tooltip:popover-open"));
+    assert.equal(await page.evaluate(() => document.getElementById("settings").open), true, "settings still open");
+    const withoutTip = await page.screenshot({ clip: overlap });
+    assert.ok(!withTip.equals(withoutTip), "tooltip pixels are visible above the open settings dialog");
+    assert.ok(close.box.right <= (await page.viewportSize()).width - 4, "inside the window");
+  },
+
+  async "a tooltip stays beside the toolbar at each side, and inside the window"(page, tools) {
+    await editable(page, tools);
+    for (const [dock, gap] of [["left", (t, b) => t.left - (b.x + b.width)], ["right", (t, b) => b.x - t.right]]) {
+      await page.evaluate((dock) => (document.documentElement.dataset.dock = dock), dock);
+      await away(page);
+      const t = await point(page, "#t-lasso");
+      assert.ok(Math.abs(gap(t.box, await page.locator("#t-lasso").boundingBox()) - 6) < 1, dock);
+    }
+    await page.evaluate(() => (document.documentElement.dataset.dock = "top"));
+    const { width, height } = page.viewportSize();
+    for (const selector of ["#navigation", "#settings-button", "#t-hand", "#fit"]) {
+      await away(page);
+      const { box } = await point(page, selector);
+      assert.ok(box.left >= 4 && box.top >= 4 && box.right <= width - 4 && box.bottom <= height - 4, selector);
+    }
+  },
+
+  async "what is cut off can be read, what is not says nothing twice"(page, tools) {
+    await editable(page, tools);
+    const long = "A name that is far too long for a list of this width, and longer than that";
+    await list(page, [{ id: "s", label: "S", depth: 0, page: null, kind: "section" },
+      { id: "a", label: "Short", depth: 1, page: 0 }, { id: "b", label: long, depth: 1, page: 1 }], { mark: 0 });
+    await away(page);
+    await page.mouse.move(...(await middle(page, '#tree .page:has-text("Short") .label')));
+    await page.waitForTimeout(700);
+    assert.equal(await tooltip(page), null);
+    // child-to-child pointerover inside one row does not repeatedly force layout
+    const layoutReads = await page.evaluate(() => {
+      const row = [...document.querySelectorAll("#tree .page")].find((el) => el.textContent.includes("Short"));
+      const origQsa = Element.prototype.querySelectorAll;
+      const origStyle = window.getComputedStyle;
+      let calls = 0;
+      Element.prototype.querySelectorAll = function (...a) {
+        calls++;
+        return origQsa.apply(this, a);
+      };
+      window.getComputedStyle = (...a) => (calls++, origStyle(...a));
+      for (const child of [row.firstElementChild, row.querySelector(".label"), row]) {
+        child.dispatchEvent(new PointerEvent("pointerover", { pointerId: 1, pointerType: "mouse", bubbles: true }));
+      }
+      Element.prototype.querySelectorAll = origQsa;
+      window.getComputedStyle = origStyle;
+      return calls;
+    });
+    assert.equal(layoutReads, 0, "same-row child pointerover does not re-check overflow");
+    // filtering shows the section / page path tooltip even when the page name is short
+    await page.fill("#filter", "Short");
+    await page.waitForTimeout(50);
+    await away(page);
+    const filtered = await point(page, '#tree .page:has-text("Short")');
+    assert.equal(filtered.name, "S / Short");
+    await page.fill("#filter", "");
+    await page.waitForTimeout(50);
+    await away(page);
+    const cut = await point(page, '#tree .page:has-text("far too long") .label');
+    assert.equal(cut.name, long);
+    assert.ok(cut.box.width <= 320);
+    // the wheel moves the list away under it
+    await page.mouse.wheel(0, 10);
+    await page.waitForFunction(() => !document.querySelector("#tooltip:popover-open"));
+    assert.deepEqual(await page.$$eval("[title]", (els) => els.map((el) => el.outerHTML)), [], "the browser shows none");
+    // names of controls do not depend on them
+    const nameless = await page.$$eval("button, [role=button]", (els) => els.filter((el) =>
+      !el.closest('dialog:not([open]), #failed') && !el.textContent.trim() && !el.getAttribute("aria-label")).map((el) => el.id || el.outerHTML));
+    assert.deepEqual(nameless, []);
+  },
+
+  async "a tooltip follows the language while it shows, with a comma in the width"(page, tools) {
+    await editable(page, tools);
+    await choose(page, "pen");
+    await point(page, "#t-eraser");
+    await language(page, "de");
+    await page.waitForTimeout(50);
+    assert.equal((await tooltip(page)).name, "Radierer");
+    await language(page, "en");
+    await away(page);
+    const at = await middle(page, "#pen-row .width >> nth=1");
+    assert.equal((await point(page, "#pen-row .width >> nth=1")).name, "0.35 mm");
+    await language(page, "de");
+    await page.waitForTimeout(50);
+    // the row was built anew under the pointer, and words of another length moved it
+    const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y).closest("button").ariaLabel, at);
+    assert.match(under, /^0,\d+ mm$/);
+    assert.equal((await tooltip(page)).name, under);
+    assert.deepEqual(await page.$$eval("#pen-row .width", (els) => els.map((el) => el.getAttribute("aria-label"))),
+      ["0,25 mm", "0,35 mm", "0,5 mm", "0,7 mm", "1 mm"]);
+    assert.match(await page.textContent(".sample"), /^\d(,\d+)? mm$/);
+    // names of colours begin like sentences
+    assert.match((await point(page, "#pen-row .color")).name, /^\p{Lu}/u);
+    // #insert keeps its accessible description in both languages
+    assert.equal(await page.getAttribute("#insert", "aria-description"), "Bilder oder PDF-Dateien einfügen");
+    await language(page, "en");
+    assert.equal(await page.getAttribute("#insert", "aria-description"), "Insert images or PDFs");
+  },
+
+  async "a finger shows no tooltip, and the events of a pen on the page ask nothing"(page, tools) {
+    await editable(page, tools);
+    await choose(page, "pen");
+    await away(page);
+    const cdp = await page.context().newCDPSession(page);
+    const [x, y] = await middle(page, "#t-lasso");
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await page.waitForTimeout(700);
+    assert.equal(await tooltip(page), null);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await events(page);
+    const calls = await page.evaluate(async () => {
+      const { Tooltips } = await import("./pkg/oxnote_web.js");
+      let calls = 0;
+      const undo = ["over", "left", "due", "dismiss"].map((name) => {
+        const f = Tooltips.prototype[name];
+        Tooltips.prototype[name] = function (...a) {
+          calls++;
+          return f.apply(this, a);
+        };
+        return () => (Tooltips.prototype[name] = f);
+      });
+      window.point("down", 300, 300, 1);
+      for (let i = 0; i < 50; i++) window.point("move", 300 + i, 300, 2 + i);
+      window.point("up", 350, 300, 60);
+      undo.forEach((f) => f());
+      return calls;
+    });
+    assert.equal(calls, 0);
+    // some browsers tell of the finger before it counts as pressed; a pen in the air is like a mouse
+    const over = async (pointerType) => {
+      await page.evaluate((pointerType) => {
+        const e = (type, to) => to.dispatchEvent(new PointerEvent(type, { pointerId: 9, pointerType, bubbles: true }));
+        e("pointerover", document.getElementById("canvas"));
+        e("pointermove", document.getElementById("canvas"));
+        e("pointerover", document.getElementById("t-lasso"));
+      }, pointerType);
+      await page.waitForTimeout(700);
+      return (await tooltip(page))?.name;
+    };
+    assert.deepEqual([await over("touch"), await over("pen")], [undefined, "Lasso"]);
   },
 };

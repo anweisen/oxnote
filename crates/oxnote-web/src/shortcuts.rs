@@ -148,6 +148,6 @@ mod page {
   /// [`list`] as JSON; `lang`: a language of the page's texts.
   #[wasm_bindgen]
   pub fn shortcuts(lang: &str, mac: bool) -> String {
-    list(Lang::from_tag(lang).unwrap_or(Lang::En), mac).to_string()
+    list(crate::said::language(lang), mac).to_string()
   }
 }

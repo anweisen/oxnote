@@ -1665,7 +1665,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const page = await tab(context);
       await pick(page);
       const button = () =>
-        page.$eval("#new-page", (el) => [el.getAttribute("aria-disabled"), el.title, el.checkVisibility()].join("|"));
+        page.$eval("#new-page", (el) => [el.getAttribute("aria-disabled"), el.dataset.hint, el.checkVisibility()].join("|"));
       const plus = async () => {
         await page.locator("#tree [aria-current]").hover();
         return page.locator("#tree [aria-current] .add").isVisible();
@@ -1674,7 +1674,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         await page.locator("#tree [aria-current]").click({ button: "right" });
         await page.waitForSelector("#menu");
         const out = await page.$$eval("#menu button", (els) =>
-          els.map((el) => [el.querySelector(".text").textContent, el.ariaDisabled === "true", el.title]));
+          els.map((el) => [el.querySelector(".text").textContent, el.ariaDisabled === "true", el.dataset.hint ?? ""]));
         await page.keyboard.press("Escape");
         return out;
       };
@@ -1868,7 +1868,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await status(page, "^sav");
       check(/^saving failed: .*format/.test(await text(page)), `a save finds another format: ${await text(page)}`);
       check((await opsInFolder(page)) === start, "and writes nothing");
-      check((await page.$eval("#new-page", (el) => el.title)).includes("format"), "edits pause for that reason");
+      check((await page.$eval("#new-page", (el) => el.dataset.hint)).includes("format"), "edits pause for that reason");
       const notices = await page.$$eval(".notice", (els) => els.map((el) => el.innerText.trim()));
       const offered = notices.length === 1 && /format[^]*Open again/.test(notices[0]);
       check(offered, `one notice offers to open it: ${notices}`);

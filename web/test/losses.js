@@ -726,7 +726,7 @@ module.exports = async function lossChecks({ browser, start, check, pickFolder, 
     await page.evaluate(() => window.oxnote.setTool("pen")).catch(() => {});
     await page.click("#fit");
     await told(page).waitFor({ timeout: 5000 });
-    await told(page).locator("button[title=Dismiss]").click();
+    await told(page).locator("button[data-hint=Dismiss]").click();
     await wait(600);
     check((await told(page).count()) === 0, `${name}: it can be put away`);
     await page.click("#fit");

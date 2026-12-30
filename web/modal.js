@@ -1,5 +1,6 @@
 // What the app's dialogs share: a press on the backdrop closes only if it began and ended there, Escape is asked for
 // first, Tab stays inside, and no press or key gets through to the page.
+import { dismissHint } from "./hints.js";
 import { closeMenu } from "./menu.js";
 
 const $ = (id) => document.getElementById(id);
@@ -50,6 +51,7 @@ let shown = [];
 
 export function showModal(dialog) {
   closeMenu();
+  dismissHint();
   shown = [...shown.filter((d) => d.open && d !== dialog), dialog];
   dialog.showModal();
 }

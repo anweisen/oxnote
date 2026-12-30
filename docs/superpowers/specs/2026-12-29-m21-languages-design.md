@@ -250,7 +250,7 @@ Built 2026-12-29 (task 3). It differs from the first draft, which read one JSON 
   written twice and the page calls into wasm for none of them. It costs a second copy of the two catalogs in the
   download (numbers in the milestone).
 - **Choosing:** `web/lang.js`, a classic script in the head. The setting from `localStorage`, else
-  `navigator.languages`, resolved as `oxnote_i18n::resolve` does. It fills `[data-i18n]`, `[data-i18n-title]`,
+  `navigator.languages`, resolved as `oxnote_i18n::resolve` does. It fills `[data-i18n]`, `[data-i18n-hint]` (tooltips; `title` until M18-14),
   `[data-i18n-aria]`, `[data-i18n-placeholder]` and `[data-i18n-words]` before the first paint. `index.html` holds no
   text, so there is no flash of another language. If an update left an old `texts.js` in the cache, its version differs
   from the one on the server and it runs again, as does a `lang.js` of before an update.
@@ -383,12 +383,13 @@ Added to `xtask/src/i18n.rs` and wired into `cargo xtask ci` (and `pre-commit`).
 dependencies, reporting `file:line: untranslated UI text: ...` unless marked with an explicit allow comment
 (`// i18n-ok:` or `<!-- i18n-ok: -->` for brand name `"oxnote"`, `"MIT"`, technical tokens, etc.):
 
-1. **`web/index.html`:** parses element text nodes and user-facing attributes (`title=`, `aria-label=`, `placeholder=`,
-   `data-words=`) outside `<script>` and `<style>`. Fails if any contains ASCII letters (except allowed brand/license
+1. **`web/index.html`:** parses element text nodes and user-facing attributes (`title=`, `data-hint=`, `data-hint-cut=`,
+   `aria-label=`, `aria-description=`, `placeholder=`, `data-words=`) outside `<script>` and `<style>`. Fails if any
+   contains ASCII letters (except allowed brand/license
    literals like `oxnote` or `SIL Open Font License 1.1` if not localized, or `data-i18n*` placeholder-free nodes).
 2. **`web/*.js`** (excluding `web/test/` and `web/pkg/`): flags string/template literals passed to UI sinks:
    - `notice(...)`, `status(...)`, `ask(...)`, `openMenu(...)`
-   - `.textContent =`, `.title =`, `.placeholder =`, `setAttribute("aria-label", ...)`, `.ariaLabel =`
+   - `.textContent =`, `.title =`, `.dataset.hint =`, `.dataset.hintCut =`, `.placeholder =`, `setAttribute("aria-label", ...)`, `.ariaLabel =`
    - object properties `label:`, `why:`, `reason:`, `cancel:`, `other:` in menu/dialog literals
    when the literal contains words (two or more letters, not an icon/CSS token or `t.*` lookup).
 3. **`crates/oxnote-desktop/src/**`** (outside `#[cfg(test)]`, `main.rs` `USAGE`, and `eprintln!`/`println!`/`trace::`):

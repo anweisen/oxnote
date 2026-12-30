@@ -37,7 +37,7 @@ const cases = {
     ]) {
       await speaks(page, languages);
       assert.equal(await lang(page), expected, languages.join());
-      assert.equal(await page.getAttribute("#undo", "title"), title, languages.join());
+      assert.equal(await page.getAttribute("#undo", "data-hint"), title, languages.join());
     }
     assert.equal(await page.locator('#languages input[value=""]').isChecked(), true);
     assert.match(await page.textContent('#settings [data-category="about"] .setting:last-child p'),
@@ -49,18 +49,18 @@ const cases = {
     await page.evaluate(async () => (await import("./notices.js")).notice(() => window.oxLang.t.copy_refused,
       { problem: true, about: "test" }));
     const words = () => page.evaluate(() => ({
-      undo: document.querySelector("#undo").title,
+      undo: document.querySelector("#undo").dataset.hint,
       pen: document.querySelector("#t-pen").getAttribute("aria-label"),
       find: document.querySelector("#filter").placeholder,
       sync: document.querySelector("#sync-button span").textContent,
       summary: document.querySelector("#sync-summary").textContent,
       access: document.querySelector("#access").textContent,
       notice: document.querySelector("#notices .notice span").textContent,
-      dismiss: document.querySelector("#notices .notice button").title,
-      add: document.querySelector("#tree .page .add").title,
+      dismiss: document.querySelector("#notices .notice button").dataset.hint,
+      add: document.querySelector("#tree .page .add").dataset.hint,
       save: document.querySelector("#save span").textContent,
-      touch: document.querySelector("#touch").title,
-      shortcut: document.querySelector("#shortcuts h3").textContent,
+      touch: document.querySelector("#touch").dataset.hint,
+      shortcut: document.querySelector("#shortcuts h4").textContent,
     }));
     const before = await words();
     assert.equal(before.undo, "Undo");
@@ -97,7 +97,7 @@ const cases = {
     assert.equal((await stored(page)).language, "de");
     await choose(page, "");
     assert.equal(await lang(page), "en");
-    assert.equal(await page.getAttribute("#undo", "title"), "Undo");
+    assert.equal(await page.getAttribute("#undo", "data-hint"), "Undo");
     await page.waitForFunction(() => !("language" in JSON.parse(localStorage.getItem("oxnote-settings")))
       || JSON.parse(localStorage.getItem("oxnote-settings")).language === null);
   },
@@ -224,7 +224,7 @@ const cases = {
     const menu = () => page.evaluate(() => {
       const el = document.getElementById("menu");
       return el && [el.getAttribute("aria-label"), el.textContent,
-        ...[...el.querySelectorAll("button")].map((b) => `${b.title}|${b.getAttribute("aria-label")}`)];
+        ...[...el.querySelectorAll("button")].map((b) => `${b.dataset.hint}|${b.getAttribute("aria-label")}`)];
     });
     const to = (tag) => page.evaluate((tag) => window.oxLang.change(tag), tag);
     for (const target of ["#tree .page", "#tree .section", "#notebook", "#dock", "header", "#stage", "#pane", "#filter"]) {
@@ -424,7 +424,7 @@ const cases = {
     await page.evaluate(() => localStorage.setItem("oxnote-settings", '{"touch":"pan"}'));
     await speaks(page, ["de"]);
     assert.equal(await lang(page), "de");
-    assert.equal(await page.getAttribute("#touch", "title"), "Touch: Verschieben");
+    assert.equal(await page.getAttribute("#touch", "data-hint"), "Touch: Verschieben");
   },
 
   async "no part of the page has a text of its own"(page, { open, notebook }) {
@@ -441,7 +441,7 @@ const cases = {
         for (const el of document.body.querySelectorAll("*")) {
           if (el.closest(own)) continue;
           for (const node of el.childNodes) if (node.nodeType === 3) out.push(node.data);
-          for (const name of ["title", "aria-label", "placeholder"]) out.push(el.getAttribute(name) ?? "");
+          for (const name of ["data-hint", "data-hint-cut", "title", "aria-label", "placeholder"]) out.push(el.getAttribute(name) ?? "");
         }
         return out;
       });

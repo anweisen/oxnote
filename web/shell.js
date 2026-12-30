@@ -1,10 +1,10 @@
 // Everything around the canvas: the bars, the page list, the menus and what they do. `main.js` has the notebook.
-import { focusedByKey } from "./keys.js";
+import { focusedByKey, keysOf } from "./keys.js";
 import { icon } from "./icons.js";
 import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
 import { ask, askButtons, modalOpen } from "./modal.js";
 import { notice, solved } from "./notices.js";
-import { chooseDock, keyText, relabelSettings, settingsInput } from "./settings.js";
+import { chooseDock, relabelSettings, settingsInput } from "./settings.js";
 import {
   currentItem, focusTree, foldAll, itemOf, nameOf, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
   writeOpen,
@@ -24,7 +24,7 @@ export function preview(row) {
   const width = row.widths.find((w) => w.on);
   const stroke = document.createElement("span");
   stroke.append(icon("sample", color.css, width.mm > 1 ? width.mm + 3 : width.mm * 4));
-  el.append(stroke, width.mm + " mm"); // i18n-ok: width unit
+  el.append(stroke, width.name);
   return el;
 }
 
@@ -76,7 +76,9 @@ export function showEditable(on, refusal = null) {
   pane.classList.toggle("editable", on && !refusal);
   $("new-page").hidden = !on;
   $("new-page").setAttribute("aria-disabled", !!refusal);
-  $("new-page").title = say(refusal) ?? t.new_page;
+  $("new-page").dataset.hint = say(refusal) ?? t.new_page;
+  if (refusal) $("new-page").setAttribute("aria-description", say(refusal));
+  else $("new-page").removeAttribute("aria-description");
   renewMenu();
 }
 
@@ -195,7 +197,7 @@ function rowMenu(item) {
   }
   const del = [
     "-",
-    { label: t.rename, icon: "rename", key: "F2", run: () => edit(item) },
+    { label: t.rename, icon: "rename", action: "RenameEntry", run: () => edit(item) },
     ...(page ? [
       { label: t.indent, icon: "indent", off: item.place === 1, why: t.first_page_here,
         run: () => edited(app.treeEdit({ do: "indent", id: item.id })) },
@@ -203,7 +205,7 @@ function rowMenu(item) {
         run: () => edited(app.treeEdit({ do: "outdent", id: item.id })) },
     ] : []),
     "-",
-    { label: t.delete_more, icon: "trash", key: keyText("del"), danger: true, run: () => remove(item) },
+    { label: t.delete_more, icon: "trash", action: "DeleteEntry", danger: true, run: () => remove(item) },
   ];
   if (page) {
     return [
@@ -227,7 +229,7 @@ function rowMenu(item) {
   ];
 }
 
-const newPageItem = () => ({ label: t.new_page, icon: "plus", key: keyText("ctrl", "alt", "N"), run: newPage });
+const newPageItem = () => ({ label: t.new_page, icon: "plus", action: "NewPage", run: newPage });
 
 const treeMenu = () => [
   ...(app.editable() ? [
@@ -247,22 +249,23 @@ function pageMenu() {
   const { editable, selection, undo, redo } = app.canvas();
   return [
     { icons: tools.map((name) =>
-      ({ label: t[`tool_${name}`], icon: name, on: app.tool() === name, run: () => app.setTool(name) })) },
+      ({ label: t[`tool_${name}`], icon: name, on: app.tool() === name,
+        action: $(`t-${name}`).dataset.action, run: () => app.setTool(name) })) },
     "-",
     ...(editable ? [
-      { label: t.cmd_undo, icon: "undo", key: keyText("ctrl", "Z"), off: !undo, run: () => $("undo").click() },
-      { label: t.cmd_redo, icon: "redo", key: keyText("ctrl", "shift", "Z"), off: !redo, run: () => $("redo").click() },
+      { label: t.cmd_undo, icon: "undo", action: "Undo", off: !undo, run: () => $("undo").click() },
+      { label: t.cmd_redo, icon: "redo", action: "Redo", off: !redo, run: () => $("redo").click() },
       "-",
       adding(newPageItem()),
       { label: t.insert_image, icon: "insert", run: () => $("insert-file").click() },
     ] : []),
-    { label: t.cmd_fit_width, icon: "fit", key: keyText("ctrl", "0"), run: () => $("fit").click() },
+    { label: t.cmd_fit_width, icon: "fit", action: "FitWidth", run: () => $("fit").click() },
     "-",
-    selection && { label: t.delete_selection, icon: "trash", key: keyText("del"), danger: true, run: app.deleteSelection },
+    selection && { label: t.delete_selection, icon: "trash", action: "DeleteSelection", danger: true, run: app.deleteSelection },
   ];
 }
 
-const pasteRefused = () => notice(() => t.paste_refused(keyText("ctrl", "V")), { about: "clipboard" });
+const pasteRefused = () => notice(() => t.paste_refused(keysOf("Paste").text), { about: "clipboard" });
 
 // what is in the clipboard as text, null (and says so) if the browser does not give it
 async function clipboard() {
@@ -277,9 +280,9 @@ async function clipboard() {
 const dropped = (what) => notice(what, { about: "clipboard" });
 
 const textItems = ({ selected, any = true, cut, copy, paste, all }) => [
-  { label: t.cut, icon: "cut", key: keyText("ctrl", "X"), off: !selected, run: cut },
-  { label: t.copy, icon: "copy", key: keyText("ctrl", "C"), off: !selected, run: copy },
-  { label: t.paste, icon: "paste", key: keyText("ctrl", "V"), run: paste },
+  { label: t.cut, icon: "cut", action: "Cut", off: !selected, run: cut },
+  { label: t.copy, icon: "copy", action: "Copy", off: !selected, run: copy },
+  { label: t.paste, icon: "paste", action: "Paste", run: paste },
   "-",
   { label: t.select_all, icon: "all", off: !any, run: all },
 ];
@@ -350,7 +353,7 @@ function barMenu() {
       "-",
     ] : []),
     { label: pane.hidden ? t.show_page_list : t.hide_page_list, icon: "rail", run: () => navigation(pane.hidden) },
-    { label: t.settings_more, icon: "gear", key: keyText("ctrl", ","), run: () => app.openSettings() },
+    { label: t.settings_more, icon: "gear", action: "Settings", run: () => app.openSettings() },
   ];
 }
 
@@ -372,7 +375,7 @@ function menuFor(target, at) {
   if (field) return keep(() => t.tool_text, () => (field.isConnected ? fieldMenu(field) : null));
   const text = String(getSelection());
   if (text && getSelection().containsNode(target, true)) {
-    const copyItems = () => [{ label: t.copy, icon: "copy", key: keyText("ctrl", "C"), run: () => app.copy(text) }];
+    const copyItems = () => [{ label: t.copy, icon: "copy", action: "Copy", run: () => app.copy(text) }];
     return keep(() => t.tool_text, () => (app.notebook() === nb && String(getSelection()) === text ? copyItems() : null));
   }
   if (modalOpen()) return;
@@ -463,7 +466,7 @@ export function shell(actions) {
   app = actions;
   for (const el of document.querySelectorAll("[data-icon]")) {
     el.prepend(icon(el.dataset.icon));
-    if (el.title && !el.textContent.trim()) el.setAttribute("aria-label", el.title);
+    if (el.dataset.hint && !el.textContent.trim()) el.setAttribute("aria-label", el.dataset.hint);
   }
   for (const label of document.querySelectorAll("header label")) {
     label.onkeydown = (e) => {

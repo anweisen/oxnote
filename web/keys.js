@@ -7,8 +7,23 @@ const mac = /Mac|iP(hone|ad)/.test(navigator.platform);
 let ready = false;
 const tables = new Map();
 
-// the wasm module runs now
-export const keysReady = () => (ready = true);
+// the wasm module runs now: screen readers get the keys of what has some, and `data-keys` shows its cap
+export function keysReady() {
+  ready = true;
+  for (const el of document.querySelectorAll("[data-action]")) {
+    const keys = keysOf(el.dataset.action);
+    if (keys?.aria) el.setAttribute("aria-keyshortcuts", keys.aria);
+  }
+  for (const el of document.querySelectorAll("[data-keys]")) el.textContent = keysOf(el.dataset.keys).text;
+}
+
+// `kbd` of every key cap, in a row
+export function caps(combo) {
+  const el = Object.assign(document.createElement("span"), { className: "caps" });
+  el.append(...combo.map((cap) => Object.assign(document.createElement("kbd"), { textContent: cap })));
+  return el;
+}
+export const capsOf = (action) => caps(keysOf(action).caps);
 
 const table = (of) => {
   if (!ready) return { groups: [], keys: {} };

@@ -62,7 +62,7 @@
   // the scripts and the wasm module only work together: a browser cache must not mix versions after an update. Asked for
   // here, so that it does not wait for the document and the texts
   const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "keys.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
-    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "lang.js", "pkg/oxnote_web.js",
+    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "hints.js", "lang.js", "pkg/oxnote_web.js",
     "pkg/texts.js"];
   const fetches = Promise.allSettled(
     ["shell.css", ...scripts].map((s) =>
@@ -96,39 +96,40 @@
 </head>
 <body>
 <header>
-  <button id="navigation" data-icon="rail" data-i18n-title="notebook_navigation" aria-controls="pane"
+  <button id="navigation" data-icon="rail" data-i18n-hint="notebook_navigation" aria-controls="pane"
     aria-expanded="true"></button>
   <div class="commands">
-    <label role="button" tabindex="0" data-icon="folder" data-i18n-title="cmd_open_folder" data-i18n="cmd_open_folder"><input id="pick-folder"
+    <label role="button" tabindex="0" data-icon="folder" data-i18n-hint="cmd_open_folder" data-i18n="cmd_open_folder"><input id="pick-folder"
       type="file" webkitdirectory multiple hidden></label>
-    <label role="button" tabindex="0" data-icon="file" data-i18n-title="cmd_open_files" data-i18n="cmd_open_files"><input id="pick-files"
+    <label role="button" tabindex="0" data-icon="file" data-i18n-hint="cmd_open_files" data-i18n="cmd_open_files"><input id="pick-files"
       type="file" multiple accept=".one,.onetoc2,.json,.jsonl" hidden></label>
-    <label id="insert" role="button" tabindex="-1" aria-disabled="true" data-icon="insert" data-i18n-title="insert_title"
-      data-i18n="cmd_insert_web"><input id="insert-file" type="file" multiple accept="image/*,.pdf" disabled hidden></label>
-    <button id="save" data-i18n-title="save" data-icon="save" disabled><span data-i18n="save"></span></button>
-    <button id="undo" data-icon="undo" data-i18n-title="cmd_undo"></button>
-    <button id="redo" data-icon="redo" data-i18n-title="cmd_redo"></button>
-    <button id="fit" data-icon="fit" data-i18n-title="cmd_fit_width"></button>
+    <label id="insert" role="button" tabindex="-1" aria-disabled="true" data-icon="insert" data-i18n-hint="insert_title"
+      data-i18n-description="insert_title" data-i18n="cmd_insert_web"><input id="insert-file" type="file" multiple
+      accept="image/*,.pdf" disabled hidden></label>
+    <button id="save" data-action="Save" data-i18n-hint="save" data-icon="save" disabled><span data-i18n="save"></span></button>
+    <button id="undo" data-action="Undo" data-icon="undo" data-i18n-hint="cmd_undo"></button>
+    <button id="redo" data-action="Redo" data-icon="redo" data-i18n-hint="cmd_redo"></button>
+    <button id="fit" data-action="FitWidth" data-icon="fit" data-i18n-hint="cmd_fit_width"></button>
   </div>
   <div id="title"><strong id="identity">oxnote</strong><span id="access" hidden></span></div>
   <button id="sync-button" data-icon="sync" aria-controls="sync" aria-expanded="false" hidden><span></span></button>
-  <button id="settings-button" data-i18n-title="settings" data-icon="gear" aria-haspopup="dialog"></button>
+  <button id="settings-button" data-action="Settings" data-i18n-hint="settings" data-icon="gear" aria-haspopup="dialog"></button>
 </header>
 <main>
   <div id="dock" role="group" data-i18n-aria="writing_tools">
     <div id="strip">
-      <button id="t-hand" data-icon="hand" data-i18n-title="tool_hand" aria-pressed="true"></button>
-      <button id="t-pen" data-icon="pen" data-i18n-title="tool_pen" aria-pressed="false"></button>
-      <button id="t-pencil" data-icon="pencil" data-i18n-title="tool_pencil" aria-pressed="false"></button>
-      <button id="t-marker" data-icon="marker" data-i18n-title="tool_marker" aria-pressed="false"></button>
-      <button id="t-eraser" data-icon="eraser" data-i18n-title="tool_eraser" aria-pressed="false"></button>
-      <button id="t-lasso" data-icon="lasso" data-i18n-title="tool_lasso" aria-pressed="false"></button>
-      <button id="t-text" data-icon="text" data-i18n-title="tool_text" aria-pressed="false"></button>
+      <button id="t-hand" data-action="Hand" data-icon="hand" data-i18n-hint="tool_hand" aria-pressed="true"></button>
+      <button id="t-pen" data-action="Pen" data-icon="pen" data-i18n-hint="tool_pen" aria-pressed="false"></button>
+      <button id="t-pencil" data-action="Pencil" data-icon="pencil" data-i18n-hint="tool_pencil" aria-pressed="false"></button>
+      <button id="t-marker" data-action="Highlighter" data-icon="marker" data-i18n-hint="tool_marker" aria-pressed="false"></button>
+      <button id="t-eraser" data-action="Eraser" data-icon="eraser" data-i18n-hint="tool_eraser" aria-pressed="false"></button>
+      <button id="t-lasso" data-action="Lasso" data-icon="lasso" data-i18n-hint="tool_lasso" aria-pressed="false"></button>
+      <button id="t-text" data-action="Text" data-icon="text" data-i18n-hint="tool_text" aria-pressed="false"></button>
       <button id="touch" data-icon="touch"><span></span></button>
       <div id="pen-row" role="group" data-i18n-aria="pen_settings"></div>
     </div>
-    <button id="previous" data-icon="arrow" data-i18n-title="previous_tools" hidden></button>
-    <button id="next" data-icon="arrow" data-i18n-title="more_tools" hidden></button>
+    <button id="previous" data-icon="arrow" data-i18n-hint="previous_tools" hidden></button>
+    <button id="next" data-icon="arrow" data-i18n-hint="more_tools" hidden></button>
   </div>
   <nav id="pane" data-i18n-aria="notebook">
     <div id="notebook" data-icon="book" hidden><span class="label"></span></div>
@@ -137,15 +138,15 @@
         <input id="filter" type="text" data-i18n-placeholder="find_page" data-i18n-aria="find_page_label" aria-controls="tree"
           autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
         <span id="found" role="status"></span>
-        <button id="clear-filter" data-icon="close" data-i18n-title="clear" hidden></button>
+        <button id="clear-filter" data-icon="close" data-i18n-hint="clear" hidden></button>
       </div>
-      <button id="new-page" data-icon="plus" data-i18n-title="new_page" hidden><span data-i18n="page"></span></button>
+      <button id="new-page" data-action="NewPage" data-icon="plus" data-i18n-hint="new_page" hidden><span data-i18n="page"></span></button>
     </div>
     <div id="tree">
       <div id="here" aria-hidden="true" hidden><div>
         <span class="kind"></span><span class="groups"></span><span class="label"></span>
         <span class="add" data-icon="plus"
-          data-i18n-title="new_page"></span>
+          data-i18n-hint="new_page"></span>
       </div></div>
       <div class="rows" role="tree" data-i18n-aria="pages"></div>
       <p id="none" hidden></p>
@@ -172,7 +173,7 @@
     <div id="notices" role="region" data-i18n-aria="notices"></div>
   </div>
   <aside id="sync" hidden data-i18n-aria="sync">
-    <h2 data-i18n="sync"><button id="close-sync" data-i18n-title="close_sync" data-icon="close"></button></h2>
+    <h2 data-i18n="sync"><button id="close-sync" data-i18n-hint="close_sync" data-icon="close"></button></h2>
     <div id="sync-summary"></div>
     <div id="sync-lines"></div>
   </aside>
@@ -182,10 +183,10 @@
   <div class="window">
     <div class="side">
       <div class="field" data-icon="search">
-        <input id="setting-search" type="text" data-i18n-placeholder="search" data-i18n-aria="search_settings" aria-keyshortcuts="/"
+        <input id="setting-search" type="text" data-i18n-placeholder="search" data-i18n-aria="search_settings" data-action="SearchSettings"
           autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
-        <kbd aria-hidden="true">/</kbd>
-        <button id="clear-search" data-icon="close" data-i18n-title="clear" hidden></button>
+        <kbd aria-hidden="true" data-keys="SearchSettings"></kbd>
+        <button id="clear-search" data-icon="close" data-i18n-hint="clear" hidden></button>
       </div>
       <nav id="categories" data-i18n-aria="settings_categories">
         <button data-category="appearance" data-icon="theme" data-i18n="appearance"></button>
@@ -256,7 +257,7 @@
       </div></section>
       <p id="no-setting" role="status" hidden></p>
     </div>
-    <button id="close-settings" data-i18n-title="close_settings" data-icon="close"></button>
+    <button id="close-settings" data-i18n-hint="close_settings" data-icon="close"></button>
   </div>
 </dialog>
 <dialog id="ask" role="alertdialog" aria-labelledby="ask-title" aria-describedby="ask-text">

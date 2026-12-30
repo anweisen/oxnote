@@ -556,7 +556,7 @@ the real pen in the browser, first with a page that lists the raw events.
 
 ### M18-14 Keys for the tools, held for a moment or pressed to stay
 
-Status: shared code and desktop implemented (2026-12-29); the web half is open.
+Status: implemented (2026-12-29) in shared code, desktop and web; checks with real devices are open.
 
 Built:
 
@@ -572,13 +572,14 @@ Built:
   Ctrl+Alt+N on the web stays. The system says whether a combination types (GPUI on Windows, `getModifierState("AltGraph")`
   on the web). `Key::pressed` takes the letter on the key where Option on a Mac makes another character of it. Cases:
   `oxnote-editor/contracts/shortcuts.json`.
-- With the focus anywhere in the settings the keys of the page do nothing, those of the window work.
+- With the focus anywhere in the settings the keys of the page do nothing, those of the window (undo, redo, fit width)
+  work.
 - Rules the request left open: two tool keys at once always count as held, so letting go goes back to the tool before the
   first one, also if the second is pressed right when a drag or a text box ends. While a stroke or a drag of the
   selection is under way, or a text box is open that the held T made, the tool from before comes back when that ends.
   Other tool keys during a drag of the selection do nothing.
 - `oxnote-editor/src/hint.rs`: when a tooltip shows (after 500 ms, the next one at once within 300 ms), where, and the
-  measures of tooltip and key cap. `oxnote-desktop/src/app/hints.rs` draws both, the only ones of the app. They go with a
+  measures of tooltip and key cap. `oxnote-desktop/src/app/hints.rs` and `web/hints.js` draw both, the only ones. They go with a
   press, a key, a scroll, a pinch and lost focus, and cause no frame of the canvas. A pen in the air gets them like a
   mouse; a finger, a pen that touches, and any drag or stroke do not. The last pointer event decides, as GPUI also tells
   of a hover while it paints. Names wrap at 320 px.
@@ -589,9 +590,45 @@ Measured on Linux (readback host, software rendering, window 900 x 500, against 
 turns, 2026-12-29): pen event to present p50 12.6 before and 12.1 ms after on a small page, 14.1 and 13.4 ms on one with
 many strokes; CPU time per event 15.3 and 15.0 ms, 16.8 and 16.4 ms. The differences are within the noise.
 
-Open, web half: key down, key up and lost focus go to `ToolKeys`, key matching to the table; the tooltips replace the
-`title` attributes; the Shortcuts page and the menus read the table and are found by the search; Space for the hand (the
-row says desktop only until then); the contract cases run in the browser.
+Web:
+
+- Every key goes through the table (`shortcut`, `web/keys.js`); the page knows actions, not combinations. Menus, tooltips,
+  the settings and `aria-keyshortcuts` read it too. The settings list all rows by group, with the sentence about tapping
+  and holding, and the search finds them by name, words and keys in both languages.
+- `ToolKeys` lives in the `Viewer`. The lent tool goes back on key up, lost focus, a hidden page, `pagehide`, and when Cmd
+  is let go (a Mac sends no key up for letters pressed with it). A lost GPU keeps the `Viewer`, so the key still counts.
+- Space lends the hand on every host: mouse and pen move the page while it is held. A button that was clicked keeps the
+  focus but not Space or the letters, one that was reached with Tab does. In the page list letters look for a page only
+  after the arrow keys or Tab, after a click they are tool keys.
+- Tooltips are a popover, so nothing cuts them off and they stand above dialogs. `data-hint` replaces `title` everywhere;
+  `data-hint-cut` is a text that shows only while the element cuts it off (page names, notebook, sync state). They follow
+  a change of the language while they show. Nothing listens to a pointer that moves over the page.
+- The measures are custom properties in `web/shell.css`; a native test compares them with `hint.rs`.
+- The width of a pen is one text for both hosts (`oxnote_i18n::format::width`): "0.35 mm", "0,35 mm" in German.
+
+Differs: letters in the page list look for a page on the web (after the arrow keys or Tab), the desktop has no such
+search.
+
+Measured in headless Chromium (software WebGL2, 1000 x 700, 2026-12-30), M18-13 and M18-14 together against the commit
+before, in turns with that commit twice. One event has four samples; ms:
+
+| Page, pen | Build | Handler p50 / p95 | Event to frame p50 / p95 | Work in the frame p50 / p95 | Calls into wasm |
+|---|---|---|---|---|---|
+| small, hovers | before | 0.065 / 0.120 | 17.00 / 17.37 | 0.41 / 0.83 | 7 |
+| | before again | 0.070 / 0.130 | 17.02 / 17.38 | 0.44 / 0.80 | 7 |
+| | after | 0.055 / 0.095 | 17.01 / 17.38 | 0.43 / 0.77 | 7 |
+| small, draws | before | 0.140 / 0.220 | 17.02 / 17.36 | 0.45 / 0.80 | 13 |
+| | before again | 0.130 / 0.240 | 17.01 / 17.33 | 0.43 / 0.79 | 13 |
+| | after | 0.125 / 0.200 | 17.01 / 17.29 | 0.42 / 0.61 | 9 |
+| large, hovers | before | 0.060 / 0.115 | 16.96 / 17.24 | 0.38 / 0.71 | 7 |
+| | before again | 0.065 / 0.120 | 16.96 / 17.30 | 0.38 / 0.74 | 7 |
+| | after | 0.055 / 0.095 | 16.98 / 17.24 | 0.39 / 0.73 | 7 |
+| large, draws | before | 0.110 / 0.205 | 16.97 / 17.28 | 0.40 / 0.76 | 13 |
+| | before again | 0.115 / 0.195 | 16.99 / 17.30 | 0.40 / 0.77 | 13 |
+| | after | 0.115 / 0.200 | 16.99 / 17.31 | 0.41 / 0.76 | 9 |
+
+Start of the page, 40 rounds: 0.3 +- 3.9 ms against before (before against itself -1.3 +- 3.7). Download with gzip:
+wasm 5,691,809 to 5,705,155 bytes (+13 KB, 0.2 %), scripts and styles 127,941 to 132,712 bytes (+5 KB).
 
 Open, checks: Windows with the real app (key times come from the message, tooltips over the canvas window, which is a
 window of its own, none for a finger, some for a pen in the air; AltGr with a German and a Polish layout); macOS (key

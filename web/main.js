@@ -7,9 +7,10 @@ import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
 import { actionOf, focusedByKey, heldWith, keysReady } from "./keys.js";
 import { ask, modalOpen } from "./modal.js";
+import { hintsInput } from "./hints.js";
 import { holdNotices, notice, noticed, solved, sentence } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
-import { closeSettings, openSettings, renderPressure, renderTouch, settingsOpen } from "./settings.js";
+import { closeSettings, listShortcuts, openSettings, renderPressure, renderTouch, settingsOpen } from "./settings.js";
 import { newPage, newSubpage, panelOpened, preview, rowsChanged, shell, showEditable } from "./shell.js";
 import { currentItem, itemOf, markPage, newName, outline, reveal, settleName } from "./tree.js";
 
@@ -582,8 +583,8 @@ function updateSync() {
     return;
   }
   const s = JSON.parse(json);
-  button.title = $("sync-summary").textContent = button.querySelector("span").textContent = t.sync_label(s.summary);
-  button.setAttribute("aria-label", button.title);
+  button.dataset.hint = $("sync-summary").textContent = button.querySelector("span").textContent = t.sync_label(s.summary);
+  button.setAttribute("aria-label", button.dataset.hint);
   button.classList.toggle("warn", s.problems > 0);
   if ($("sync").hidden) return;
   $("sync-lines").replaceChildren(
@@ -881,7 +882,9 @@ function showAccess() {
   const paused = editable && !!folder && !writes;
   const word = !editable ? t.read_only : !folder ? t.temporary_edits : writes ? t.folder : t.edits_paused;
   $("access").textContent = word;
-  $("access").title = say(right.reason) ?? (!folder && editable ? t.temporary_title : word);
+  const more = say(right.reason) ?? (!folder && editable ? t.temporary_title : "");
+  $("access").dataset.hint = more;
+  $("access").setAttribute("aria-description", more);
   $("access").hidden = !opens || writes;
   $("access").classList.toggle("warn", paused);
 }
@@ -1512,11 +1515,11 @@ function setTool(tool) {
 
 // colour and width of the selected writing tool; empty for the others
 function penRow() {
-  const row = JSON.parse(viewer?.pen_row() ?? "null");
+  const row = JSON.parse(viewer?.pen_row(lang()) ?? "null");
   const button = (kind, label, on, choose) => {
     const el = document.createElement("button");
     el.className = kind;
-    el.title = label;
+    el.dataset.hint = label;
     el.setAttribute("aria-label", label);
     el.setAttribute("aria-pressed", on);
     el.classList.toggle("on", on);
@@ -1549,7 +1552,7 @@ function penRow() {
     }
     items.push(group());
     for (const w of row.widths) {
-      const el = button("width", `${w.mm} mm`, w.on, () => viewer.choose_width(w.mm)); // i18n-ok: width unit
+      const el = button("width", w.name, w.on, () => viewer.choose_width(w.mm));
       el.dataset.choice = w.mm;
       el.append(dot(16 * w.dot));
       items.push(el);
@@ -2196,8 +2199,8 @@ function writeSettings(leaving = false) {
 
 function touchButton() {
   const draws = viewer.touch_draws();
-  $("touch").title = $("touch").lastElementChild.textContent = draws ? t.touch_draw : t.touch_pan;
-  $("touch").setAttribute("aria-label", $("touch").title);
+  $("touch").dataset.hint = $("touch").lastElementChild.textContent = draws ? t.touch_draw : t.touch_pan;
+  $("touch").setAttribute("aria-label", $("touch").dataset.hint);
   $("touch").setAttribute("aria-pressed", draws);
   renderTouch();
 }
@@ -2659,6 +2662,8 @@ async function main() {
   const wasm = await init({ module_or_path: window.wasmModule });
   memory = wasm.memory;
   keysReady();
+  listShortcuts();
+  hintsInput({ stage: $("stage"), drags: () => pointersDown.size > 0 || bars.dragging() });
   $("build").textContent = `oxnote ${build_info()}`; // i18n-ok: build label
   [canvas.width, canvas.height] = presenter.size();
   try {

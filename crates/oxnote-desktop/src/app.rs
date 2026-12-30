@@ -4089,7 +4089,7 @@ impl Viewer {
               .tab_index(13)
               .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
               .role(gpui::Role::Button)
-              .aria_label(format!("{width} mm")) // i18n-ok: SI unit
+              .aria_label(format::width(s.lang, width))
               .aria_selected(chosen.width_mm == width)
               .flex_none()
               .border_2()
@@ -4106,7 +4106,7 @@ impl Viewer {
               .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
               .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx))),
             ("width", i),
-            format!("{width} mm"), // i18n-ok: SI unit
+            format::width(s.lang, width),
             None,
             (tips, 2.),
             cx,
@@ -4129,7 +4129,7 @@ impl Viewer {
               .items_center()
               .child(p.stroke_sample(chosen.color.color, chosen.width_mm)),
           )
-          .child(format!("{} mm", chosen.width_mm)) // i18n-ok: SI unit
+          .child(format::width(s.lang, chosen.width_mm))
           .into_any_element(),
       );
     }

@@ -90,7 +90,7 @@ const templates = { page: template("page"), section: template("section"), group:
 // the words of a row's button, which its copies take along
 function words(el, kind) {
   const add = el.querySelector(".add");
-  if (add) add.title = kind === "page" ? t.new_subpage : t.new_page; // i18n-ok: item kind
+  if (add) add.dataset.hint = kind === "page" ? t.new_subpage : t.new_page; // i18n-ok: item kind
 }
 for (const kind in templates) words(templates[kind], kind);
 
@@ -106,7 +106,7 @@ function mark(item) {
 let titled = null;
 
 function writeTitle() {
-  $("identity").textContent = $("identity").title = titled ? titled.name : "oxnote";
+  $("identity").textContent = $("identity").dataset.hintCut = titled ? titled.name : "oxnote";
 }
 
 export function markPage(index, away = false) {
@@ -163,7 +163,7 @@ let notebookTitle = "";
 
 function writeNotebook() {
   const name = say(notebookTitle);
-  $("notebook").title = $("notebook").querySelector(".label").textContent = name;
+  $("notebook").dataset.hintCut = $("notebook").querySelector(".label").textContent = name;
   list.setAttribute("aria-label", name || t.pages);
 }
 
@@ -387,11 +387,18 @@ function fill(item) {
     label.nextSibling.remove();
   }
   const path = query ? [...above(item), item].map((i) => i.name).join(" / ") : name;
-  el.title = isPage(item) ? path : described(item, path);
+  const tip = isPage(item) ? path : described(item, path);
+  if (query && path !== name) {
+    el.dataset.hint = tip;
+    delete el.dataset.hintCut;
+  } else {
+    el.dataset.hintCut = tip;
+    delete el.dataset.hint;
+  }
   if (isPage(item)) {
     el.dataset.page = page;
-    if (size) el.firstElementChild.title = t.subpages_of(name);
-    else if (el.firstElementChild.title) el.firstElementChild.removeAttribute("title");
+    if (size) el.firstElementChild.dataset.hint = t.subpages_of(name);
+    else delete el.firstElementChild.dataset.hint;
   } else {
     el.ariaLabel = described(item, name, place);
     el.children[3].dataset.pages = item.pages;

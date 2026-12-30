@@ -167,7 +167,7 @@ const cases = {
     await page.click("#settings-button");
     await page.click('[data-category="writing"]');
     const rows = () => page.$$eval("#options .setting", (els) => els.filter((el) => el.checkVisibility())
-      .map((el) => el.querySelector("h3, legend").textContent));
+      .map((el) => el.querySelector("h3, h4, legend").textContent));
     assert.deepEqual(await rows(), ["Tool bar position", "Touch", "Pen pressure"]);
     await page.fill("#setting-search", "colour");
     assert.deepEqual(await rows(), ["Theme"]);
@@ -343,7 +343,7 @@ const cases = {
     assert.ok(await page.locator("#t-text[aria-pressed=true], #t-text.on").count() === 0, "no tool");
     await page.waitForTimeout(100);
     await open();
-    await page.click("#menu [title=Highlighter]");
+    await page.click("#menu [data-hint=Highlighter]");
     assert.equal(await page.getAttribute("#t-marker", "aria-pressed"), "true");
     await open();
     await page.mouse.click(x + 300, y, { button: "right" });

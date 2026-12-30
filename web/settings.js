@@ -1,7 +1,7 @@
 // The settings: a modal with categories, a search across them as the first entry of their column, and changes that
 // apply at once.
 import { icon } from "./icons.js";
-import { actionOf } from "./keys.js";
+import { actionOf, caps, shortcutGroups } from "./keys.js";
 import { modal, showModal } from "./modal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -12,58 +12,25 @@ const field = $("setting-search");
 let category = "appearance";
 let app;
 
-const mac = /Mac|iP(hone|ad)/.test(navigator.platform);
-// keys with a name of their own in the language
-const named = {
-  ctrl: (t) => (mac ? t.key_command : t.key_ctrl),
-  alt: (t) => (mac ? t.key_mac_alt : t.key_alt),
-  shift: (t) => (mac ? t.key_mac_shift : t.key_shift),
-  del: (t) => t.key_delete,
-  wheel: (t) => t.key_wheel,
-  drag: (t) => t.key_drag,
-  middle: (t) => t.key_middle,
-};
-export const keyText = (...keys) => keys.map((k) => named[k]?.(t) ?? k).join(mac ? " " : "+");
-
-// name and search words of each, out of one language's texts
-const shortcuts = [
-  [(t) => [t.new_page, t.words_add], ["ctrl", "alt", "N"]],
-  [(t) => [t.new_subpage, t.words_add_child], ["ctrl", "alt", "shift", "N"]],
-  [(t) => [t.shortcut_rename, t.words_rename], ["F2"]],
-  [(t) => [t.shortcut_delete, t.words_delete], ["del"]],
-  [(t) => [t.save, t.words_save], ["ctrl", "S"]],
-  [(t) => [t.cmd_undo, t.words_undo], ["ctrl", "Z"]],
-  [(t) => [t.cmd_redo, t.words_redo], ["ctrl", "shift", "Z"]],
-  [(t) => [t.delete_selection, t.words_delete_selection], ["del"]],
-  [(t) => [t.bold_italic, t.words_format], ["ctrl", "B"], ["ctrl", "I"]],
-  [(t) => [t.cmd_fit_width, t.words_fit], ["ctrl", "0"]],
-  [(t) => [t.zoom, t.words_zoom], ["ctrl", "wheel"]],
-  [(t) => [t.pan, t.words_pan], ["ctrl", "drag"], ["middle"]],
-  [(t) => [t.scroll_sideways, t.words_sideways], ["shift", "wheel"]],
-  [(t) => [t.context_menu, t.words_context], ["shift", "F10"]],
-  [(t) => [t.settings, t.words_settings], ["ctrl", ","]],
-  [(t) => [t.search_the_settings, t.words_find], ["/"]],
-];
-
-function keys(combo) {
-  return combo.map((k) => Object.assign(document.createElement("kbd"), { textContent: keyText(k) }));
-}
-
-function listShortcuts() {
-  $("shortcuts").replaceChildren(...shortcuts.map(([texts, combo, other]) => {
-    const row = document.createElement("div");
-    row.className = "setting";
-    const also = english();
-    const [name, words] = texts(t);
-    // the keys under their English names too
-    const english_keys = [...combo, ...(other ?? [])].map((k) => named[k]?.(also) ?? k);
-    row.dataset.words = [name, words, t.words_shortcut, ...texts(also), also.words_shortcut, ...english_keys].join(" ");
-    const side = document.createElement("div");
-    side.className = "keys";
-    side.append(...keys(combo));
-    if (other) side.append(t.keys_or, ...keys(other));
-    row.append(Object.assign(document.createElement("h3"), { textContent: name }), side);
-    return row;
+// the groups of the table with their rows
+export function listShortcuts() {
+  const [here, also] = [shortcutGroups(), shortcutGroups("en")];
+  const span = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
+  $("shortcuts").replaceChildren(...here.flatMap(({ name, rows }, g) => {
+    const heading = Object.assign(document.createElement("h3"), { className: "group", textContent: name });
+    const items = rows.map((row, i) => {
+      const [el, side, english_row] = [document.createElement("div"), span("keys", ""), also[g].rows[i]];
+      el.className = "setting";
+      // the English names, words and keys are found in every language
+      el.dataset.words = [name, row.words, t.words_shortcut, also[g].name, english_row.name, english_row.words,
+        english().words_shortcut, ...english_row.combos.flat()].join(" ");
+      side.append(...row.combos.flatMap((combo, n) => (n ? [t.keys_or, caps(combo)] : [caps(combo)])));
+      el.append(Object.assign(document.createElement("h4"), { textContent: row.name }), side);
+      return el;
+    });
+    // the sentence belongs to the tools, which come first
+    const about = g ? [] : [Object.assign(document.createElement("p"), { className: "about", textContent: t.tool_keys_hint })];
+    return [heading, ...about, ...items];
   }));
 }
 
@@ -77,7 +44,7 @@ function show() {
     const mine = section.dataset.category === category;
     let first = true;
     for (const row of section.querySelectorAll(".setting")) {
-      const parts = [...row.querySelectorAll("h3, legend, p, span, kbd, button")].map((el) => el.textContent);
+      const parts = [...row.querySelectorAll("h3, h4, legend, p, span, kbd, button")].map((el) => el.textContent);
       const heading = section.firstElementChild;
       // the English words are found in every language
       const also = [heading, ...row.querySelectorAll("[data-i18n]")].map((el) => english()[el.dataset.i18n]);
@@ -86,6 +53,13 @@ function show() {
       row.hidden = words.length ? !words.every((word) => row.text.includes(` ${word}`)) : false;
       row.classList.toggle("first", first && !row.hidden);
       first &&= row.hidden;
+    }
+    // a heading goes with the last of its rows
+    for (const heading of section.querySelectorAll(".group")) {
+      let [some, el] = [false, heading.nextElementSibling];
+      for (; el && !el.matches(".group"); el = el.nextElementSibling) some ||= el.matches(".setting") && !el.hidden;
+      heading.hidden = !some;
+      if (heading.nextElementSibling.matches(".about")) heading.nextElementSibling.hidden = !some;
     }
     section.hidden = words.length ? first : !mine;
     any ||= !section.hidden;

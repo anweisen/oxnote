@@ -80,7 +80,7 @@ function put(text, problem, about, action) {
   if (problem) {
     const close = document.createElement("button");
     draws.push(() => {
-      close.title = t.dismiss;
+      close.dataset.hint = t.dismiss;
       close.setAttribute("aria-label", t.dismiss);
     });
     close.append(icon("close"));

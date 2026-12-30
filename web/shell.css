@@ -25,6 +25,20 @@
   --row: 1.625rem;
   --dock: calc(var(--target) + 8px);
   --ease-out: cubic-bezier(.23, 1, .32, 1);
+  /* tooltips and key caps, as `oxnote_editor::hint::look` has them for every platform */
+  --hint-text: 12px;
+  --hint-width: 320px;
+  --hint-margin: 4px;
+  --hint-pad-x: 8px;
+  --hint-pad-y: 4px;
+  --hint-radius: 5px;
+  --hint-gap: 8px;
+  --cap-text: 12px;
+  --cap-height: 20px;
+  --cap-width: 20px;
+  --cap-pad: 6px;
+  --cap-radius: 4px;
+  --cap-gap: 4px;
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -60,7 +74,7 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-h2, h3, p, legend, fieldset, dialog { margin: 0; padding: 0; border: 0; font: inherit; }
+h2, h3, h4, p, legend, fieldset, dialog { margin: 0; padding: 0; border: 0; font: inherit; }
 a { color: var(--accent); }
 
 /* controls */
@@ -723,18 +737,45 @@ dialog[open]::backdrop { transition: opacity 160ms var(--ease-out); }
 .opt-dot { width: 14px; height: 14px; border: 1.5px solid var(--edge); border-radius: 50%; }
 .on .opt-dot { border: 4.5px solid var(--accent); }
 .opt-desc { color: var(--dim); font-size: .75rem; }
-.keys { display: flex; flex-wrap: wrap; justify-content: end; gap: 4px; color: var(--dim); align-items: center; }
+.keys { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--cap-gap); color: var(--dim); align-items: center; }
+.caps { display: inline-flex; flex: none; gap: var(--cap-gap); }
 kbd {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: var(--cap-height);
+  min-width: var(--cap-width);
+  padding: 0 var(--cap-pad);
   font: inherit;
-  font-size: .75rem;
+  font-size: var(--cap-text);
+  line-height: 1;
+  white-space: nowrap;
   color: var(--fg);
-  padding: 1px 6px;
-  min-width: 20px;
-  text-align: center;
-  border-radius: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--cap-radius);
   background: var(--rail);
-  box-shadow: inset 0 0 0 1px var(--line);
 }
+#tooltip {
+  position: fixed;
+  inset: 0 auto auto 0;
+  margin: 0;
+  max-width: min(var(--hint-width), 100vw - 2 * var(--hint-margin));
+  min-height: calc(var(--cap-height) + 2 * var(--hint-pad-y));
+  padding: var(--hint-pad-y) var(--hint-pad-x);
+  border: 1px solid var(--line);
+  border-radius: var(--hint-radius);
+  background: var(--panel);
+  color: var(--fg);
+  font-size: var(--hint-text);
+  overflow: visible;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+}
+#tooltip:popover-open { display: flex; align-items: center; gap: var(--hint-gap); }
+#shortcuts h3 { padding: 12px 14px 4px; color: var(--dim); }
+#shortcuts .about { padding: 0 14px 6px; color: var(--dim); font-size: .75rem; }
 #shortcuts .setting { padding-block: 7px; }
 #no-setting { color: var(--dim); padding: 24px 0; text-align: center; }
 #ask { margin: auto; width: min(24rem, 100vw - 32px); }
@@ -782,6 +823,7 @@ kbd {
 #menu .text { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; }
 #menu .key { color: var(--dim); font-size: .75rem; padding-left: 14px; }
 #menu button:focus .key { color: inherit; }
+#menu .caps { padding-left: 14px; }
 #menu .icons { display: flex; gap: 2px; padding: 0 0 2px; }
 #menu .icons button { flex: 1; min-width: 1.875rem; justify-content: center; padding: 0; }
 #menu .icons button svg { width: 1.125rem; height: 1.125rem; }

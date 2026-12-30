@@ -460,7 +460,7 @@ async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) 
   ], { mark: 1 });
   const selected = page.locator("#tree [aria-current]");
   assert.equal(await selected.textContent(), "Untitled");
-  await page.click('[title="Subpages of Parent"]');
+  await page.click('[data-hint="Subpages of Parent"]');
   assert.equal(await selected.isVisible(), false);
   assert.equal(await page.textContent("#identity"), "Untitled");
   await page.keyboard.press("ArrowRight");

@@ -1,7 +1,7 @@
 // The app's one menu, and what asks for it: the right button, a long touch and the keyboard. The browser's own menu
 // never opens.
 import { icon } from "./icons.js";
-import { actionOf } from "./keys.js";
+import { actionOf, capsOf, keysOf } from "./keys.js";
 import { modalOpen } from "./modal.js";
 
 const LONG_PRESS_MS = 500;
@@ -91,17 +91,24 @@ function entry(it, bare = false) {
   if (it.on !== undefined) el.setAttribute("aria-checked", it.on);
   if (it.danger) el.className = "danger";
   if (it.off) el.setAttribute("aria-disabled", "true");
-  if (it.off && it.reason) el.title = it.reason;
+  if (it.off && it.reason) {
+    el.dataset.hint = it.reason;
+    el.setAttribute("aria-description", it.reason);
+  }
+  const keys = keysOf(it.action);
+  if (keys) el.setAttribute("aria-keyshortcuts", keys.aria);
   if (bare) {
-    el.title = it.label;
+    el.dataset.hint = it.label;
+    if (keys) el.dataset.action = it.action;
     el.setAttribute("aria-label", it.label);
     el.append(icon(it.icon));
   } else {
     if (it.on !== undefined && !it.on) el.append(Object.assign(document.createElement("span"), { className: "tick" }));
     else el.append(icon(it.on ? "tick" : it.icon)); // i18n-ok: icon name
     el.append(Object.assign(document.createElement("span"), { className: "text", textContent: it.label }));
-    const more = it.off && it.why ? it.why : it.key;
-    if (more) el.append(Object.assign(document.createElement("span"), { className: "key", textContent: more }));
+    if (!el.dataset.hint) el.dataset.hintCut = it.label;
+    if (it.off && it.why) el.append(Object.assign(document.createElement("span"), { className: "key", textContent: it.why }));
+    else if (keys) el.append(capsOf(it.action));
   }
   el.onpointermove = () => document.activeElement !== el && el.focus({ preventScroll: true });
   el.onpointerleave = () => document.activeElement === el && menu?.focus({ preventScroll: true });

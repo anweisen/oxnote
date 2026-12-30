@@ -1,6 +1,7 @@
 //! The oxnote web viewer: the wasm side of `web/` (see `docs/superpowers/specs/2026-12-04-m8-web-design.md`).
 //! [`notebook`] is plain Rust and tested natively; the `Viewer` that `web/main.js` drives exists on wasm32 only.
 
+pub mod hint;
 pub mod how;
 pub mod keys;
 pub mod lazy;

@@ -46,11 +46,14 @@
     // no texts: the page says that they did not load
     if (!window.oxText) return;
     for (const el of root.querySelectorAll("[data-i18n]")) write(el, t[el.dataset.i18n]);
-    for (const el of root.querySelectorAll("[data-i18n-title]")) {
-      el.title = t[el.dataset.i18nTitle];
-      if (el.hasAttribute("aria-label") && !el.dataset.i18nAria) el.setAttribute("aria-label", el.title);
+    for (const el of root.querySelectorAll("[data-i18n-hint]")) {
+      el.dataset.hint = t[el.dataset.i18nHint];
+      if (el.hasAttribute("aria-label") && !el.dataset.i18nAria) el.setAttribute("aria-label", el.dataset.hint);
     }
     for (const el of root.querySelectorAll("[data-i18n-aria]")) el.setAttribute("aria-label", t[el.dataset.i18nAria]);
+    for (const el of root.querySelectorAll("[data-i18n-description]")) {
+      el.setAttribute("aria-description", t[el.dataset.i18nDescription]);
+    }
     for (const el of root.querySelectorAll("[data-i18n-placeholder]")) el.placeholder = t[el.dataset.i18nPlaceholder];
     for (const el of root.querySelectorAll("[data-i18n-words]")) {
       const key = el.dataset.i18nWords;
@@ -100,7 +103,7 @@
     english: () => tables.en ?? t,
     // `el` says `text()`, also after the language changes
     live(el, text) {
-      for (const name of ["i18n", "i18nTitle"]) delete el.dataset[name];
+      for (const name of ["i18n", "i18nHint"]) delete el.dataset[name];
       el.dataset.live = "";
       el.say = text;
       say(el);

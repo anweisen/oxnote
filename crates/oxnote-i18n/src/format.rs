@@ -64,6 +64,11 @@ pub fn tool(lang: Lang, tool: Option<Tool>) -> &'static str {
   }
 }
 
+/// The width of a pen as its preset has it.
+pub fn width(lang: Lang, mm: f32) -> String {
+  msg::pen_width(lang, &mm.to_string().replace('.', msg::decimal_separator(lang)))
+}
+
 /// The name of a row in the list of shortcuts.
 pub fn shortcut(lang: Lang, action: Action) -> &'static str {
   match action {
@@ -464,6 +469,13 @@ pub fn sync_lines(lang: Lang, s: &SyncStatus, header_error: Option<&StoreError>)
 mod tests {
   use super::*;
   use std::path::PathBuf;
+
+  #[test]
+  fn the_width_of_a_pen_has_the_decimal_separator_of_the_language() {
+    let said = |lang| [0.35, 0.5, 1.0, 10.25].map(|mm| width(lang, mm));
+    assert_eq!(said(Lang::En), ["0.35 mm", "0.5 mm", "1 mm", "10.25 mm"]);
+    assert_eq!(said(Lang::De), ["0,35 mm", "0,5 mm", "1 mm", "10,25 mm"]);
+  }
 
   #[test]
   fn english_import_errors_read_like_the_importer() {

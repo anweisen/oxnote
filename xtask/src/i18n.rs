@@ -157,7 +157,7 @@ fn literals(src: &str, js: bool, wasm: bool, broad: bool) -> Vec<&str> {
       ["Error", "(", ..] if js && broad => (2, 0),
       ["notice" | "status" | "ask" | "openMenu" | "append", "(", ..] if js => (2, 0),
       [
-        "textContent" | "innerText" | "innerHTML" | "title" | "placeholder" | "ariaLabel",
+        "textContent" | "innerText" | "innerHTML" | "title" | "placeholder" | "ariaLabel" | "hint" | "hintCut",
         "=",
         next,
         ..,
@@ -225,7 +225,15 @@ fn html(mut src: &str) -> Vec<&str> {
       break;
     };
     src = after;
-    for name in ["title", "aria-label", "placeholder", "data-words"] {
+    for name in [
+      "title",
+      "aria-label",
+      "aria-description",
+      "placeholder",
+      "data-words",
+      "data-hint",
+      "data-hint-cut",
+    ] {
       if let Some(value) = tag.match_indices(name).find_map(|(i, _)| {
         let (before, tail) = tag.split_at(i);
         before
@@ -259,6 +267,8 @@ fn scan<'a>(path: &str, src: &'a str) -> Vec<&'a str> {
         | "web/notices.js"
         | "web/menu.js"
         | "web/modal.js"
+        | "web/hints.js"
+        | "web/keys.js"
     );
     literals(src, true, false, broad)
   } else if path.ends_with(".rs")
@@ -304,8 +314,9 @@ fn compare(files: &[(PathBuf, Vec<u8>)], limits: &[(&str, usize)]) -> Vec<Findin
         "msg::",
         "t.",
         "data-i18n=\"",
-        "data-i18n-title=\"",
+        "data-i18n-hint=\"",
         "data-i18n-aria=\"",
+        "data-i18n-description=\"",
         "data-i18n-placeholder=\"",
         "data-i18n-words=\"",
       ] {
@@ -382,10 +393,10 @@ mod tests {
     assert_eq!(
       html(
         r#"<script>skip()</script><style>body{}</style><!-- ignore -->
-      <p title='Tip' aria-label="Read" data-words="word"
-        placeholder="Search">Text</p><p data-i18n-title="another"></p>"#
+      <p title='Tip' aria-label="Read" aria-description="Desc" data-words="word"
+        data-hint="Hint" data-hint-cut="Cut" placeholder="Search">Text</p><p data-i18n-hint="another"></p>"#
       ),
-      ["Tip", "Read", "Search", "word", "Text"]
+      ["Tip", "Read", "Desc", "Search", "word", "Hint", "Cut", "Text"]
     );
     let js = r#"status(
     "Oops"); notice('Note'); ask("Sure?"); openMenu("Menu");

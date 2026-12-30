@@ -488,10 +488,10 @@ const cases = {
       return {
         plainColor: plain.style.getPropertyValue("--color"),
         plainTarget: plain.classList.contains("target"),
-        plainTitle: plain.title,
+        plainTitle: plain.dataset.hintCut,
         plainAria: plain.getAttribute("aria-label"),
         leafSelected: leaf.classList.contains("selected") || !!leaf.getAttribute("aria-current"),
-        leafArrowTitle: leaf.firstElementChild.getAttribute("title"),
+        leafArrowTitle: leaf.firstElementChild.getAttribute("data-hint"),
         leafExpanded: leaf.getAttribute("aria-expanded"),
         leafMarks: leaf.querySelectorAll("mark").length,
         leafWithin: leaf.querySelectorAll(".within").length,
@@ -527,7 +527,7 @@ const cases = {
     assert.equal(await name(), null, "none is open");
     await tools.pickFolder(page, tools.notebook);
     assert.deepEqual([await name(), await tree()], ["smoke", "smoke"]);
-    assert.equal(await page.getAttribute("#notebook", "title"), "smoke");
+    assert.equal(await page.getAttribute("#notebook", "data-hint-cut"), "smoke");
     const entries = await page.locator("#tree .entry").count();
     await page.click("#notebook");
     assert.equal(await page.locator("#notebook :focus, #notebook:focus, #notebook[aria-selected]").count(), 0);
@@ -548,7 +548,7 @@ const cases = {
     const [label, pane] = await Promise.all(["#notebook .label", "#pane"].map((s) => page.locator(s).boundingBox()));
     assert.ok(label.x + label.width < pane.x + pane.width, "inside the list");
     assert.ok(await page.locator("#notebook .label").evaluate((el) => el.scrollWidth > el.clientWidth));
-    assert.equal(await page.getAttribute("#notebook", "title"), long);
+    assert.equal(await page.getAttribute("#notebook", "data-hint-cut"), long);
     const one = { url: "/testdata/joplin-converter/ink.one", name: "Physics.one" };
     const files = (names) => page.evaluate(async ([url, names]) => {
       const bytes = await (await fetch(url)).arrayBuffer();
@@ -588,7 +588,7 @@ const cases = {
     assert.deepEqual(await place("Analysis"), await place("Older"), "one level, one line");
     assert.deepEqual(await place("Term"), await place("Loose"));
     assert.equal((await place("Analysis"))[1] - (await place("Term"))[1], 12);
-    const names = () => page.$$eval("#tree .entry", (els) => els.map((el) => [el.title, el.ariaLabel]));
+    const names = () => page.$$eval("#tree .entry", (els) => els.map((el) => [el.dataset.hint ?? el.dataset.hintCut, el.ariaLabel]));
     assert.deepEqual(await names(), [["Term, section group", "Term, section group"],
       ["Analysis, section", "Analysis, section"], ["One", null], ["Inside", null],
       ["Older, section group", "Older, section group"], ["Loose, section", "Loose, section"]]);

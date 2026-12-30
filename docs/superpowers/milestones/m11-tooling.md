@@ -129,12 +129,29 @@ spelling check on docs and identifiers.
 
 ### M11-8 One implementation, and a test for what still differs
 
-Status: in progress (user, 2026-12-29, after M18-13). Done on 2026-12-29 for shared code and desktop: the buttons of the
+Status: in progress (user, 2026-12-29, after M18-13). Done on 2026-12-29 for shared code, desktop and web: the buttons of the
 pen (M18-13), and the keys, tool keys and tooltip times (M18-14), with contract cases as data files in
-`oxnote-editor/contracts/` that run against the shared code and through the desktop (point 3). Capabilities (4) are
+`oxnote-editor/contracts/` that run against the shared code, through the desktop and in the browser (point 3). Capabilities (4) are
 `oxnote-editor/src/capability.rs`: a case names what it needs (`needs`), `missing` says for each host why it lacks that,
 and only then may the host skip the case; so far the pen's own report and event times that a test chooses. Shortcuts have
-their hosts in the table. The web half of both, the list (1), the other moves (2) and the check (5) are open.
+their hosts in the table. The rest of the list (1), the other moves (2) and the check (5) are open.
+
+The list for pen, keys and tooltips:
+
+| Decision | Where | Why there |
+|---|---|---|
+| what side button and eraser mean in the air, at the touch and while drawing; when a stroke ends and the other tool goes on | `pen.rs` | shared |
+| flags of the system to `PenFlags` | `oxnote-desktop/src/pen.rs`, `oxnote-web/src/pen.rs` | translation |
+| whether a pen touches (`touches` in `web/main.js`) | web | browsers report a pressed button in the air as a contact; only `pressure` and `buttons` together tell |
+| lifts that never arrive (`web/contacts.js`): lost capture, hidden page, contact that seems over and goes on | web | second implementation: what is guessed from does not exist elsewhere. The desktop gets every lift, or a cancel. It says when a stroke goes on, the shared rule says with which tool |
+| palm while the pen is near, which pointer has the canvas | `oxnote-editor` router | shared |
+| pen with the Text tool | both | open: the desktop makes it a mouse, the web keeps erasing |
+| which key does what, and how it is written | `shortcuts.rs` | shared |
+| tap or hold, when the tool goes back | `tool_keys.rs` | shared |
+| whether a key belongs to the control with the focus | both | the focus of the browser is not that of GPUI; the web also tells focus by click from focus by key |
+| Undo and Redo with the page list focused | both | open: works on the desktop only |
+| when and where a tooltip shows, its measures | `hint.rs` | shared; CSS repeats the measures, a test compares them |
+| whether a text is cut off | both | only the layout of the host knows |
 
 The desktop fix of the side button (M10-11) left the web as it was, with a sentence in the milestone and no open item.
 What pen events mean is decided twice, in `oxnote-desktop/src/pen.rs` and in `web/main.js` with `web/contacts.js`, and no

@@ -1525,8 +1525,9 @@ impl Viewer {
   }
 
   /// What the selected writing tool offers and has chosen, as JSON `{colors: [{name, css, on}], widths: [{mm, dot,
-  /// on}]}` (`dot`: size relative to the widest); `None` for the other tools.
-  pub fn pen_row(&self) -> Option<String> {
+  /// name, on}]}` (`dot`: size relative to the widest; `name` in `lang`); `None` for the other tools.
+  pub fn pen_row(&self, lang: &str) -> Option<String> {
+    let lang = said::language(lang);
     let tool = self.tool?.ink()?;
     let (presets, chosen) = (Presets::of(tool), self.settings.tool(tool));
     let colors = presets.colors.iter();
@@ -1536,7 +1537,7 @@ impl Viewer {
         .map(|c| serde_json::json!({"name": c.name, "css": c.color.hex_rgb(), "on": *c == chosen.color}))
         .collect::<Vec<_>>(),
       "widths": widths
-        .map(|w| serde_json::json!({"mm": w, "dot": presets.dot(*w), "on": *w == chosen.width_mm}))
+        .map(|w| serde_json::json!({"mm": w.to_string().parse::<f64>().ok(), "name": oxnote_i18n::format::width(lang, *w), "dot": presets.dot(*w), "on": *w == chosen.width_mm}))
         .collect::<Vec<_>>(),
     });
     Some(row.to_string())
