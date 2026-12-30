@@ -177,7 +177,9 @@ const pointersDown = contacts({
       if (!inking && folder) changed = viewer.write_dirty(!!viewer.changed_files().length || unsaved(), now);
       changed = viewer.write_inking(inking, now) || changed;
       scheduleWriteCheck();
-      if (!inking && changed) updateSync(false);
+      // A clean stroke starts Pending and can still be Pending at lift. Paint its deferred change once.
+      syncStale ||= changed;
+      if (!inking && syncStale) updateSync(false);
     }
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
@@ -1853,7 +1855,7 @@ function saveButton() {
   }
   const dirty = !!folder && (!!n || unsaved());
   $("save").disabled = !dirty;
-  trackWrites(dirty);
+  if (!inking) trackWrites(dirty);
 }
 
 // the eraser while the pen erases or would, else the selected tool; true if another one is selected than before
@@ -2310,7 +2312,8 @@ async function writeBack(notebook, pressed, refused, pending) {
       }
       scheduleWriteCheck();
       saveButton();
-      if ((changed || why) && !inking) updateSync(true);
+      if (inking) syncStale ||= changed || !!why;
+      else if (changed || why) updateSync(true);
     }
     if (pressed && refused === null && !moved() && !unsaved() && lastSync?.allow_confirm && !inking) {
       confirmPress($("sync-glyph"));

@@ -3326,8 +3326,20 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await seed(page, "one");
       await pick(page);
       const start = await ops(page);
+      await page.evaluate(() => {
+        const v = window.oxnote.viewer();
+        const dirty = v.write_dirty.bind(v);
+        window.dirtyChecks = 0;
+        v.write_dirty = (...args) => (++window.dirtyChecks, dirty(...args));
+      });
       const drawn = await stroke(page, 0.5);
+      const checks = await page.evaluate(() => {
+        delete window.oxnote.viewer().write_dirty;
+        return window.dirtyChecks;
+      });
+      check(checks < 6, `no write tracking per pointer move (${checks} checks over 12 moves)`);
       const sync = page.locator("#sync-button");
+      check(await sync.getAttribute("aria-label") === "Sync: Not saved yet", "lift clears the saved label before the clock");
       await page.waitForSelector('#sync-button[data-state="waiting"]', { timeout: 3500 });
       check(await sync.getAttribute("aria-label") === "Sync: Not saved yet", "an outstanding write shows the clock");
       for (const name of ["text_blur", "writer"]) {
