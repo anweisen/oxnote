@@ -836,6 +836,7 @@ kbd {
 #menu .danger svg { color: inherit; }
 #menu .name { padding: 5px 9px; color: var(--dim); overflow-wrap: anywhere; }
 #menu .say { padding: 8px 10px; display: flex; gap: 10px; align-items: start; }
+#menu:has(.say) { width: min(19rem, 100vw - 16px); }
 #menu .say > div { min-width: 0; }
 #menu .say strong { display: block; color: var(--fg); }
 #menu .say p { color: var(--dim); margin-top: 3px; white-space: normal; overflow-wrap: anywhere; }
