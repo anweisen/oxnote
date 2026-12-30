@@ -481,27 +481,24 @@ const cases = {
 
     // Live announcement fires once per state change and not on repeated identical status
     const announced = await page.evaluate(async () => {
-      const statusEl = document.getElementById("status");
+      const statusEl = document.getElementById("sync-live");
       const viewer = window.oxnote.viewer();
       const orig = viewer.sync_status.bind(viewer);
       let count = 0;
       const obs = new MutationObserver(() => count++);
       obs.observe(statusEl, { childList: true, characterData: true, subtree: true });
-      const fake = (state, tooltip) => JSON.stringify({
-        state, name: tooltip, tooltip, means: "m", todo: null, summary: "s", problems: 0, warns: true,
-        can_mark_seen: false, allow_confirm: true, actions: [{ id: "show_details", icon: "info", label: "Show details" }],
-        lines: [],
-      });
-      viewer.sync_status = () => fake("waiting", "Sync: Waiting for files");
+      viewer.sync_status = (lang) => orig(lang, false, true);
       window.dispatchEvent(new Event("oxnote-language"));
+      await Promise.resolve();
       const afterFirst = count;
       window.dispatchEvent(new Event("oxnote-language"));
+      await Promise.resolve();
       const afterRepeat = count;
       viewer.sync_status = orig;
       obs.disconnect();
       return { afterFirst, afterRepeat };
     });
-    assert.equal(announced.afterRepeat, announced.afterFirst, "same state is not announced twice");
+    assert.deepEqual(announced, { afterFirst: 1, afterRepeat: 1 });
   },
 
   async "touch switch toggles draw and pan with fixed size, finger stays and sign blends"(page, { pickFolder, notebook }) {

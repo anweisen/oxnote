@@ -2123,6 +2123,14 @@ const cases = {
     await page.waitForSelector("#sync:not([hidden])");
     assert.equal(await page.locator("#menu").count(), 0);
     await page.click("#close-sync");
+    const send = await touches(page);
+    const [x, y] = await middle(page, "#sync-button");
+    await send("touchStart", [x, y]);
+    await page.waitForSelector("#menu");
+    await send("touchEnd");
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator("#menu").count(), 1, "release does not dismiss the held card");
+    await page.keyboard.press("Escape");
     // Keyboard ContextMenu opens card and Escape restores focus
     await page.locator("#sync-button").focus();
     await page.keyboard.press("ContextMenu");

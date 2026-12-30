@@ -116,15 +116,20 @@ async function checkLayout(empty) {
       const base = size();
       if (base !== before) fail($("#access"), "resize " + before + " to " + base);
       const realSync = viewer.sync_status.bind(viewer);
-      const baseSync = JSON.parse(realSync(window.oxLang.lang()));
-      for (const [state, warns] of [["in_sync", false], ["lost_edits", true], ["paused", true], ["read_error", true]]) {
-        const summary = warns ? t.edits_paused.repeat(5) : t.sync;
-        const tooltip = baseSync.tooltip;
-        viewer.sync_status = () => JSON.stringify({
-          ...baseSync, state, tooltip, summary, problems: warns ? 1 : 0,
-          warns, can_mark_seen: state === "lost_edits", allow_confirm: !warns, lines: [],
-        });
+      for (const [state, ...facts] of [
+        ["in_sync", false, false],
+        ["waiting", true, false],
+        ["paused", false, true],
+        ["waiting", false, false, 1200, t.edits_paused],
+      ]) {
+        const sample = realSync(window.oxLang.lang(), ...facts);
+        const { state: actual, name, tooltip, summary, actions, warns } = JSON.parse(sample);
+        if (actual !== state) fail(sync, "unexpected state " + actual);
+        viewer.sync_status = () => sample;
         sync.click();
+        if ($("#menu .say strong").textContent !== name) fail(sync, "wrong explanation");
+        const labels = [...document.querySelectorAll("#menu button .text")].map((el) => el.textContent);
+        if (labels.join("/") !== actions.map((a) => a.label).join("/")) fail(sync, "wrong actions");
         scan("#menu");
         $("#menu button:last-child").click();
         if (sync.getAttribute("aria-label") !== tooltip
@@ -289,7 +294,7 @@ const cases = {
       pen: document.querySelector("#t-pen").getAttribute("aria-label"),
       find: document.querySelector("#filter").placeholder,
       sync: document.querySelector("#sync-button").getAttribute("aria-label"),
-      summary: document.querySelector("#sync-summary").textContent,
+      summary: JSON.parse(window.oxnote.viewer().sync_status(window.oxLang.lang())).summary,
       access: document.querySelector("#access").textContent,
       notice: document.querySelector("#notices .notice span").textContent,
       dismiss: document.querySelector("#notices .notice button").dataset.hint,

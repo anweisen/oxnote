@@ -8730,6 +8730,7 @@ fn sync_icon_motion_reduced_motion_and_german_tooltips() {
   hover_control(&mut c_de, "sync:0");
   tooltip(&mut c_de, "Synchronisierung: Alles aktuell");
   hover_control(&mut c_de, "touch:0");
-  tooltip(&mut c_de, "Finger zeichnet (Auto)");
+  // The pen stroke above persists the automatic switch to panning.
+  tooltip(&mut c_de, "Finger bewegt die Seite (Auto)");
   stop(app_de, c_de);
 }
