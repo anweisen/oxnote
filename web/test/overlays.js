@@ -256,6 +256,8 @@ const cases = {
   async "on a phone Settings has the search on top, then the categories, and always a way out"(page) {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.click("#settings-button");
+    // while it opens the scale leaves edges that touch 0.000004 px apart
+    await page.locator("#settings").evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
     const order = async () => {
       // one look at all of them: a font can still come between two
       const [field, close, list, options] = await page.evaluate(
