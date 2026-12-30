@@ -2062,19 +2062,24 @@ const cases = {
     }
   },
 
-  async "sync acknowledgement reports a storage failure and joins a later tab's changes"(page, tools) {
+  async "sync acknowledgement reports a storage failure, recovers from bad keys and folds separate keys"(page, tools) {
     await long(page, tools);
     const key = await page.evaluate(() => {
       const v = window.oxnote.viewer();
       const original = v.sync_status.bind(v);
       const key = "oxnote-seen-conflicts/" + v.notebook_id();
-      const seen = (hex) => JSON.stringify({ ids: [hex.repeat(32)], newest: {} });
+      const seen = (hex) => JSON.stringify({ ids: [hex.repeat(32)] });
+      // Mark an asset unavailable so pruning keeps stored IDs across tabs while the notebook is incomplete.
+      v.asset_unavailable("assets/test-offline", "offline");
       v.presented_conflicts = () => seen("a");
       v.sync_status = (...args) => JSON.stringify({
         ...JSON.parse(original(...args)), state: "lost_edits", can_mark_seen: true,
         actions: [{ id: "mark_seen", icon: "check", label: "Mark as seen" }],
       });
-      localStorage.setItem(key, seen("b"));
+      // Corrupt base value + one bad extra key + one good extra key written without Web Locks.
+      localStorage.setItem(key, "broken");
+      localStorage.setItem(key + "/bad", '["' + "c".repeat(32) + '"]');
+      localStorage.setItem(key + "/good", seen("b"));
       const store = Storage.prototype.setItem;
       Storage.prototype.setItem = function(k, value) {
         if (k.startsWith("oxnote-seen-conflicts")) {
@@ -2091,11 +2096,17 @@ const cases = {
     };
     await mark();
     await page.waitForFunction(() => document.body.textContent.includes("quota reached"), null, { timeout: 2500 });
-    const ids = () => page.evaluate((k) => JSON.parse(localStorage.getItem(k)).ids, key);
-    assert.deepEqual(await ids(), ["b".repeat(32)]);
+    assert.equal(await page.evaluate((k) => localStorage.getItem(k), key), "broken");
+    assert.ok(await page.evaluate((k) => localStorage.getItem(k + "/good") !== null, key));
     await mark();
-    await page.waitForFunction((k) => JSON.parse(localStorage.getItem(k)).ids.length === 2, key);
-    assert.deepEqual(await ids(), ["a".repeat(32), "b".repeat(32)]);
+    await page.waitForFunction((k) => {
+      try { return JSON.parse(localStorage.getItem(k)).ids.length === 2; } catch { return false; }
+    }, key);
+    const after = await page.evaluate((k) => ({
+      ids: JSON.parse(localStorage.getItem(k)).ids,
+      extras: Object.keys(localStorage).filter((x) => x.startsWith(k + "/")),
+    }), key);
+    assert.deepEqual(after, { ids: ["a".repeat(32), "b".repeat(32)], extras: [] });
   },
 
   async "sync icon click, right click, long press and keyboard open the sync card and Show details opens the panel"(

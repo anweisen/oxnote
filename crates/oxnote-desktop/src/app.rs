@@ -2984,7 +2984,8 @@ impl Viewer {
     let Some(nb) = self.doc.as_ref().and_then(|d| d.editor.store()).map(Store::notebook_id) else {
       return;
     };
-    match oxnote_store::local::save_seen_conflicts(nb, &self.presented) {
+    let active = self.sync.as_ref().and_then(|s| s.reportable_lost_ids());
+    match oxnote_store::local::save_seen_conflicts(nb, &self.presented, active) {
       Ok(seen) => self.seen_conflicts = seen,
       Err(e) => {
         self.fail(Text::new(|l| msg::changes_not_saved(l, &e.to_string())));

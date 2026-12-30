@@ -608,23 +608,48 @@ let lastSyncState = null;
 let lastTouchDraws = null;
 
 const seenKey = (nb) => "oxnote-seen-conflicts/" + nb;
-const emptySeen = '{"ids":[],"newest":{}}';
+const emptySeen = '{"ids":[]}';
 
-function storedConflicts(key) {
-  let json = localStorage.getItem(key) ?? emptySeen;
-  // Without Web Locks each acknowledgement gets a separate key, so another tab cannot overwrite it.
-  if (!navigator.locks) {
-    for (const k of Object.keys(localStorage)) {
-      if (k.startsWith(key + "/")) json = viewer.joined_conflicts(json, localStorage.getItem(k));
-    }
+function seenEntries(key) {
+  const extras = Object.keys(localStorage).filter((k) => k.startsWith(key + "/"));
+  const base = localStorage.getItem(key);
+  const chunks = [];
+  if (base !== null) chunks.push(base);
+  for (const k of extras) {
+    const v = localStorage.getItem(k);
+    if (v !== null) chunks.push(v);
   }
-  return json;
+  return { base, chunks, extras };
 }
 
-function loadSeenConflicts() {
+function compactSeen(key, json, extras) {
+  localStorage.setItem(key, json);
+  for (const k of extras) localStorage.removeItem(k);
+}
+
+function loadSeenConflicts(compact = true) {
   const nb = viewer?.notebook_id();
+  if (!nb) {
+    viewer?.set_seen_conflicts(emptySeen);
+    return;
+  }
+  const key = seenKey(nb);
   try {
-    viewer?.set_seen_conflicts(nb ? storedConflicts(seenKey(nb)) : emptySeen);
+    const { chunks, extras } = seenEntries(key);
+    const json = viewer.join_conflicts(JSON.stringify(chunks));
+    viewer.set_seen_conflicts(json);
+    if (compact && extras.length) {
+      const fold = () => {
+        if (nb !== viewer?.notebook_id()) return;
+        const now = seenEntries(key);
+        if (!now.extras.length) return;
+        const merged = viewer.join_conflicts(JSON.stringify(now.chunks));
+        compactSeen(key, merged, now.extras);
+        viewer.set_seen_conflicts(merged);
+      };
+      if (navigator.locks) navigator.locks.request(key, fold).catch(() => {});
+      else fold();
+    }
   } catch {
     viewer?.set_seen_conflicts(emptySeen);
   }
@@ -642,9 +667,17 @@ async function markConflictsSeen(nb, ids) {
   const key = seenKey(nb);
   const write = () => {
     if (nb !== viewer?.notebook_id()) return;
-    const json = viewer.joined_conflicts(storedConflicts(key), ids);
-    if (navigator.locks) localStorage.setItem(key, json);
-    else localStorage.setItem(key + "/" + crypto.randomUUID(), ids);
+    const { base, chunks, extras } = seenEntries(key);
+    const json = viewer.mark_conflicts_seen(JSON.stringify(chunks), ids);
+    if (navigator.locks) {
+      compactSeen(key, json, extras);
+    } else if (extras.length || (base !== null && base !== viewer.join_conflicts(JSON.stringify([base])))) {
+      compactSeen(key, json, extras);
+    } else if (base !== null && viewer.join_conflicts(JSON.stringify([base, ids])) !== json) {
+      compactSeen(key, json, extras);
+    } else {
+      localStorage.setItem(key + "/" + crypto.randomUUID(), ids);
+    }
     viewer.set_seen_conflicts(json);
     updateSync(true);
   };
@@ -2879,7 +2912,7 @@ function input() {
     if (e.key === "oxnote-settings" || e.key === null) takeSettings();
     if (e.key === null || e.key.startsWith(seenKey(viewer?.notebook_id()))) {
       window.oxLater(() => {
-        loadSeenConflicts();
+        loadSeenConflicts(false);
         updateSync(true);
       });
     }

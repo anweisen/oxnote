@@ -1248,10 +1248,27 @@ impl Viewer {
       .unwrap_or_default()
   }
 
-  pub fn joined_conflicts(&self, stored: &str, presented: &str) -> Result<String, String> {
-    let mut current: oxnote_store::SeenConflicts = serde_json::from_str(stored).map_err(|e| e.to_string())?;
-    current.join(&oxnote_store::SeenConflicts::parse_json(presented));
-    Ok(current.to_json())
+  /// Joins any number of serialized `SeenConflicts` JSON strings (passed as a JSON array of strings).
+  /// Unreadable entries count as empty and never discard valid ones.
+  pub fn join_conflicts(&self, chunks: &str) -> String {
+    let mut joined = oxnote_store::SeenConflicts::default();
+    if let Ok(parts) = serde_json::from_str::<Vec<String>>(chunks) {
+      for part in parts {
+        joined.join(&oxnote_store::SeenConflicts::parse_json(&part));
+      }
+    }
+    joined.to_json()
+  }
+
+  /// Joins stored `SeenConflicts` JSON chunks with `presented` and drops inactive IDs when the notebook has nothing
+  /// missing or unreadable.
+  pub fn mark_conflicts_seen(&self, chunks: &str, presented: &str) -> String {
+    let mut joined = oxnote_store::SeenConflicts::parse_json(&self.join_conflicts(chunks));
+    joined.join(&oxnote_store::SeenConflicts::parse_json(presented));
+    if let Some(status) = self.opened.as_ref().and_then(|o| o.sync_report(false)) {
+      joined.prune(&status);
+    }
+    joined.to_json()
   }
 
   /// Touch switch tooltip, active mode and shared menu entries as JSON in `lang`.

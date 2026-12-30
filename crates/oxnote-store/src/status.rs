@@ -109,7 +109,6 @@ pub struct SeenConflicts {
   #[serde(skip)]
   checked: Arc<Mutex<Option<CheckedLosses>>>,
   ids: BTreeSet<ConflictId>,
-  newest: BTreeMap<ConflictId, (OrderKey, OrderKey, ConflictId)>,
 }
 
 #[derive(Debug)]
@@ -120,7 +119,7 @@ struct CheckedLosses {
 
 impl PartialEq for SeenConflicts {
   fn eq(&self, other: &Self) -> bool {
-    self.ids == other.ids && self.newest == other.newest
+    self.ids == other.ids
   }
 }
 impl Eq for SeenConflicts {}
@@ -131,7 +130,7 @@ impl SeenConflicts {
   }
 
   pub fn to_json(&self) -> String {
-    serde_json::to_string(self).unwrap_or_else(|_| "[]".into())
+    serde_json::to_string(self).unwrap_or_else(|_| r#"{"ids":[]}"#.into())
   }
 
   pub fn contains(&self, id: &ConflictId) -> bool {
@@ -153,40 +152,30 @@ impl SeenConflicts {
 
   /// Freeze the scope of a bulk acknowledgement when the user opens the card or panel.
   pub fn presented(status: &SyncStatus) -> Self {
-    let mut seen = Self {
+    Self {
+      checked: Default::default(),
       ids: status.lost_ids.iter().copied().collect(),
-      ..Default::default()
-    };
-    // Only a newer repeat proves an overwrite cannot return. Missing logs and hidden blocks do not.
-    for c in status.conflicts.iter().filter(|c| c.kind == ConflictKind::Overwritten) {
-      let id = ConflictId::of_conflict(c);
-      if !seen.contains(&id) {
-        continue;
-      }
-      let key = |device| OrderKey {
-        device,
-        clock: 0,
-        seq: 0,
-      };
-      let (a, b) = (c.winner.device, c.loser.device);
-      let group = ConflictId::of(c.kind, c.item, c.field.as_deref(), key(a.min(b)), key(a.max(b)));
-      seen.newest.insert(group, (c.winner, c.loser, id));
     }
-    seen
   }
 
   pub fn join(&mut self, presented: &Self) -> bool {
     self.checked = Default::default();
-    let changed = !presented.ids.is_subset(&self.ids);
+    let before = self.ids.len();
     self.ids.extend(presented.ids.iter().copied());
-    for (&group, &incoming) in &presented.newest {
-      let current = self.newest.entry(group).or_insert(incoming);
-      if *current != incoming {
-        self.ids.remove(&incoming.min(*current).2);
-        *current = incoming.max(*current);
-      }
+    self.ids.len() > before
+  }
+
+  /// Drops stored IDs the notebook no longer reports when `status` has nothing missing or unreadable.
+  pub fn prune(&mut self, status: &SyncStatus) {
+    if let Some(active) = status.reportable_lost_ids() {
+      self.retain_reported(active);
     }
-    changed
+  }
+
+  pub fn retain_reported(&mut self, active: &[ConflictId]) {
+    self.checked = Default::default();
+    let keep: HashSet<&ConflictId> = active.iter().collect();
+    self.ids.retain(|id| keep.contains(id));
   }
 
   pub fn ids(&self) -> &BTreeSet<ConflictId> {
@@ -426,6 +415,11 @@ impl SyncStatus {
   /// Edits that another device's change replaced or deleted. No problem of the folder, so not in [`Self::problems`].
   pub fn lost_edits(&self) -> u64 {
     self.conflict_count.saturating_sub(self.merged_count)
+  }
+
+  /// Active lost IDs safe to prune against when marking conflicts as seen: only when nothing is missing or unreadable.
+  pub fn reportable_lost_ids(&self) -> Option<&[ConflictId]> {
+    (self.problems() == 0 && (!self.lost_ids.is_empty() || self.lost_edits() == 0)).then_some(self.lost_ids.as_slice())
   }
 
   /// Active lost conflicts that are not in `seen`. Falls back to [`Self::lost_edits`] if `lost_ids` was not populated.
@@ -1158,24 +1152,26 @@ mod tests {
     assert!(!seen.join(&SeenConflicts::presented(&status)));
     assert!(!status.has_unseen_lost(&seen));
 
-    // A newer overwrite permanently replaces the old one for this field and device pair.
-    let mut current = status.clone();
-    current.conflicts.push(Conflict {
-      kind: ConflictKind::Overwritten,
-      item: Uuid::from_u128(10),
-      field: Some("title".into()),
-      winner: key(1, 2),
-      loser: key(2, 1),
+    // Pruning drops inactive IDs only when nothing is missing or unreadable; an active unseen ID is never hidden.
+    let mut status_with_b = status.clone();
+    status_with_b.lost_ids = vec![id_b].into();
+    let mut with_missing = status_with_b.clone();
+    with_missing.unreadable.push(Unreadable {
+      path: "log/x".into(),
+      error: "offline".into(),
     });
-    let older = SeenConflicts::presented(&current);
-    current.conflicts[0].winner = key(1, 5);
-    current.lost_ids = vec![ConflictId::of_conflict(&current.conflicts[0])].into();
-    let mut newest = SeenConflicts::presented(&current);
-    newest.join(&older);
-    assert_eq!(newest.len(), 1);
-    assert!(!newest.contains(&id_a));
+    let mut kept = seen.clone();
+    kept.prune(&with_missing);
+    assert!(kept.contains(&id_a), "incomplete notebook keeps old seen IDs");
+    assert!(with_missing.has_unseen_lost(&kept), "unseen id_b stays lit");
 
-    // Round-trip through JSON
+    let mut pruned = seen.clone();
+    pruned.prune(&status_with_b);
+    assert!(!pruned.contains(&id_a), "complete notebook drops unreported IDs");
+    assert!(status_with_b.has_unseen_lost(&pruned), "unseen id_b stays lit");
+
+    // Round-trip through JSON (no reader for older array format)
+    assert!(SeenConflicts::parse_json(&format!(r#"["{}"]"#, id_a.to_hex())).is_empty());
     let seen = SeenConflicts::parse_json(&seen.to_json());
     assert!(!status.has_unseen_lost(&seen));
 

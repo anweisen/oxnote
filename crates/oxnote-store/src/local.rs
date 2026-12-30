@@ -11,7 +11,7 @@ use oxnote_core::NotebookId;
 use uuid::Uuid;
 
 use crate::installation::{Installation, Lock, OwnLog};
-use crate::status::SeenConflicts;
+use crate::status::{ConflictId, SeenConflicts};
 
 fn var(name: &str) -> Option<PathBuf> {
   std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -50,7 +50,11 @@ pub fn load_seen_conflicts_at(path: &Path) -> SeenConflicts {
     .unwrap_or_default()
 }
 
-pub fn save_seen_conflicts_at(path: &Path, seen: &SeenConflicts) -> io::Result<SeenConflicts> {
+pub fn save_seen_conflicts_at(
+  path: &Path,
+  seen: &SeenConflicts,
+  active: Option<&[ConflictId]>,
+) -> io::Result<SeenConflicts> {
   if let Some(dir) = path.parent() {
     std::fs::create_dir_all(dir)?;
   }
@@ -61,11 +65,14 @@ pub fn save_seen_conflicts_at(path: &Path, seen: &SeenConflicts) -> io::Result<S
     .open(path.with_added_extension("lock"))?;
   lock.lock()?;
   let mut current: SeenConflicts = match std::fs::read(path) {
-    Ok(bytes) => serde_json::from_slice(&bytes)?,
+    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
     Err(e) if e.kind() == io::ErrorKind::NotFound => SeenConflicts::default(),
     Err(e) => return Err(e),
   };
   current.join(seen);
+  if let Some(active) = active {
+    current.retain_reported(active);
+  }
   replace_file(path, current.to_json().as_bytes())?;
   Ok(current)
 }
@@ -76,11 +83,15 @@ pub fn load_seen_conflicts(notebook: NotebookId) -> SeenConflicts {
     .unwrap_or_default()
 }
 
-pub fn save_seen_conflicts(notebook: NotebookId, seen: &SeenConflicts) -> io::Result<SeenConflicts> {
+pub fn save_seen_conflicts(
+  notebook: NotebookId,
+  seen: &SeenConflicts,
+  active: Option<&[ConflictId]>,
+) -> io::Result<SeenConflicts> {
   let Some(path) = seen_conflicts_file(notebook) else {
     return Err(io::ErrorKind::NotFound.into());
   };
-  save_seen_conflicts_at(&path, seen)
+  save_seen_conflicts_at(&path, seen, active)
 }
 
 /// `oxnote/snapshots/<notebook>` under the platform cache directory, where `<device>.json` snapshots live. `None`
@@ -564,7 +575,7 @@ mod tests {
       key(2, 1),
     );
     seen.insert(id);
-    save_seen_conflicts_at(&path, &seen).unwrap();
+    save_seen_conflicts_at(&path, &seen, None).unwrap();
     let loaded = load_seen_conflicts_at(&path);
     assert_eq!(loaded, seen);
     assert!(loaded.contains(&id));
@@ -577,11 +588,21 @@ mod tests {
       key(2, 1),
     );
     other.insert(another);
-    save_seen_conflicts_at(&path, &other).unwrap();
+    save_seen_conflicts_at(&path, &other, None).unwrap();
     let joined = load_seen_conflicts_at(&path);
     assert!(joined.contains(&id) && joined.contains(&another));
+    // Complete notebook prunes IDs that are no longer reported.
+    let pruned = save_seen_conflicts_at(&path, &other, Some(&[another])).unwrap();
+    assert!(!pruned.contains(&id) && pruned.contains(&another));
+    // Unreadable JSON counts as nothing seen and is replaced on the next mark.
     std::fs::write(&path, "broken").unwrap();
-    assert!(save_seen_conflicts_at(&path, &other).is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+    assert!(load_seen_conflicts_at(&path).is_empty());
+    let replaced = save_seen_conflicts_at(&path, &other, None).unwrap();
+    assert_eq!(replaced, other);
+    assert_eq!(load_seen_conflicts_at(&path), other);
+    // Real I/O errors still surface instead of claiming success.
+    let dir_path = dir.0.join("as-dir.json");
+    std::fs::create_dir(&dir_path).unwrap();
+    assert!(save_seen_conflicts_at(&dir_path, &other, None).is_err());
   }
 }
