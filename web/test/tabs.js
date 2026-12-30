@@ -560,6 +560,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await status(page, "^saving failed.*trying again");
       check((await ops(page)) === start + drawn, `${kind}: a save that fails keeps every edit`);
       check((await page.textContent("#save")) === "Save (1)", "they are still to be saved");
+      check((await page.getAttribute("#save", "data-hint")) === "Save (1)", "their number is in the tooltip too");
       check((await stroke(page, 0.7)) === 0, "edits pause");
       await page.evaluate(() => window.__back());
       await status(page, "^saved 1 file");

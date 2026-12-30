@@ -498,6 +498,7 @@ function stick(top) {
       else line.style.removeProperty("--color");
       here.querySelector(".groups").textContent = pathOf(item);
       here.querySelector(".label").textContent = item.name;
+      line.dataset.hintCut = [pathOf(item), item.name].filter(Boolean).join(" / ");
       here.querySelector(".add").hidden = item.kind !== "section";
     }
   }

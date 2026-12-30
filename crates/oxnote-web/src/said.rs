@@ -167,6 +167,7 @@ pub fn sync_json(
   let json = serde_json::json!({
     "summary": format::sync_summary(lang, &status),
     "problems": status.problems(),
+    "warns": status.problems() > 0 || status.lost_edits() > 0,
     "lines": format::sync_lines(lang, &status, header_error),
   });
   json.to_string()
@@ -214,9 +215,19 @@ mod tests {
         Reason::Said(said(|lang| format::store_error(lang, &StoreError::OwnLogUnreadable))),
       ),
     ]);
-    let json = sync_json(Lang::De, status, None, &reasons);
+    let json = sync_json(Lang::De, status.clone(), None, &reasons);
     let store = format::store_error(Lang::De, &StoreError::OwnLogUnreadable);
     assert!(json.contains("Cloud-Platzhalter") && json.contains(&store), "{json}");
     assert!(!json.contains("cannot be read right now"), "{json}");
+
+    let mut status = SyncStatus {
+      unreadable: Vec::new(),
+      ..status
+    };
+    for (conflicts, merged, warns) in [(0, 0, false), (2, 2, false), (3, 2, true)] {
+      (status.conflict_count, status.merged_count) = (conflicts, merged);
+      let json: serde_json::Value = serde_json::from_str(&sync_json(Lang::De, status.clone(), None, &reasons)).unwrap();
+      assert_eq!(json["warns"], warns, "{conflicts} conflicts, {merged} merged");
+    }
   }
 }

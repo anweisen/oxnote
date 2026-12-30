@@ -7,7 +7,7 @@ import { notice, solved } from "./notices.js";
 import { chooseDock, relabelSettings, settingsInput } from "./settings.js";
 import {
   currentItem, focusTree, foldAll, itemOf, nameOf, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
-  writeOpen,
+  pathOf, writeOpen,
 } from "./tree.js";
 
 const $ = (id) => document.getElementById(id);
@@ -360,11 +360,11 @@ function barMenu() {
 function menuFor(target, at) {
   const nb = app.notebook();
   const field = target.closest("input:is([type=text]), #text-input");
-  const show = (label, items, { onClose, renew } = {}) => openMenu(items, { ...at, label: label(), onClose, renew });
-  const keep = (label, itemsOf, onClose) => {
+  const fullName = (item) => [pathOf(item), item.name].filter(Boolean).join(" / ");
+  const keep = (label, itemsOf, { onClose, name } = {}) => {
     const go = () => {
       const items = itemsOf();
-      if (items) show(label, items, { onClose, renew: go });
+      if (items) openMenu(items, { ...at, label: label(), name: name?.(), onClose, renew: go });
     };
     go();
   };
@@ -386,13 +386,13 @@ function menuFor(target, at) {
     return keep(() => (itemOf(id) ?? row.item)?.name, () => {
       const item = app.notebook() === nb && row.isConnected && row.item?.id === id ? itemOf(id) : null;
       return item && rowMenu(item);
-    }, () => row.classList.remove("target"));
+    }, { onClose: () => row.classList.remove("target"), name: () => fullName(row.item) });
   }
   const nbRow = target.closest("#notebook");
   if (nbRow) {
     nbRow.classList.add("target");
     return keep(() => t.notebook, () => (app.notebook() === nb && !nbRow.hidden ? treeMenu() : null),
-      () => nbRow.classList.remove("target"));
+      { onClose: () => nbRow.classList.remove("target"), name: () => nbRow.querySelector(".label").textContent });
   }
   if (target.closest("#here")) {
     const item = stuckItem();
@@ -401,13 +401,14 @@ function menuFor(target, at) {
     return keep(() => t.section, () => {
       const now = app.notebook() === nb && stuckItem()?.id === id ? itemOf(id) : null;
       return now && rowMenu(now);
-    });
+    }, { name: () => fullName(stuckItem()) });
   }
   if (target.closest("#pane")) return keep(() => t.page_list, () => (app.notebook() === nb ? treeMenu() : null));
   if (target.closest("#dock")) return keep(() => t.tools, dockMenu);
   if (target.closest("header")) {
     const pid = currentItem()?.id ?? null;
-    return keep(() => t.window, () => (app.notebook() === nb && (currentItem()?.id ?? null) === pid ? barMenu() : null));
+    return keep(() => t.window, () => (app.notebook() === nb && (currentItem()?.id ?? null) === pid ? barMenu() : null),
+      { name: () => currentItem()?.name });
   }
   if (target.closest("#stage") || target === document.body) {
     const pid = app.pageId();

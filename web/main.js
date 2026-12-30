@@ -583,9 +583,9 @@ function updateSync() {
     return;
   }
   const s = JSON.parse(json);
-  button.dataset.hint = $("sync-summary").textContent = button.querySelector("span").textContent = t.sync_label(s.summary);
+  button.dataset.hint = $("sync-summary").textContent = t.sync_label(s.summary);
   button.setAttribute("aria-label", button.dataset.hint);
-  button.classList.toggle("warn", s.problems > 0);
+  button.classList.toggle("warn", s.warns);
   if ($("sync").hidden) return;
   $("sync-lines").replaceChildren(
     ...s.lines.map((line) => {
@@ -1573,6 +1573,7 @@ function saveButton() {
   if ($("save").textContent !== label) {
     $("save").lastElementChild.textContent = label;
     $("save").setAttribute("aria-label", label);
+    $("save").dataset.hint = label;
   }
   $("save").disabled = !folder || !(n || unsaved());
 }
@@ -2199,7 +2200,7 @@ function writeSettings(leaving = false) {
 
 function touchButton() {
   const draws = viewer.touch_draws();
-  $("touch").dataset.hint = $("touch").lastElementChild.textContent = draws ? t.touch_draw : t.touch_pan;
+  $("touch").dataset.hint = draws ? t.touch_draw : t.touch_pan;
   $("touch").setAttribute("aria-label", $("touch").dataset.hint);
   $("touch").setAttribute("aria-pressed", draws);
   renderTouch();

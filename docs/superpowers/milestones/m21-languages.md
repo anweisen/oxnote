@@ -74,11 +74,26 @@ Web, against `4c66aac` (2026-12-29, headless Chromium, the two builds alternated
 - Page list with 5,050 rows (first fill, refresh, 300 scroll steps, filter): unchanged within the noise.
 - Pen event to frame: no code on that path changed; the work budgets of the browser test (`web/test/budgets.js`) pass.
 
-For M21-4, seen in German: the sync button's label is cut at 1200 px (its tooltip has it), at 390 px the settings'
-categories need scrolling sideways and "Nur in diesem Tab" covers part of the Insert button.
 Not tested: Firefox, Safari, key names on macOS, real Windows.
 
 ### M21-4 Layout with longer texts
 
-Status: open. German is often a third longer. A made-up language with long, accented texts runs in the layout tests at
-all widths, so that later languages fit too. No text is cut off without a tooltip.
+Status: web implemented 2026-12-30. Desktop follow-up open.
+
+Sync and the touch switch use icons with accessible names and tooltips. The sync panel shows the full status.
+On phones the access message shares a row with Sync and Settings. On narrower screens the header commands switch
+to icons so the page title has room. Saving and sync updates keep the canvas height unchanged.
+Settings categories and choices wrap, and shortcuts leave room for their labels. Long names and search terms wrap
+in dialogs, menus and empty results. Hold a page, section or notebook in the list to read its full name in the menu.
+German uses "Auto" for the theme and touch choices and "Tastenkürzel" for shortcuts.
+
+The browser test checks English, German and the longer test language in both themes at 360, 390, 768, 961, 1024, 1200,
+1440 and 1920 px. Four widths also run with touch emulation. Firefox, Safari and physical touch devices remain
+untested. Start to ready in Chromium (36 alternating pairs with the same wasm and catalogs) took 167.8 ms after
+the layout change and 169.1 ms before (medians, paired mean difference -2.1 ± 4.3 ms).
+
+Open for the desktop redesign. In the German screenshot (Linux, Xvfb, 1024 × 768), the title bar and settings fit.
+The 240 px navigation pane cuts the status off at "1 Seite, 1 Warnung, in 102 ms gel...". The host and zoom are
+out of view. The same row (`draw_tree_pane`) also shows page switch time after a switch. Keep the page list still
+when these values change. Windows and macOS share that row and still need a visual check.
+There is no separate mobile shell yet.

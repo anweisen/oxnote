@@ -28,7 +28,233 @@ const rows = [
   { id: 4, depth: 3, label: "", page: 1, kind: "page" },
 ];
 
+async function checkLayout(empty) {
+  const { change, t } = window.oxLang;
+  const { closeMenu, renewMenu } = await import("./menu.js");
+  const { notice, solved } = await import("./notices.js");
+  const { ask } = await import("./modal.js");
+  const $ = (s) => document.querySelector(s);
+  const errors = new Set();
+  const range = document.createRange();
+  const measure = document.createElement("canvas").getContext("2d");
+
+  for (const theme of ["light", "dark"]) for (const language of ["en", "de", "pseudo"]) {
+    document.documentElement.dataset.theme = theme;
+    change(language);
+    function fail(el, why) {
+      const name = el.id || el.className || el.parentElement.id || el.tagName;
+      errors.add([theme, language, name, why].join(" "));
+    }
+
+    function scan(selector) {
+      const root = $(selector);
+      if (!root?.clientWidth) throw Error("missing " + selector);
+      for (const el of [root, ...root.querySelectorAll("*")]) {
+        if (!(el instanceof HTMLElement) || !el.getClientRects().length) continue;
+        const style = getComputedStyle(el);
+        if (style.visibility === "hidden" || style.fontSize === "0px") continue;
+        const name = el.matches("#identity, .label, .within, .groups") && style.textOverflow === "ellipsis";
+        if (name && el.textContent && !el.clientWidth) fail(el, "no room for name");
+        if (name && el.textContent && !el.closest("[data-hint], [data-hint-cut]")) fail(el, "no tooltip");
+        if (el.matches("input")) {
+          if (!el.value && el.placeholder) {
+            measure.font = style.fontSize + " " + style.fontFamily;
+            if (measure.measureText(el.placeholder).width + parseFloat(style.paddingLeft)
+              + parseFloat(style.paddingRight) > el.getBoundingClientRect().width + 1) fail(el, "placeholder");
+          }
+          continue;
+        }
+        // The pane's resize handle and the wider pressure targets extend past their parents on purpose.
+        const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.data.trim());
+        if (!name && el.clientWidth && el.scrollWidth > el.clientWidth + 1 && el.id !== "strip"
+          && (hasText || style.overflowX !== "visible")) fail(el, "width");
+        if (style.overflowY === "hidden" && el.scrollHeight > el.clientHeight + 1) fail(el, "height");
+        for (const node of el.childNodes) {
+          if (node.nodeType !== Node.TEXT_NODE || !node.data.trim()) continue;
+          if (el.closest("#options, #strip, #menu, #sync, #notices, #ask")) {
+            el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
+          range.selectNodeContents(node);
+          for (const r of range.getClientRects()) {
+            if (!r.width || !r.height) continue;
+            const box = el.getBoundingClientRect();
+            const left = name ? Math.max(r.left, box.left) : r.left;
+            const right = name ? Math.min(r.right, box.right) : r.right;
+            if (left < -1 || right > innerWidth + 1) fail(el, "outside");
+            const y = r.top + r.height / 2;
+            for (const x of [left + 1, (left + right) / 2, right - 1]) {
+              const hit = document.elementFromPoint(x, y);
+              if (hit && (el.contains(hit) || hit.contains(el) || hit.closest("label")?.contains(el))) continue;
+              fail(el, "under " + (hit?.id || hit?.className || hit?.tagName || "viewport"));
+            }
+          }
+        }
+      }
+    }
+
+    if (innerWidth <= 672 && !$("#pane").hidden) $("#navigation").click();
+    if (empty) {
+      $("#busy").hidden = false;
+      scan("#busy");
+      $("#busy").hidden = true;
+      scan("#hint");
+      $("#failed span").textContent = t.load_failed;
+      $("#failed button").textContent = t.load_again;
+      $("#failed").hidden = false;
+      scan("#failed");
+      $("#failed").hidden = true;
+      continue;
+    }
+    const sync = $("#sync-button");
+    const save = $("#save");
+    const viewer = window.oxnote.viewer();
+    const size = () => [$("header").offsetHeight, $("#stage").offsetHeight].join("/");
+    const before = size();
+    const iconWidth = sync.offsetWidth;
+    for (const hidden of [true, false]) {
+      $("#access").hidden = hidden;
+      const base = size();
+      if (base !== before) fail($("#access"), "resize " + before + " to " + base);
+      for (const warns of [false, true]) {
+        const summary = warns ? t.edits_paused.repeat(5) : t.sync;
+        viewer.sync_status = () => JSON.stringify({ summary, warns, lines: [] });
+        sync.click();
+        if (sync.getAttribute("aria-label") !== t.sync_label(summary)
+          || $("#sync-summary").textContent !== t.sync_label(summary)) fail(sync, "missing status");
+        if (sync.classList.contains("warn") !== warns) fail(sync, "warning");
+        if (sync.offsetWidth !== iconWidth) fail(sync, "icon width");
+        if (size() !== base) fail(sync, "status resize " + base + " to " + size());
+        delete viewer.sync_status;
+        $("#close-sync").click();
+      }
+      save.disabled = false;
+      save.querySelector("span").textContent = t.save_count(123);
+      if (size() !== base) fail(save, "resize " + base + " to " + size());
+      save.disabled = true;
+      save.querySelector("span").textContent = t.save;
+    }
+    if (!save.getAttribute("aria-label")) fail(save, "missing name");
+    for (const el of [sync, $("#touch")]) {
+      if (el.textContent || !el.getAttribute("aria-label") || el.offsetWidth !== el.offsetHeight) fail(el, "icon");
+    }
+    if (innerWidth > 672 && ($("header").offsetHeight !== $("#navigation").offsetHeight + 5
+      || $("#identity").clientWidth < 80)) fail($("#identity"), "crowded header " + before);
+    scan("header");
+    const badge = $("#access").getBoundingClientRect();
+    for (const button of $(".commands").children) {
+      const rect = button.getBoundingClientRect();
+      if (rect.left < badge.right && rect.right > badge.left && rect.top < badge.bottom && rect.bottom > badge.top)
+        fail(button, "under access");
+    }
+    for (const side of ["left", "right", "top"]) {
+      document.documentElement.dataset.dock = side;
+      scan("#dock");
+    }
+    if ($("#pane").hidden) $("#navigation").click();
+    scan("#pane");
+    const tree = $("#tree");
+    tree.style.flex = "0 0 2.5rem";
+    tree.scrollTop = tree.scrollHeight;
+    tree.onscroll();
+    scan("#here > div");
+    if (getComputedStyle($("#here > div")).userSelect !== "none") fail(tree, "selectable sticky row");
+    tree.style.flex = "";
+    tree.scrollTop = 0;
+    tree.onscroll();
+    for (const target of [".page", ".section", "#notebook", "#dock", "header", "#stage", "#filter"]) {
+      const el = $(target);
+      const tab = el.getAttribute("tabindex");
+      el.tabIndex = -1;
+      el.focus({ preventScroll: true });
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+      scan("#menu");
+      const label = el.querySelector(".label");
+      if (label && !$("#menu .name")?.textContent.includes(label.textContent)) fail(el, "full name missing");
+      if (target === "#notebook") {
+        const name = label.textContent;
+        label.textContent = "";
+        renewMenu();
+        const unnamed = $("#menu");
+        renewMenu();
+        if ($("#menu") !== unnamed) fail(el, "empty name rebuilt menu");
+        label.textContent = name;
+      }
+      closeMenu();
+      if (tab === null) el.removeAttribute("tabindex");
+      else el.setAttribute("tabindex", tab);
+    }
+    $("#filter").value = "z".repeat(80);
+    $("#filter").dispatchEvent(new Event("input", { bubbles: true }));
+    scan("#none");
+    $("#clear-filter").click();
+    $("#sync-button").click();
+    scan("#sync");
+    $("#close-sync").click();
+    notice(() => t.crashed, { problem: true, about: "layout", action: { label: () => t.load_again } });
+    scan("#notices");
+    solved("layout");
+    $("#settings-button").click();
+    for (const button of $("#categories").children) {
+      button.click();
+      scan("#settings");
+    }
+    $("#setting-search").value = "theme";
+    $("#setting-search").dispatchEvent(new Event("input", { bubbles: true }));
+    scan("#settings");
+    $("#setting-search").value = "z".repeat(80);
+    $("#setting-search").dispatchEvent(new Event("input", { bubbles: true }));
+    scan("#settings");
+    $("#close-settings").click();
+    const answer = ask(() => t.lose_title, () => t.lose_since_opened({ name: "x".repeat(80), why: t.no_folder }),
+      () => t.lose_edits, { cancel: () => t.stay, other: () => t.save_and_open });
+    await Promise.resolve();
+    scan("#ask");
+    $("#ask button").click();
+    await answer;
+  }
+  return [...errors];
+}
+
 const cases = {
+  async "labels fit and stay clear of other controls"(page, { open, notebook }) {
+    const widths = [360, 390, 768, 961, 1024, 1200, 1440, 1920];
+    const failures = [];
+    // Include non-interactive text in hit testing and skip the fade after dismissing a notice.
+    await page.addStyleTag({
+      content: "#hint, #busy, #settings .field kbd { pointer-events: auto } .leaving { display: none }",
+    });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.evaluate(() => document.fonts.ready);
+    for (const empty of [true, false]) {
+      if (!empty) {
+        await open(page, notebook);
+        await page.evaluate(async (rows) => {
+          const { outline, foldAll, markPage } = await import("./tree.js");
+          const name = "Long".repeat(32);
+          rows[2].label = name;
+          outline(rows, markPage, { name });
+          foldAll(false);
+          markPage(0);
+          window.oxnote.setTool("pen");
+        }, rows);
+      }
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 800 });
+        const errors = await page.evaluate(checkLayout, empty);
+        failures.push(...errors.map((e) => width + " " + e));
+      }
+    }
+    const session = await page.context().newCDPSession(page);
+    await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    assert.ok(await page.evaluate(() => matchMedia("(pointer: coarse)").matches));
+    for (const width of [360, 390, 961, 1200]) {
+      await page.setViewportSize({ width, height: 800 });
+      const errors = await page.evaluate(checkLayout, false);
+      failures.push(...errors.map((e) => "touch " + width + " " + e));
+    }
+    assert.deepEqual(failures, []);
+  },
+
   async "the language is the browser's, with regional forms and English for others"(page) {
     for (const [languages, expected, title] of [
       [["de-AT", "en"], "de", "Rückgängig"],
@@ -52,7 +278,7 @@ const cases = {
       undo: document.querySelector("#undo").dataset.hint,
       pen: document.querySelector("#t-pen").getAttribute("aria-label"),
       find: document.querySelector("#filter").placeholder,
-      sync: document.querySelector("#sync-button span").textContent,
+      sync: document.querySelector("#sync-button").getAttribute("aria-label"),
       summary: document.querySelector("#sync-summary").textContent,
       access: document.querySelector("#access").textContent,
       notice: document.querySelector("#notices .notice span").textContent,

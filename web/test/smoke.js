@@ -1283,7 +1283,7 @@ server.listen(0, async () => {
     });
     const syncOpened = await syncPage.textContent("#status");
     check(/^\d+ pages?, /.test(syncOpened), `a notebook with sync problems opens: ${syncOpened}`);
-    const syncLabel = await syncPage.textContent("#sync-button");
+    const syncLabel = await syncPage.getAttribute("#sync-button", "aria-label");
     check(syncLabel === "Sync: 3 sync problems", `the Sync button shows the summary: ${syncLabel}`);
     check(await syncPage.isHidden("#sync"), "the sync panel starts closed");
     await syncPage.click("#sync-button");
@@ -1307,7 +1307,7 @@ server.listen(0, async () => {
       extra: [{ path: `log/${me}/00000000.jsonl`, bytes: [123], fail: "not downloaded yet" }],
     });
     const refusal = "this device's log cannot be read right now, edits are paused until it can";
-    const pausedLabel = await pausedPage.textContent("#sync-button");
+    const pausedLabel = await pausedPage.getAttribute("#sync-button", "aria-label");
     check(pausedLabel === "Sync: 2 sync problems", `paused edits are a sync problem: ${pausedLabel}`);
     // the panel narrows the canvas: open it first, then close it, so the refusal is what opens it again
     await pausedPage.click("#sync-button");
@@ -1950,7 +1950,7 @@ server.listen(0, async () => {
       });
     const taken = () => touch.evaluate(() => window.__calls.splice(0));
     const shot = () => touch.locator("#canvas").screenshot({ style: PAGE_ONLY });
-    check((await touch.textContent("#touch")) === "Touch: draw", "without a pen, touch draws");
+    check((await touch.getAttribute("#touch", "aria-label")) === "Touch: draw", "without a pen, touch draws");
     await drag(tx - 100, ty - 80, 120, 30);
     let got = await taken();
     check(
@@ -1962,7 +1962,7 @@ server.listen(0, async () => {
     await pen("mouseReleased", tx + 20, ty, false);
     got = await taken();
     check(got.length === 2 && got[0][1] === PEN, `the pen draws: ${JSON.stringify(got)}`);
-    check((await touch.textContent("#touch")) === "Touch: pan", "after a pen, touch pans");
+    check((await touch.getAttribute("#touch", "aria-label")) === "Touch: pan", "after a pen, touch pans");
     const stored = () => touch.evaluate(() => JSON.parse(localStorage.getItem("oxnote-settings")));
     const remembered = await stored();
     check(

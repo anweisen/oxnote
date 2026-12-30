@@ -123,7 +123,7 @@ impl SyncButton {
     let (label, warns) = match status {
       None => (msg::read_only(lang), false),
       Some(s) if s.problems() > 0 => (msg::sync_alert(lang), true),
-      Some(s) if s.conflict_count > s.merged_count => (msg::sync_lost_edits(lang), true),
+      Some(s) if s.lost_edits() > 0 => (msg::sync_lost_edits(lang), true),
       Some(_) => (msg::sync(lang), false),
     };
     Self {

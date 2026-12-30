@@ -300,7 +300,7 @@ pub fn sync_summary(lang: Lang, s: &SyncStatus) -> String {
     0 => msg::sync_ok(lang, s.devices.len() as u64),
     n => msg::sync_problems(lang, n as u64),
   };
-  let lost = s.conflict_count.saturating_sub(s.merged_count);
+  let lost = s.lost_edits();
   if lost > 0 {
     status = msg::sync_lost(
       lang,

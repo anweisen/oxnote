@@ -1172,7 +1172,7 @@ impl Viewer {
     }
   }
 
-  /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,
+  /// The sync status of a notebook folder as JSON `{summary, problems, warns, lines: [{level, text}]}` (`level`: `ok`,
   /// `info`, `problem`) in the language of the tag `lang`; `None` for OneNote files.
   pub fn sync_status(&self, lang: &str) -> Option<String> {
     let opened = self.opened.as_ref()?;

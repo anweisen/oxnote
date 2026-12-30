@@ -27,14 +27,15 @@ export const menuOpen = () => !!menu;
 
 // items: {label, icon, key, run, off, why, reason, danger, on} (`on`: chosen or not, for choices), "-", or
 // {icons: [...]}; (x, y) in the window. `onClose` when it is gone, before the command runs
-export function openMenu(items, { x, y, label, keyboard = false, onClose, renew: nextRenew }) {
+export function openMenu(items, { x, y, label, name, keyboard = false, onClose, renew: nextRenew }) {
   // two lines never meet, nor does one start or end the menu
   const kept = items.filter(Boolean)
     .filter((it, i, all) => it !== "-" || (i && all[i - 1] !== "-" && i < all.length - 1));
   if (renewing) {
     renewing = false;
     // looks as it did: only the commands are new
-    if (JSON.stringify(kept) === JSON.stringify(shown)) {
+    const sameName = (menu.querySelector(".name")?.textContent ?? "") === (name ?? "");
+    if (sameName && JSON.stringify(kept) === JSON.stringify(shown)) {
       const all = kept.flatMap((it) => it.icons ?? (it === "-" ? [] : it));
       menu.querySelectorAll("button").forEach((el, i) => (el.it = all[i]));
       [shown, closed, renew] = [kept, onClose, nextRenew ?? renew];
@@ -56,6 +57,7 @@ export function openMenu(items, { x, y, label, keyboard = false, onClose, renew:
   menu.tabIndex = -1;
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", label);
+  if (name) menu.append(Object.assign(document.createElement("div"), { className: "name", textContent: name }));
   for (const it of kept) {
     if (it === "-") menu.append(document.createElement("hr"));
     else if (it.icons) {

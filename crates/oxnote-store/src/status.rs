@@ -131,6 +131,11 @@ impl SyncStatus {
     self.missing_assets.len() + unreadable + per_device + usize::from(!self.writable)
   }
 
+  /// Edits that another device's change replaced or deleted. No problem of the folder, so not in [`Self::problems`].
+  pub fn lost_edits(&self) -> u64 {
+    self.conflict_count.saturating_sub(self.merged_count)
+  }
+
   /// What is wrong with `oxnote.json`, if that pauses edits.
   fn header_problem(&self) -> Option<&str> {
     let header = self.unreadable.iter().find(|u| !self.writable && u.path == HEADER);
@@ -146,7 +151,7 @@ impl SyncStatus {
       1 => "1 sync problem".to_string(),
       n => format!("{n} sync problems"),
     };
-    match self.conflict_count.saturating_sub(self.merged_count) {
+    match self.lost_edits() {
       0 => {}
       1 => out.push_str(", 1 conflict with lost edits"),
       n => out.push_str(&format!(", {n} conflicts with lost edits")),
