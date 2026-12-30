@@ -3782,7 +3782,7 @@ fn pseudo_language_reaches_the_window() {
   let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_TEST_LANGUAGE", "pseudo")]);
   let shown = state(&mut c);
   assert!(shown["status"].as_str().unwrap().starts_with('['));
-  assert!(shown["title_bar"].as_str().unwrap().contains("label: \"["));
+  assert!(shown["title_bar"].as_str().unwrap().contains("tooltip: \"["));
   for part in ["title_bar", "tree_pane", "dock"] {
     assert!(shown[part].as_str().unwrap().contains("lang: Pseudo"));
   }

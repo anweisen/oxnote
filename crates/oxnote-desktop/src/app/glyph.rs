@@ -219,7 +219,8 @@ impl Glyphs {
     if let Some(v) = self.reduced_motion_override {
       return v;
     }
-    crate::pen::reduced_motion() || self.gpui_reduce_motion
+    // not in unit tests: a Windows server has its animations off
+    !cfg!(test) && crate::pen::reduced_motion() || self.gpui_reduce_motion
   }
 
   /// Starts or interrupts a sync state transition. Never starts while reduced motion is on or a stroke is active.
