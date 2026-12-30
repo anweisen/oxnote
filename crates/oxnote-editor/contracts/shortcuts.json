@@ -48,7 +48,7 @@
     { "name": "a tool key in a side panel", "place": "panel", "held": [], "key": "p", "desktop": "Pen", "web": "Pen" },
     { "name": "Delete in a side panel", "place": "panel", "held": [], "key": "Delete", "desktop": null, "web": null },
     { "name": "Backspace in a side panel", "place": "panel", "held": [], "key": "Backspace", "desktop": null, "web": null },
-    { "name": "the context menu key", "place": "page", "held": [], "key": "ContextMenu", "desktop": null, "web": "ContextMenu" },
-    { "name": "Shift+F10", "place": "page", "held": ["shift"], "key": "F10", "desktop": null, "web": "ContextMenu" }
+    { "name": "the context menu key", "place": "page", "held": [], "key": "ContextMenu", "desktop": "ContextMenu", "web": "ContextMenu" },
+    { "name": "Shift+F10", "place": "page", "held": ["shift"], "key": "F10", "desktop": "ContextMenu", "web": "ContextMenu" }
   ]
 }
