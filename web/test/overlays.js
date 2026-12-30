@@ -2069,8 +2069,8 @@ const cases = {
       const original = v.sync_status.bind(v);
       const key = "oxnote-seen-conflicts/" + v.notebook_id();
       const seen = (hex) => JSON.stringify({ ids: [hex.repeat(32)] });
-      // Mark an asset unavailable so pruning keeps stored IDs across tabs while the notebook is incomplete.
-      v.asset_unavailable("assets/test-offline", "offline");
+      // Pause the store so problems() > 0 and pruning keeps stored IDs across tabs while incomplete.
+      v.pause("offline");
       v.presented_conflicts = () => seen("a");
       v.sync_status = (...args) => JSON.stringify({
         ...JSON.parse(original(...args)), state: "lost_edits", can_mark_seen: true,
