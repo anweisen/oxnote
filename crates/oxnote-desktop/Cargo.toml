@@ -42,6 +42,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8
 
 [dev-dependencies]
 oxnote-ink.workspace = true
+tempfile = "3.27.0"
 
 [build-dependencies]
 embed-resource = "3"

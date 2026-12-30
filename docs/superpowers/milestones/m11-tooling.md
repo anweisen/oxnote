@@ -67,6 +67,8 @@ Expected: one entry point (`cargo xtask ci`, plain Rust, no new dependency) that
   commit-msg checks the Conventional Commits subject; CI stays the authority.
 
 Verify: each check fails on a planted violation in a test and passes on `main`.
+- (2026-12-30) `cargo xtask ci` gives the tests a temp folder of their own and fails when something is left in it: the
+  automation server tests never removed their 13 folders per run, one CLI test left its lock folder.
 
 ### M11-4 Golden tests that cannot pass by accident
 

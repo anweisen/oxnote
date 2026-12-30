@@ -271,3 +271,14 @@ fn checks_the_checkout_it_is_run_in() {
   assert!(!run.unwrap().success());
   std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn folders_left_by_tests_are_named() {
+  let dir = scratch("left");
+  assert!(xtask::left_behind(&dir).is_empty());
+  std::fs::create_dir(dir.join("b")).unwrap();
+  std::fs::write(dir.join("a"), "").unwrap();
+  assert_eq!(xtask::left_behind(&dir), ["a", "b"]);
+  std::fs::remove_dir_all(&dir).unwrap();
+  assert_eq!(xtask::left_behind(&dir).len(), 1);
+}

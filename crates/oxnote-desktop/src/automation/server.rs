@@ -326,10 +326,12 @@ mod tests {
     pid: u32,
   }
 
-  fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxnote-automation-{name}-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+  /// Deleted when dropped.
+  fn temp_dir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+      .prefix(&format!("oxnote-automation-{name}-"))
+      .tempdir()
+      .unwrap()
   }
 
   fn read_info(path: &Path) -> Info {
@@ -402,7 +404,7 @@ mod tests {
   #[test]
   fn binds_loopback_only() {
     let dir = temp_dir("bind");
-    let (server, _rx) = Server::start(&dir.join("info.json")).unwrap();
+    let (server, _rx) = Server::start(&dir.path().join("info.json")).unwrap();
     assert!(server.local_addr().ip().is_loopback());
     assert_eq!(server.local_addr().ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(server.local_addr().port(), 0);
@@ -411,7 +413,7 @@ mod tests {
   #[test]
   fn info_file_has_port_token_pid_and_is_new() {
     let dir = temp_dir("info");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (server, _rx) = Server::start(&path).unwrap();
     let info = read_info(&path);
     assert_eq!(info.port, server.local_addr().port());
@@ -429,7 +431,7 @@ mod tests {
   fn info_file_mode_0600() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("mode");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, _rx) = Server::start(&path).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
@@ -438,7 +440,7 @@ mod tests {
   #[test]
   fn info_file_removed_on_drop() {
     let dir = temp_dir("drop");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (server, _rx) = Server::start(&path).unwrap();
     assert!(path.exists());
     drop(server);
@@ -448,7 +450,7 @@ mod tests {
   #[test]
   fn stats_through_the_socket() {
     let dir = temp_dir("stats");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start(&path).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -466,7 +468,7 @@ mod tests {
   #[test]
   fn wrong_token_unauthorized() {
     let dir = temp_dir("wrong");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start(&path).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -490,7 +492,7 @@ mod tests {
   #[test]
   fn three_failures_stop_accepting() {
     let dir = temp_dir("three");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start(&path).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -516,7 +518,7 @@ mod tests {
   #[test]
   fn idle_after_auth_keeps_the_session() {
     let dir = temp_dir("idle");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let limits = quick_limits();
     let idle = limits.auth_timeout * 2;
     let (_server, rx) = Server::start_with(&path, limits).unwrap();
@@ -534,7 +536,7 @@ mod tests {
   #[test]
   fn auth_deadline_covers_the_whole_line() {
     let dir = temp_dir("trickle");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -566,7 +568,7 @@ mod tests {
   #[test]
   fn silent_client_times_out_unauthorized() {
     let dir = temp_dir("silent");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -580,7 +582,7 @@ mod tests {
   #[test]
   fn first_line_over_4_kib_is_unauthorized() {
     let dir = temp_dir("long-auth");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start(&path).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -598,7 +600,7 @@ mod tests {
   #[test]
   fn request_line_over_the_cap_is_an_error_and_closes() {
     let dir = temp_dir("long-request");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
@@ -620,7 +622,7 @@ mod tests {
   #[test]
   fn a_trickling_refused_client_does_not_hold_the_listener() {
     let dir = temp_dir("drain");
-    let path = dir.join("info.json");
+    let path = dir.path().join("info.json");
     let (_server, rx) = Server::start(&path).unwrap();
     stub_executor(rx);
     let info = read_info(&path);

@@ -10,7 +10,7 @@ pub mod spell;
 pub mod text;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One problem in one file. `line` is 1-based; 0 means the file path itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,4 +24,17 @@ impl fmt::Display for Finding {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{}:{}: {}", self.path.display(), self.line, self.what)
   }
+}
+
+/// The names of what is in `dir`, sorted; a folder that cannot be read counts as one.
+pub fn left_behind(dir: &Path) -> Vec<String> {
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return vec![dir.display().to_string()];
+  };
+  let mut names: Vec<_> = entries
+    .flatten()
+    .map(|e| e.file_name().to_string_lossy().into_owned())
+    .collect();
+  names.sort();
+  names
 }

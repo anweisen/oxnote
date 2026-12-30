@@ -95,7 +95,7 @@ Rust 1.95 or newer (edition 2024).
 ```sh
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
-cargo xtask ci                               # fmt, icons, clippy, tests, text, i18n, private names, layers, spelling
+cargo xtask ci                               # fmt, icons, clippy, tests (which may leave nothing in the temp folder), text, i18n, private names, layers, spelling
 cargo xtask coverage                         # separate: line coverage (needs cargo-llvm-cov)
 cargo xtask text                             # tracked text files: no em dash, BOM, CR or non-localized curly quotes
 cargo xtask i18n                             # shell text allowances and unused English keys

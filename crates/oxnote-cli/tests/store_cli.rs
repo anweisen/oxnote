@@ -491,7 +491,9 @@ fn writer_lock_without_cache_location_matches_desktop() {
   assert!(String::from_utf8_lossy(&out.stderr).contains("is writing this notebook"));
   drop(lock);
   ok(cmd.output().unwrap());
-  std::fs::remove_file(dir.join(format!("{device}.lock"))).unwrap();
+  std::fs::remove_dir_all(&dir).unwrap();
+  // the parent is shared by all notebooks: it goes only when this was the last one
+  let _ = std::fs::remove_dir(dir.parent().unwrap());
   std::fs::remove_dir_all(home).unwrap();
 }
 

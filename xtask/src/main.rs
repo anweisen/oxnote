@@ -84,8 +84,14 @@ fn run_all(label: &str, root: &Path, checks: &[(&str, Check)]) -> bool {
 }
 
 fn cargo(root: &Path, args: &[&str]) -> bool {
+  cargo_with(root, args, &[])
+}
+
+fn cargo_with(root: &Path, args: &[&str], env: &[(&str, &Path)]) -> bool {
   let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-  match Command::new(&cargo).args(args).current_dir(root).status() {
+  let mut command = Command::new(&cargo);
+  command.args(args).current_dir(root).envs(env.iter().copied());
+  match command.status() {
     Ok(status) => status.success(),
     Err(e) => {
       eprintln!("cannot run {cargo}: {e}");
@@ -113,8 +119,21 @@ fn clippy(root: &Path) -> bool {
   )
 }
 
+/// All tests, with a temp folder of their own that must be empty afterwards: forgotten folders add up to gigabytes.
 fn test(root: &Path) -> bool {
-  cargo(root, &["test", "--workspace", "--locked"])
+  let temp = std::env::temp_dir().join(format!("oxnote-ci-{}", std::process::id()));
+  if let Err(e) = std::fs::create_dir_all(&temp) {
+    eprintln!("cannot create {}: {e}", temp.display());
+    return false;
+  }
+  let env = ["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp.as_path()));
+  let passed = cargo_with(root, &["test", "--workspace", "--locked"], &env);
+  let left = xtask::left_behind(&temp);
+  let _ = std::fs::remove_dir_all(&temp);
+  if passed && !left.is_empty() {
+    println!("tests left these in the temp folder: {}", left.join(", "));
+  }
+  passed && left.is_empty()
 }
 
 fn report(name: &str, findings: &[Finding]) -> bool {
