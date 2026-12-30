@@ -800,11 +800,11 @@ const cases = {
       window.__late("pointerdown", 1);
     });
     await page.waitForSelector("#menu");
+    // in one go: the page takes such a click for a second, a step of its own can come later than that
     await page.evaluate(() => {
       window.__late("pointerup", 0);
-      return new Promise((done) => setTimeout(done, 400));
+      return new Promise((done) => setTimeout(() => done(void window.__late("click", 0)), 400));
     });
-    await page.evaluate(() => window.__late("click", 0));
     assert.equal(await current(), before);
     assert.equal(await page.locator("#menu").count(), 1, "and the menu stays");
     // the next tap is one again

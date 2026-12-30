@@ -184,20 +184,20 @@ Order: the pen (with M18-13), then touch, mouse and keys, then the rest of the l
 Verify: undoing the rule of M18-13 on one host turns the check red; adding a capability without an answer from every host
 does not build.
 
-### M11-9 Four browser cases failed once on a busy machine
+### M11-9 Browser cases that failed once on a busy machine
 
-Status: open (2026-12-30). Each passed in every other run, three of them beside other parts.
+Status: open (2026-12-30). Each passed in every other run, most beside other parts.
 
 - `tabs`: after a tab took over a notebook whose log could not be read for a while, the sync status still named a problem
   after 10 seconds ("without a problem", one of the three cases with that text).
-- `overlays`: "the click of a long touch does not open the row, however late it comes". The row was opened. Either the test
-  found the menu of the button before it, or a late click does get through.
 - `canvas`: "the notebook still open was saved". After a folder that did not open, Save was still enabled. The test may read
   the first message in the status row too early, or the open notebook was not saved.
 - `tabs`: "Open again" on a folder with another notebook (`newerFormat`) never showed the number of pages. The case alone
   passed 220 times after that, up to 20 at a time. A status that does not come now fails with what the page shows.
 
-Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test).
+Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test). "The click of a long touch does not open the row": the page takes such a click for a second after the release,
+the test sent it in a step of its own that came later than that. "The browser's own menu never opens": the test closed each
+menu 80 ms after the click, which can be before it opens.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 
