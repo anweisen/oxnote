@@ -458,6 +458,7 @@ struct Viewer {
   sync_label: chrome::SyncButton,
   sync_open: bool,
   seen_conflicts: oxnote_store::SeenConflicts,
+  presented: oxnote_store::SeenConflicts,
   glyphs: glyph::Glyphs,
   card: card::CardState,
   touch_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -708,6 +709,7 @@ impl Viewer {
       .map(|s| oxnote_store::local::load_seen_conflicts(s.notebook_id()))
       .unwrap_or_default();
     self.card.close();
+    self.presented = Default::default();
     self.glyphs.cancel_for_stroke();
     self.doc = Some(Doc {
       tree: Tree::new(&index),
@@ -1632,10 +1634,14 @@ impl Viewer {
   /// The header has little room for the status line, so paused edits also open the sync panel, which says why.
   fn show_paused(&mut self) {
     self.refused = true;
+    let opening = !self.sync_open;
     self.sync_open = true;
     self.dismiss_settings();
     self.redraw = true;
     self.update_sync();
+    if opening {
+      self.present_losses();
+    }
   }
 
   /// A page that only puts strokes at their places is not needed any more: another one with all of them follows.
@@ -2902,15 +2908,23 @@ impl Viewer {
   }
 
   fn mark_conflicts_seen(&mut self, cx: &mut Context<Self>) {
-    let Some(status) = &self.sync else { return };
-    if !self.seen_conflicts.mark_seen(status) {
+    if !self.seen_conflicts.join(&self.presented) {
       return;
     }
     if let Some(nb) = self.doc.as_ref().and_then(|d| d.editor.store()).map(Store::notebook_id) {
       let _ = oxnote_store::local::save_seen_conflicts(nb, &self.seen_conflicts);
     }
     self.update_sync();
+    self.present_losses();
     cx.notify();
+  }
+
+  fn present_losses(&mut self) {
+    self.presented = self
+      .sync
+      .as_ref()
+      .map(oxnote_store::SeenConflicts::presented)
+      .unwrap_or_default();
   }
 
   fn retry_sync_now(&mut self, cx: &mut Context<Self>) {
@@ -2961,6 +2975,7 @@ impl Viewer {
       if this.sync_open {
         this.dismiss_settings();
         this.update_sync();
+        this.present_losses();
       }
       this.redraw = true;
       cx.notify();
@@ -5259,6 +5274,7 @@ pub fn run(mut opts: Options) {
               sync_label: chrome::SyncButton::of(lang, None, &oxnote_store::SeenConflicts::default()),
               sync_open: false,
               seen_conflicts: oxnote_store::SeenConflicts::default(),
+              presented: Default::default(),
               glyphs: glyph::Glyphs::default(),
               card: card::CardState::default(),
               touch_button: Rc::default(),

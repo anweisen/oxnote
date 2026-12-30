@@ -1208,11 +1208,19 @@ impl Viewer {
     self.seen_conflicts = oxnote_store::SeenConflicts::parse_json(json);
   }
 
-  /// Marks every currently active lost conflict as seen and returns the updated JSON to persist.
-  pub fn mark_conflicts_seen(&mut self) -> String {
-    if let Some(status) = self.opened.as_ref().and_then(|o| o.sync_status()) {
-      self.seen_conflicts.mark_seen(&status);
-    }
+  pub fn presented_conflicts(&self) -> String {
+    self
+      .opened
+      .as_ref()
+      .and_then(|o| o.sync_status())
+      .map(|s| oxnote_store::SeenConflicts::presented(&s).to_json())
+      .unwrap_or_default()
+  }
+
+  pub fn mark_conflicts_seen(&mut self, presented: &str) -> String {
+    self
+      .seen_conflicts
+      .join(&oxnote_store::SeenConflicts::parse_json(presented));
     self.seen_conflicts.to_json()
   }
 

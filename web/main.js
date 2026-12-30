@@ -588,10 +588,16 @@ function loadSeenConflicts() {
   viewer.set_seen_conflicts(JSON.stringify(list));
 }
 
-function markConflictsSeen() {
+function presentedConflicts() {
   const nb = viewer?.notebook_id();
-  if (!nb) return;
-  const json = viewer.mark_conflicts_seen();
+  const ids = nb && viewer.presented_conflicts();
+  return () => {
+    if (nb && nb === viewer?.notebook_id()) markConflictsSeen(nb, ids);
+  };
+}
+
+function markConflictsSeen(nb, ids) {
+  const json = viewer.mark_conflicts_seen(ids);
   try {
     const map = readSeenMap();
     map[nb] = JSON.parse(json);
@@ -623,7 +629,12 @@ function renderSyncActions(s) {
     b.className = "plain";
     b.dataset.syncAction = "mark_seen";
     b.textContent = t.sync_mark_seen;
-    b.onclick = markConflictsSeen;
+    panelSeen ??= presentedConflicts();
+    const mark = panelSeen;
+    b.onclick = () => {
+      panelSeen = null;
+      mark();
+    };
     buttons.push(b);
   }
   if (s.state === "paused" || s.state === "on_device") {
@@ -669,8 +680,8 @@ function updateSync(animate = true) {
   if (changed) $("status").textContent = s.tooltip;
   if (menuAnchor() === button) renewMenu();
   $("sync-summary").textContent = s.summary;
-  renderSyncActions(s);
   if ($("sync").hidden) return;
+  renderSyncActions(s);
   $("sync-lines").replaceChildren(
     ...s.lines.map((line) => {
       const el = document.createElement("div");
@@ -681,7 +692,9 @@ function updateSync(animate = true) {
   );
 }
 
+let panelSeen = null;
 function showSync(open, focusClose = false) {
+  panelSeen = null;
   $("sync-button").setAttribute("aria-expanded", open);
   $("sync").hidden = !open;
   if (open) panelOpened();
@@ -692,17 +705,18 @@ function showSync(open, focusClose = false) {
 
 function openSyncCard({ keyboard = false } = {}) {
   const button = $("sync-button");
-  const json = viewer?.sync_status(lang());
-  if (!json) return;
+  if (!lastSync) return;
+  let mark;
   const build = () => {
     const cur = viewer?.sync_status(lang());
     if (!cur) return closeMenu();
     const s = JSON.parse(cur);
+    if (s.can_mark_seen) mark ??= presentedConflicts();
     const items = s.actions.map((a) => ({
       label: a.label,
       icon: a.icon,
       run: () => {
-        if (a.id === "mark_seen") markConflictsSeen();
+        if (a.id === "mark_seen") mark();
         else if (a.id === "retry") retrySyncNow();
         else if (a.id === "show_details") showSync(true, true);
       },
@@ -1450,6 +1464,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   }
   controls();
   lastSyncState = null;
+  panelSeen = null;
+  closeMenu();
   loadSeenConflicts();
   updateSync(false);
   afterEdit();

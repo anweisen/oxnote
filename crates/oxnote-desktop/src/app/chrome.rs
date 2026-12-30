@@ -1054,7 +1054,7 @@ mod tests {
     status.lost_ids = vec![cid];
     assert_eq!(state(&status, &empty), SyncState::LostEdits);
     let mut seen = SeenConflicts::default();
-    seen.mark_seen(&status);
+    seen.join(&oxnote_store::SeenConflicts::presented(&status));
     assert_eq!(state(&status, &seen), SyncState::InSync);
     status.writable = false;
     assert_eq!(state(&status, &seen), SyncState::Paused);

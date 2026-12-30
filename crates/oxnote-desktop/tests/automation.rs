@@ -8532,6 +8532,30 @@ fn sync_icon_card_mark_seen_and_touch_switch_menu() {
   assert!(s1["card_items"]["mark_seen"].is_array());
   assert!(s1["card_items"]["show_details"].is_array());
 
+  // Another overwrite with the same count arrives while the card is open.
+  let mut a = Store::open(FsStorage::new(&notebook), dev_a).unwrap();
+  let mut b = Store::open(FsStorage::new(&notebook), dev_b).unwrap();
+  for (store, title) in [(&mut a, "New A"), (&mut b, "New B")] {
+    store
+      .apply(
+        vec![Op::UpdatePage {
+          id: page_id,
+          title: Some(title.into()),
+          level: None,
+          section: None,
+          pos: None,
+          modified_ms: Some(20),
+        }],
+        20,
+      )
+      .unwrap();
+  }
+  until_state(&mut c, "page", json!("New B"));
+  shell_click(&mut c, &s1["card_items"]["mark_seen"]);
+  assert_eq!(state(&mut c)["sync_state"], "lost_edits");
+  shell_click(&mut c, &s0["sync_button"]);
+  let s1 = state(&mut c);
+
   // Click Mark as seen -> transitions to in_sync, keeps 32x32 size, and settles with zero animations
   shell_click(&mut c, &s1["card_items"]["mark_seen"]);
   let s2 = state(&mut c);

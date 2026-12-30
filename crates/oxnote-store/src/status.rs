@@ -131,10 +131,14 @@ impl SeenConflicts {
     self.0.insert(id)
   }
 
-  /// Marks every currently active lost conflict in `status` as seen. Returns whether anything new was added.
-  pub fn mark_seen(&mut self, status: &SyncStatus) -> bool {
+  /// Freeze the scope of a bulk acknowledgement when the user opens the card or panel.
+  pub fn presented(status: &SyncStatus) -> Self {
+    Self(status.lost_ids.iter().copied().collect())
+  }
+
+  pub fn join(&mut self, presented: &Self) -> bool {
     let before = self.0.len();
-    self.0.extend(status.lost_ids.iter().copied());
+    self.0.extend(presented.0.iter().copied());
     self.0.len() > before
   }
 
@@ -1023,8 +1027,8 @@ mod tests {
     status.lost_ids = vec![id_a];
     let mut seen = SeenConflicts::default();
     assert!(status.has_unseen_lost(&seen));
-    assert!(seen.mark_seen(&status));
-    assert!(!seen.mark_seen(&status));
+    assert!(seen.join(&SeenConflicts::presented(&status)));
+    assert!(!seen.join(&SeenConflicts::presented(&status)));
     assert!(!status.has_unseen_lost(&seen));
 
     // Round-trip through JSON
@@ -1037,7 +1041,7 @@ mod tests {
 
     // Seen {A, B}, then A withdrawn leaving {B}: stays seen
     let mut seen = seen;
-    seen.mark_seen(&status);
+    seen.join(&SeenConflicts::presented(&status));
     assert!(!status.has_unseen_lost(&seen));
   }
 }

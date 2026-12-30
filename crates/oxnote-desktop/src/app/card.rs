@@ -211,6 +211,7 @@ impl Viewer {
     } else {
       self.dismiss_settings();
       self.update_sync();
+      self.present_losses();
       self.card.open(CardKind::Sync);
     }
     cx.notify();
