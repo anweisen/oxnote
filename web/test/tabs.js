@@ -1933,6 +1933,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       }, device);
       check(/^saving failed/.test(await pressSave(page)), `the log cannot be read: ${await text(page)}`);
       await page.evaluate(() => window.__mend());
+      // one that tried again on its own before that still fails
+      await saves(page);
       const said = await pressSave(page);
       check(/^saving failed: .*format/.test(said), `the next save knows the format: ${said}`);
       await page.waitForTimeout(1500);
