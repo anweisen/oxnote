@@ -4642,8 +4642,10 @@ impl Render for Viewer {
           KeyPlace::Settings
         } else if this.editing_text() {
           KeyPlace::TextBox
-        } else {
+        } else if canvas_focused {
           KeyPlace::Page
+        } else {
+          KeyPlace::Panel
         };
         match (k.key.as_str(), ctrl) {
           ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
@@ -4672,9 +4674,7 @@ impl Render for Viewer {
           Some(Action::Undo) => this.queue_undo(repeat, cx),
           Some(Action::Redo) => this.queue_redo(repeat, cx),
           Some(Action::Trace) => this.toggle_trace(cx),
-          Some(Action::DeleteSelection) if canvas_focused => {
-            this.queue_command(|q| q.push_delete_selection(repeat), cx)
-          }
+          Some(Action::DeleteSelection) => this.queue_command(|q| q.push_delete_selection(repeat), cx),
           Some(action) if !repeat && let Some(tool) = action.tool() => this.tool_key_down(tool, cx),
           _ => {}
         }

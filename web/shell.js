@@ -1,4 +1,5 @@
 // Everything around the canvas: the bars, the page list, the menus and what they do. `main.js` has the notebook.
+import { focusedByKey } from "./keys.js";
 import { icon } from "./icons.js";
 import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
 import { ask, askButtons, modalOpen } from "./modal.js";
@@ -466,7 +467,8 @@ export function shell(actions) {
   }
   for (const label of document.querySelectorAll("header label")) {
     label.onkeydown = (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (e.key !== "Enter" && !(e.key === " " && focusedByKey())) return;
       e.preventDefault();
       if (!e.repeat && !label.querySelector("input").disabled) label.click();
     };

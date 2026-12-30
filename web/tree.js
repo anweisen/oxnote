@@ -1,6 +1,7 @@
 // The list of groups, sections and pages: a virtualized tree with a filter, names edited in place and what is expanded
 // remembered for each notebook.
 import { maskOf } from "./icons.js";
+import { actionOf, focusedByKey, keyFocused } from "./keys.js";
 
 const $ = (id) => document.getElementById(id);
 const { t } = window.oxLang;
@@ -741,6 +742,9 @@ export function treeInput(actions) {
   };
   tree.onkeydown = (e) => {
     if (!tab || e.target.closest("input") || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+    // after a click on a page, letters and Space are for the tools
+    if (e.key.length === 1 && !focusedByKey()) return;
+    const does = { RenameEntry: "edit", DeleteEntry: "remove" }[actionOf(e, "list")];
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       if (!e.repeat) activate(tab);
@@ -748,11 +752,12 @@ export function treeInput(actions) {
       e.preventDefault();
       e.stopPropagation();
       tab?.el.focus({ preventScroll: true });
-    } else if (e.key === "F2" || e.key === "Delete") {
+    } else if (does) {
       e.preventDefault();
-      if (!e.repeat) act[e.key === "F2" ? "edit" : "remove"](tab);
+      if (!e.repeat) act[does](tab);
     } else if (/^(Arrow.*|Home|End|.)$/u.test(e.key)) {
       e.preventDefault();
+      if (e.key.length > 1) keyFocused();
       if (tab.size && !query && e.key === (tab.folded ? "ArrowRight" : "ArrowLeft")) return toggle(tab);
       const to = target(e.key);
       if (!to) return;

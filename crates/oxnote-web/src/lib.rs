@@ -9,6 +9,7 @@ pub mod pen;
 pub mod said;
 pub mod scroll;
 pub mod settings;
+pub mod shortcuts;
 pub mod tiles;
 #[cfg(target_arch = "wasm32")]
 mod viewer;

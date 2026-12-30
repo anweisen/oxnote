@@ -1,6 +1,7 @@
 //! Keys for an open text box, from `KeyboardEvent.key`; typed characters come through the page's text input instead.
 
 use oxnote_editor::Motion;
+use oxnote_editor::shortcuts::{Action, CTRL, Key, Place, SHIFT, TYPES, find};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKey {
@@ -19,8 +20,15 @@ pub enum TextKey {
   Italic,
 }
 
-/// What `key` does in an open text box (`ctrl`: Ctrl or Cmd held), as on desktop; `None` for everything else.
-pub fn text_key(key: &str, ctrl: bool, shift: bool) -> Option<TextKey> {
+/// What `key` does in an open text box, as on desktop; `None` for everything else. `mods` as
+/// [`oxnote_editor::shortcuts::mods`] has them.
+pub fn text_key(key: &str, mods: u8) -> Option<TextKey> {
+  match Key::named(key).and_then(|key| find(Place::TextBox, mods, key, false)) {
+    Some(Action::Bold) => return Some(TextKey::Bold),
+    Some(Action::Italic) => return Some(TextKey::Italic),
+    _ => {}
+  }
+  let (ctrl, shift) = (mods & (CTRL | TYPES) == CTRL, mods & SHIFT != 0);
   Some(match (key, ctrl) {
     ("Enter", false) => TextKey::Enter,
     ("Backspace", false) => TextKey::Backspace,
@@ -38,8 +46,6 @@ pub fn text_key(key: &str, ctrl: bool, shift: bool) -> Option<TextKey> {
       extend: shift,
     },
     ("Escape", _) => TextKey::Blur,
-    ("b" | "B", true) => TextKey::Bold,
-    ("i" | "I", true) => TextKey::Italic,
     _ => return None,
   })
 }
@@ -50,29 +56,23 @@ mod tests {
 
   #[test]
   fn arrows_move_and_shift_extends() {
-    assert_eq!(
-      text_key("ArrowLeft", false, true),
-      Some(TextKey::Move(Motion::Left, true))
-    );
-    assert_eq!(
-      text_key("ArrowRight", false, false),
-      Some(TextKey::Move(Motion::Right, false))
-    );
-    assert_eq!(text_key("Home", false, true), Some(TextKey::Move(Motion::Home, true)));
-    assert_eq!(text_key("End", false, false), Some(TextKey::Move(Motion::End, false)));
+    assert_eq!(text_key("ArrowLeft", SHIFT), Some(TextKey::Move(Motion::Left, true)));
+    assert_eq!(text_key("ArrowRight", 0), Some(TextKey::Move(Motion::Right, false)));
+    assert_eq!(text_key("Home", SHIFT), Some(TextKey::Move(Motion::Home, true)));
+    assert_eq!(text_key("End", 0), Some(TextKey::Move(Motion::End, false)));
   }
 
   #[test]
   fn up_down_are_vertical() {
     assert_eq!(
-      text_key("ArrowUp", false, false),
+      text_key("ArrowUp", 0),
       Some(TextKey::Vertical {
         down: false,
         extend: false
       })
     );
     assert_eq!(
-      text_key("ArrowDown", false, true),
+      text_key("ArrowDown", SHIFT),
       Some(TextKey::Vertical {
         down: true,
         extend: true
@@ -82,29 +82,30 @@ mod tests {
 
   #[test]
   fn ctrl_b_and_i_toggle_styles() {
-    assert_eq!(text_key("b", true, false), Some(TextKey::Bold));
-    assert_eq!(text_key("B", true, true), Some(TextKey::Bold));
-    assert_eq!(text_key("i", true, false), Some(TextKey::Italic));
-    assert_eq!(text_key("I", true, true), Some(TextKey::Italic));
+    assert_eq!(text_key("b", CTRL), Some(TextKey::Bold));
+    assert_eq!(text_key("B", CTRL | SHIFT), Some(TextKey::Bold));
+    assert_eq!(text_key("i", CTRL), Some(TextKey::Italic));
+    assert_eq!(text_key("I", CTRL | SHIFT), Some(TextKey::Italic));
   }
 
   #[test]
   fn plain_letters_are_not_keys() {
-    assert_eq!(text_key("a", false, false), None);
-    assert_eq!(text_key("b", false, false), None);
-    assert_eq!(text_key("z", true, false), None);
-    assert_eq!(text_key(" ", false, false), None);
+    assert_eq!(text_key("a", 0), None);
+    assert_eq!(text_key("b", 0), None);
+    assert_eq!(text_key("z", CTRL), None);
+    assert_eq!(text_key("b", CTRL | TYPES), None, "AltGr");
+    assert_eq!(text_key(" ", 0), None);
   }
 
   #[test]
   fn escape_blurs() {
-    assert_eq!(text_key("Escape", false, false), Some(TextKey::Blur));
+    assert_eq!(text_key("Escape", 0), Some(TextKey::Blur));
   }
 
   #[test]
   fn editing_keys() {
-    assert_eq!(text_key("Enter", false, false), Some(TextKey::Enter));
-    assert_eq!(text_key("Backspace", false, false), Some(TextKey::Backspace));
-    assert_eq!(text_key("Delete", false, false), Some(TextKey::Delete));
+    assert_eq!(text_key("Enter", 0), Some(TextKey::Enter));
+    assert_eq!(text_key("Backspace", 0), Some(TextKey::Backspace));
+    assert_eq!(text_key("Delete", 0), Some(TextKey::Delete));
   }
 }

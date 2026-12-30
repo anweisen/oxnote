@@ -1,6 +1,7 @@
 // The settings: a modal with categories, a search across them as the first entry of their column, and changes that
 // apply at once.
 import { icon } from "./icons.js";
+import { actionOf } from "./keys.js";
 import { modal, showModal } from "./modal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -227,7 +228,7 @@ export function settingsInput(actions) {
   });
   field.oninput = show;
   dialog.addEventListener("keydown", (e) => {
-    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || actionOf(e, "settings") !== "SearchSettings") return;
     if (e.target.closest("#menu")) return;
     if (e.target === field && field.value) return;
     if (e.target !== field && e.target.closest("input[type=text]")) return;

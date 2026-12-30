@@ -5,6 +5,7 @@ import init, { Gpu, Viewer, build_info } from "./pkg/oxnote_web.js";
 import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
+import { actionOf, focusedByKey, heldWith, keysReady } from "./keys.js";
 import { ask, modalOpen } from "./modal.js";
 import { holdNotices, notice, noticed, solved, sentence } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
@@ -704,7 +705,7 @@ shell({
   named: saveButton,
   treeFacts,
   openPage: select,
-  tool: () => chosenTool,
+  tool: () => selectedTool(),
   setTool,
   canvas: () => ({
     editable: viewer.editable(),
@@ -740,7 +741,7 @@ shell({
     afterEdit();
   },
   copy,
-  fingerPans: () => !!viewer && !inking && pointersDown.size === 0 && (chosenTool === "hand" || !viewer.touch_draws()),
+  fingerPans: () => !!viewer && !inking && pointersDown.size === 0 && (selectedTool() === "hand" || !viewer.touch_draws()),
   letGo: (id) => pointersDown.drop(id),
   closePanels: () => !$("sync").hidden && showSync(false),
   openSettings: showSettings,
@@ -1499,15 +1500,13 @@ function storeInstallation(json) {
 
 const tools = ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"];
 
-let chosenTool = "hand";
+// what the viewer last said: which tool is shown and which is selected
 let displayed;
+const selectedTool = () => tools[(viewer?.tools() ?? 0) >> 8 & 255];
+
 function setTool(tool) {
-  chosenTool = tool;
-  displayed = null;
   viewer?.set_tool(tool);
-  penRow();
-  toolCursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
-  if (viewer) showCursor();
+  displayed = null;
   afterEdit();
 }
 
@@ -1575,20 +1574,27 @@ function saveButton() {
   $("save").disabled = !folder || !(n || unsaved());
 }
 
-// the eraser while the pen erases or would, else the selected tool
+// the eraser while the pen erases or would, else the selected tool; true if another one is selected than before
 function showTool() {
   const now = viewer.tools();
-  if (now === displayed) return;
+  if (now === displayed) return false;
+  const [shown, selected, lent] = [tools[now & 255], tools[now >> 8 & 255], now >> 16];
+  const row = displayed == null || (displayed >> 8 & 255) !== (now >> 8 & 255);
+  const other = row || displayed >> 16 !== now >> 16;
   displayed = now;
-  const [shown, chosen] = [tools[now & 255], tools[now >> 8]];
   for (const tool of tools) {
     const button = $("t-" + tool);
     button.classList.toggle("on", tool === shown);
     button.setAttribute("aria-pressed", tool === shown);
   }
-  const temporary = shown === "eraser" && chosen !== shown;
+  const temporary = shown === "eraser" && selected !== shown;
   $("t-eraser").classList.toggle("temporary", temporary);
   $("t-eraser").setAttribute("aria-label", temporary ? t.temporary_eraser : t.tool_eraser);
+  if (!other) return false;
+  if (row) penRow();
+  toolCursor = lent || selected === "hand" ? "grab" : selected === "text" ? "text" : "crosshair";
+  showCursor();
+  return true;
 }
 
 function afterEdit(requestDraw = true) {
@@ -1631,47 +1637,42 @@ function awaitHold() {
   }, Math.ceil(due));
 }
 
-// shortcuts that work everywhere, also in an open text box (undo closes the box first); repeatable commands queue
-// until the next animation frame so bursts coalesce into one canvas update and one redraw
-function shortcut(e) {
-  const mod = e.ctrlKey || e.metaKey;
-  const key = e.key.toLowerCase();
-  // the letter's place: Alt makes another one of it on a Mac. AltGr types
-  if (mod && e.altKey && e.code === "KeyN" && !e.getModifierState("AltGraph")) {
-    e.preventDefault();
-    if (!e.repeat && viewer.editable()) (e.shiftKey ? newSubpage : newPage)();
-    return true;
-  }
-  if (mod && key === "z") {
-    if (e.shiftKey ? viewer.queue_redo(e.repeat) : viewer.queue_undo(e.repeat)) redrawInput();
-    e.preventDefault();
-    return true;
-  }
-  if (mod && key === "y") {
-    if (viewer.queue_redo(e.repeat)) redrawInput();
-    e.preventDefault();
-    return true;
-  }
-  if (mod && key === "0") {
+// What the shortcuts do, by the names of the table; all others of the page are tools. Those that repeat queue until the
+// next animation frame, so that bursts coalesce into one canvas update and one redraw. Undo closes a text box first.
+const actions = {
+  NewPage: (e) => !e.repeat && viewer.editable() && newPage(),
+  NewSubpage: (e) => !e.repeat && viewer.editable() && newSubpage(),
+  Save: (e) => !e.repeat && save(),
+  Undo: (e) => viewer.queue_undo(e.repeat) && redrawInput(),
+  Redo: (e) => viewer.queue_redo(e.repeat) && redrawInput(),
+  FitWidth() {
     viewer.queue_fit_width();
-    e.preventDefault();
     redrawInput();
-    return true;
-  }
-  if (mod && key === "s") {
+  },
+  DeleteSelection(e) {
+    viewer.queue_delete_selection(e.repeat);
+    redrawInput();
+  },
+};
+
+function act(action, e) {
+  if (actions[action]) {
     e.preventDefault();
-    if (!e.repeat) save();
-    return true;
+    return actions[action](e);
   }
-  return false;
+  if (e.repeat || !viewer.tool_key(action, e.timeStamp)) return;
+  e.preventDefault();
+  afterEdit();
 }
 
 let lastKeyRepeat = false;
 
 function textKey(e) {
   lastKeyRepeat = e.repeat;
-  if (!viewer || e.isComposing || shortcut(e)) return;
-  if (viewer.queue_text_key(e.key, e.ctrlKey || e.metaKey, e.shiftKey, e.repeat)) {
+  if (!viewer || e.isComposing) return;
+  const action = actionOf(e, "text");
+  if (actions[action]) return act(action, e);
+  if (viewer.queue_text_key(e.key, heldWith(e), e.repeat)) {
     e.preventDefault();
     redrawInput();
   }
@@ -2233,6 +2234,12 @@ const touches = ({ pointerType, buttons, pressure }) =>
   pointerType === "touch" || (pointerType === "pen" ? !!(buttons & 1) || (buttons && pressure > 0) : !!(buttons & 5));
 const inAir = (e) => e.pointerType === "pen" && !touches(e);
 
+// no key that is let go is seen any more: the tool that one lent goes
+function keysLost() {
+  viewer?.keys_lost();
+  if (viewer && showTool()) redrawInput();
+}
+
 function input() {
   const stage = $("stage");
   // a click on the page would take the focus off the text box's input; middle-click must not start autoscroll
@@ -2297,7 +2304,7 @@ function input() {
     focused = false;
     unhover();
     if (viewer?.pen_leave()) showTool();
-    viewer?.cancel_all_key_repeats();
+    keysLost();
   });
   window.addEventListener("keydown", (e) => (e.key === "Control" || e.key === "Meta") && hoverType !== "pen" && unhover(), true);
   stage.addEventListener("pointerenter", forgetRect);
@@ -2370,6 +2377,7 @@ function input() {
     pointersDown.hide();
     unhover();
     if (viewer?.pen_leave()) showTool();
+    keysLost();
     bars.leave();
     bars.cancel();
   };
@@ -2500,45 +2508,75 @@ function input() {
   };
   window.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.isComposing) return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    const everywhere = actionOf(e, "");
+    if (everywhere === "Save") {
       // the question has its own answer for that
-      if ($("ask").open) return e.preventDefault();
-      return shortcut(e);
+      if ($("ask").open) e.preventDefault();
+      else act(everywhere, e);
+      return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === "," && !e.repeat) {
+    if (everywhere === "Settings") {
       e.preventDefault();
+      if (e.repeat) return;
       if (settingsOpen()) closeSettings();
       else if (!modalOpen()) showSettings();
       return;
     }
-    if (modalOpen()) return;
-    if (!$("sync").hidden && e.key === "Escape" && e.target !== $("text-input")) {
+    const { target } = e;
+    const field = target.matches("input:not([type=radio], [type=checkbox])");
+    if (modalOpen()) {
+      if (viewer && settingsOpen() && modalOpen() === $("settings") && !field) {
+        const action = actionOf(e, "settings");
+        if (actions[action]) act(action, e);
+      }
+      return;
+    }
+    if (!$("sync").hidden && e.key === "Escape" && target !== $("text-input")) {
       $("close-sync").click();
       return;
     }
-    // the text box's textarea handles its own keys
-    if (!viewer || e.target instanceof HTMLTextAreaElement) return;
-    if (e.altKey && shortcut(e)) return;
-    if (e.target instanceof HTMLInputElement || e.target.closest("aside") || e.key === "Tab") return;
-    if (e.target.closest("nav")) {
-      shortcut(e);
+    if (!viewer) return;
+    const typing = viewer.editing_text();
+    // the text box's textarea handles its own keys; until the next frame it has the focus of a box that is closed
+    if (typing && target === $("text-input")) return;
+    if (field) {
+      const action = actionOf(e, "notebook");
+      if (action === "NewPage" || action === "NewSubpage") act(action, e);
       return;
     }
-    if (e.target.closest("button, label") && (e.key === "Enter" || e.key === " ")) return;
-    if (viewer.editing_text()) {
-      // the focus went elsewhere (a toolbar button) with the box still open: the key and what follows go to the box
+    if (target instanceof HTMLInputElement || e.key === "Tab") return;
+    const pressed = target.closest("button, label");
+    if (pressed && (e.key === "Enter" || (e.key === " " && focusedByKey()))) return;
+    const [list, sync] = [target.closest("#pane"), target.closest("#sync")];
+    const place = typing ? "text" : list && focusedByKey() ? "list" : list || sync ? "panel" : "page";
+    const action = actionOf(e, place);
+    if (typing && !list && !sync) {
+      // the focus went elsewhere with the box still open: the key and what follows go to the box
       $("text-input").focus({ preventScroll: true });
-      textKey(e);
-      return;
+      return textKey(e);
     }
-    if (shortcut(e)) return;
-    if (e.key === "Delete" || e.key === "Backspace") {
-      viewer.queue_delete_selection(e.repeat);
-      e.preventDefault();
-      redrawInput();
-    }
+    if (action) act(action, e);
   });
-  window.addEventListener("keyup", (e) => viewer?.cancel_key_repeats(e.key));
+  // The key that was pressed: Alt or Shift can make another one of it before it is let go
+  const names = new Map();
+  window.addEventListener("keydown", (e) => {
+    if (!e.repeat) names.set(e.code, e.key);
+    // that of a tool that is held types nothing either, in a text box that was opened with it
+    if (!e.repeat || !viewer?.holds_key(names.get(e.code) ?? e.key)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  window.addEventListener("keyup", (e) => {
+    if (!viewer) return;
+    const key = names.get(e.code) ?? e.key;
+    names.delete(e.code);
+    // it would press the button that was clicked last
+    if (viewer.holds_key(key)) e.preventDefault();
+    viewer.key_up(key, e.timeStamp);
+    // a Mac tells of no other key that is let go while Cmd is held
+    if (e.key === "Meta") viewer.keys_lost();
+    if (showTool()) redrawInput();
+  }, true);
   textInput();
   $("pick-files").onchange = (e) => open(fromInput(e.target));
   $("fit").onclick = () => {
@@ -2620,6 +2658,7 @@ async function main() {
   const early = presenter.early();
   const wasm = await init({ module_or_path: window.wasmModule });
   memory = wasm.memory;
+  keysReady();
   $("build").textContent = `oxnote ${build_info()}`; // i18n-ok: build label
   [canvas.width, canvas.height] = presenter.size();
   try {

@@ -189,6 +189,42 @@ impl Action {
     }
   }
 
+  /// The stable name used across hosts and JSON contracts.
+  pub const fn name(self) -> &'static str {
+    match self {
+      Action::Pen => "Pen",
+      Action::Pencil => "Pencil",
+      Action::Highlighter => "Highlighter",
+      Action::Eraser => "Eraser",
+      Action::Lasso => "Lasso",
+      Action::Text => "Text",
+      Action::Hand => "Hand",
+      Action::OpenFile => "OpenFile",
+      Action::OpenFolder => "OpenFolder",
+      Action::NewPage => "NewPage",
+      Action::NewSubpage => "NewSubpage",
+      Action::RenameEntry => "RenameEntry",
+      Action::DeleteEntry => "DeleteEntry",
+      Action::Save => "Save",
+      Action::Undo => "Undo",
+      Action::Redo => "Redo",
+      Action::DeleteSelection => "DeleteSelection",
+      Action::Bold => "Bold",
+      Action::Italic => "Italic",
+      Action::Cut => "Cut",
+      Action::Copy => "Copy",
+      Action::Paste => "Paste",
+      Action::FitWidth => "FitWidth",
+      Action::Zoom => "Zoom",
+      Action::Pan => "Pan",
+      Action::ScrollSideways => "ScrollSideways",
+      Action::ContextMenu => "ContextMenu",
+      Action::Settings => "Settings",
+      Action::SearchSettings => "SearchSettings",
+      Action::Trace => "Trace",
+    }
+  }
+
   /// The combination to show for it.
   pub fn combo(self) -> Option<Combo> {
     let mut all = SHORTCUTS.iter().flat_map(|s| s.keys);
@@ -209,13 +245,38 @@ const TOOLS: [(Action, Tool); 6] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Place {
-  /// Everywhere, also while text is typed.
+  /// Everywhere, also in dialogs and while text is typed.
   Window,
-  /// Not while text is typed and not in a dialog.
+  /// Everywhere outside dialogs, also while text is typed.
+  Notebook,
+  /// On the canvas itself: tools and deleting a selection.
   Page,
+  /// In a side panel (sync panel, or the page list after a click): tools, not deleting a selection.
+  Panel,
   TextBox,
   PageList,
   Settings,
+}
+
+impl Place {
+  #[cfg(test)]
+  const ALL: [Place; 7] = [
+    Place::Window,
+    Place::Notebook,
+    Place::Page,
+    Place::Panel,
+    Place::TextBox,
+    Place::PageList,
+    Place::Settings,
+  ];
+
+  /// Whether a shortcut declared for `self` applies when the focus is at `at`.
+  pub fn applies_in(self, at: Place) -> bool {
+    self == at
+      || self == Place::Window
+      || (self == Place::Notebook && !matches!(at, Place::Window | Place::Settings))
+      || (self == Place::Panel && at == Place::Page)
+  }
 }
 
 /// Which hosts have it.
@@ -301,7 +362,7 @@ const fn row(place: Place, hosts: Hosts, keys: &'static [Keys]) -> Shortcut {
 const fn tool(keys: &'static [Keys]) -> Shortcut {
   Shortcut {
     group: Some(Group::Tools),
-    ..row(Place::Page, Hosts::Every, keys)
+    ..row(Place::Panel, Hosts::Every, keys)
   }
 }
 
@@ -321,10 +382,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
   tool(&[on(Action::Eraser, 0, Key::Char('e'))]),
   tool(&[on(Action::Lasso, 0, Key::Char('l'))]),
   tool(&[on(Action::Text, 0, Key::Char('t'))]),
-  Shortcut {
-    hosts: Hosts::Desktop("the web app does not have it yet (M18-14)"),
-    ..tool(&[on(Action::Hand, 0, Key::Space)])
-  },
+  tool(&[on(Action::Hand, 0, Key::Space)]),
   row(
     Place::Window,
     Hosts::Desktop("the web app has no key for its file picker"),
@@ -336,12 +394,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     &[on(Action::OpenFolder, CTRL | SHIFT, Key::Char('o'))],
   ),
   row(
-    Place::Window,
+    Place::Notebook,
     NO_PAGE_EDITS,
     &[on(Action::NewPage, CTRL | ALT, Key::Char('n'))],
   ),
   row(
-    Place::Window,
+    Place::Notebook,
     NO_PAGE_EDITS,
     &[on(Action::NewSubpage, CTRL | ALT | SHIFT, Key::Char('n'))],
   ),
@@ -434,8 +492,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
 /// What `key` with `mods` ([`mods`]) does at `place`, on the desktop or on the web. Shift that nothing asks for does not
 /// matter. A key that types with what is held does nothing, wherever that is.
 pub fn find(place: Place, mods: u8, key: Key, desktop: bool) -> Option<Action> {
-  let here =
-    |s: &&Shortcut| (s.place == place || s.place == Place::Window) && if desktop { s.on_desktop() } else { s.on_web() };
+  let here = |s: &&Shortcut| s.place.applies_in(place) && if desktop { s.on_desktop() } else { s.on_web() };
   let with = |mods: u8| {
     let mut keys = SHORTCUTS.iter().filter(here).flat_map(|s| s.keys);
     let found = keys.find(|k| k.combo == Combo { mods, key });
@@ -465,7 +522,9 @@ mod tests {
       .collect();
     for (i, (s, k)) in all.iter().enumerate() {
       for (other, o) in &all[i + 1..] {
-        let meet = s.place == other.place || s.place == Place::Window || other.place == Place::Window;
+        let meet = Place::ALL
+          .into_iter()
+          .any(|at| s.place.applies_in(at) && other.place.applies_in(at));
         let both = (s.on_desktop() && other.on_desktop()) || (s.on_web() && other.on_web());
         assert!(!(meet && both && k.combo == o.combo), "{k:?} {o:?}");
       }
@@ -535,5 +594,8 @@ mod tests {
     assert_eq!(aria(Action::Redo, true).as_deref(), Some("Meta+Shift+Z"));
     assert_eq!(aria(Action::Pen, false).as_deref(), Some("P"));
     assert_eq!(aria(Action::Zoom, false), None);
+    for k in SHORTCUTS.iter().flat_map(|s| s.keys) {
+      assert_eq!(k.action.name(), format!("{:?}", k.action));
+    }
   }
 }

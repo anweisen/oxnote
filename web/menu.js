@@ -1,6 +1,7 @@
 // The app's one menu, and what asks for it: the right button, a long touch and the keyboard. The browser's own menu
 // never opens.
 import { icon } from "./icons.js";
+import { actionOf } from "./keys.js";
 import { modalOpen } from "./modal.js";
 
 const LONG_PRESS_MS = 500;
@@ -318,7 +319,7 @@ export function menuInput({ open: opens, mayHold, held }) {
     press = { id: e.pointerId ?? 1, x: e.clientX, y: e.clientY, target: e.target };
   }, true);
   window.addEventListener("keydown", (e) => {
-    if (menu || !(e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) return;
+    if (menu || actionOf(e, "") !== "ContextMenu") return;
     e.preventDefault();
     e.stopImmediatePropagation();
     keyAt = performance.now();

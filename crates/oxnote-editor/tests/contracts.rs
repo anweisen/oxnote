@@ -55,7 +55,9 @@ fn shortcuts() {
     let mods = mods(held("ctrl"), held("meta"), held("alt"), held("shift"), types);
     let place = match case["place"].as_str().unwrap() {
       "page" => Place::Page,
+      "panel" => Place::Panel,
       "text" => Place::TextBox,
+      "list" => Place::PageList,
       "settings" => Place::Settings,
       other => panic!("{other}"),
     };

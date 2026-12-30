@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const pointers = require("./contacts.js");
 const { contract } = require("./contract.js");
+const keys = require("./keys.js");
 const { focused, list, ops, painted, runCases } = require("./shell.js");
 
 const box = (page, selector) => page.locator(selector).boundingBox();
@@ -148,9 +149,17 @@ const cases = {
     }
     assert.ok(names.every(Boolean) && new Set(names).size > 4, `backwards: ${names}`);
     await page.locator("#close-settings").focus();
-    await page.keyboard.press("Control+z");
     await page.keyboard.press("Control+Alt+n");
+    await page.keyboard.press("p");
+    await page.keyboard.press("Delete");
     assert.equal(await ops(page), before);
+    // undo is a key of the window, from a choice as well, but not from a field with an undo of its own
+    await page.locator("#setting-search").focus();
+    await page.keyboard.press("Control+z");
+    assert.equal(await ops(page), before);
+    await page.locator('#options input[type="radio"]:checked').first().focus();
+    await page.keyboard.press("Control+z");
+    await page.waitForFunction((n) => window.oxnote.viewer().op_count() === n, before + 1);
     assert.ok(await settingsOpen(page));
   },
 
@@ -2049,4 +2058,4 @@ const cases = {
   },
 };
 
-module.exports = (tools) => runCases(cases, tools);
+module.exports = (tools) => runCases({ ...cases, ...keys.cases }, tools);

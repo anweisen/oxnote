@@ -15,9 +15,10 @@ use oxnote_core::{
 use oxnote_editor::pen::{PenButtons, PenStep, PenTip};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
+use oxnote_editor::shortcuts::{Action, Key, all_of};
 use oxnote_editor::{
   CommandHost, CommandQueue, Dropped, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings,
-  TextCaret, TextLinesRequest, TextPos, Tool, ToolSettings, UndoBatch,
+  TextCaret, TextLinesRequest, TextPos, Tool, ToolKeys, ToolSettings, UndoBatch,
 };
 use oxnote_i18n::Lang;
 use oxnote_pdf::PageLines;
@@ -39,6 +40,7 @@ use crate::pen;
 use crate::said::{self, Reason, Why, sync_json};
 use crate::scroll;
 use crate::settings::merge;
+use crate::shortcuts;
 use crate::tiles::{Rendering, Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
@@ -84,6 +86,11 @@ fn tool_code(tool: Option<Tool>) -> u32 {
 
 /// Pointer samples that fit into [`Viewer::samples`], six numbers each: x, y, pressure, tilt, azimuth, time.
 const SAMPLES: usize = 64;
+
+/// Everything a key (`KeyboardEvent.key`) does, whatever is held with it.
+fn actions_of(key: &str) -> impl Iterator<Item = Action> {
+  Key::named(key).into_iter().flat_map(all_of)
+}
 
 fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
@@ -180,6 +187,10 @@ pub struct Viewer {
   tiles_inline: u32,
   /// `None`: the hand.
   tool: Option<Tool>,
+  /// The keys of the tools, tapped or held.
+  keys: ToolKeys,
+  /// Its key is held: the hand, whatever is selected.
+  space: bool,
   /// What the buttons of the pen mean.
   pen: PenButtons,
   /// The pen hovers or draws as an eraser: shown as the tool.
@@ -518,6 +529,8 @@ impl Viewer {
       pdf_worker: false,
       tiles_inline: 0,
       tool: None,
+      keys: ToolKeys::default(),
+      space: false,
       pen: PenButtons::default(),
       pen_erases: false,
       pen_draws: false,
@@ -1190,23 +1203,69 @@ impl Viewer {
   /// `hand`, `pen`, `pencil`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
   /// keeps writing with the last other tool, the pen tool after the text tool).
   pub fn set_tool(&mut self, name: &str) {
-    let tool = tool_named(name);
-    self.tool = tool;
-    match &mut self.preparing {
-      Some(p) if p.switch => {
-        p.typing &= tool == Some(Tool::Text);
-        p.kept.push(Kept::Tool(tool));
+    self.keys.chosen();
+    self.select(tool_named(name));
+  }
+
+  /// The key of a tool (`action`: its name in the table of shortcuts) went down at `t_ms`, not as a repeat: tapped it
+  /// selects the tool, held it lends it, and the hand is only lent. Returns whether `action` was a tool key.
+  pub fn tool_key(&mut self, action: &str, t_ms: f64) -> bool {
+    match shortcuts::named(action) {
+      Some(Action::Hand) => {
+        self.lend_hand(true);
+        true
       }
-      _ => self.use_tool(tool),
+      Some(action) if let Some(tool) = action.tool() => {
+        let keeps = self.keeps_tool();
+        if let Some(tool) = self.keys.press(tool, self.tool, keeps, t_ms as u32) {
+          self.select(Some(tool));
+        }
+        true
+      }
+      _ => false,
     }
   }
 
+  /// Whether the key is that of a tool and has not been let go: its repeats do nothing, in a text box that was opened
+  /// meanwhile neither.
+  pub fn holds_key(&self, key: &str) -> bool {
+    actions_of(key).any(|a| match a {
+      Action::Hand => self.space,
+      a => a.tool().is_some_and(|tool| self.keys.holds(tool)),
+    })
+  }
+
+  /// A key (`KeyboardEvent.key`) was let go at `t_ms`: a tool that it lent goes, and so do the repeats that wait.
+  pub fn key_up(&mut self, key: &str, t_ms: f64) {
+    for action in actions_of(key) {
+      if action == Action::Hand {
+        self.lend_hand(false);
+      } else if let Some(tool) = action.tool() {
+        let keeps = self.keeps_tool();
+        if let Some(back) = self.keys.release(tool, t_ms as u32, keeps) {
+          self.select(back);
+        }
+      }
+    }
+    self.cancel_key_repeats(key);
+  }
+
+  /// The page lost the focus or is hidden: no key that is let go is seen any more.
+  pub fn keys_lost(&mut self) {
+    self.lend_hand(false);
+    let keeps = self.keeps_tool();
+    if let Some(back) = self.keys.blur(keeps) {
+      self.select(back);
+    }
+    self.cancel_all_key_repeats();
+  }
+
   /// The tool the toolbar highlights (the eraser while the pen erases or hovers as one), and from bit 8 on the selected
-  /// one: 0 the hand, then the others in the order of the toolbar.
+  /// one: 0 the hand, then the others in the order of the toolbar. Bit 16: a key lends the hand.
   pub fn tools(&self) -> u32 {
     let erases = self.pen_erases || self.opened.as_ref().is_some_and(|o| o.editor.erasing());
     let shown = if erases { Some(Tool::Eraser) } else { self.tool };
-    tool_code(shown) | tool_code(self.tool) << 8
+    tool_code(shown) | tool_code(self.tool) << 8 | u32::from(self.space) << 16
   }
 
   /// Whether pointer input goes to the editor (a tool other than the hand on an editable notebook).
@@ -1238,6 +1297,7 @@ impl Viewer {
       t_ms,
     };
     let kind = self.pointer_kind(device, buttons);
+    self.keys.used();
     self.pen_draws = pen::device(device) == Device::Pen;
     if self.pen_draws {
       self.pen.step(kind, PenTip::Lands, t_ms as u32);
@@ -1644,8 +1704,13 @@ impl Viewer {
       2..=4 => Button::Secondary,
       _ => Button::Primary,
     };
+    let device = match device {
+      // with the hand the pen would write
+      Device::Pen if self.space => Device::Mouse,
+      device => device,
+    };
     let press = Press {
-      hand: self.tool.is_none() || !self.editable(),
+      hand: self.space || self.tool.is_none() || !self.editable(),
       button,
       ctrl: ctrl && device != Device::Pen,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
@@ -1895,18 +1960,18 @@ impl Viewer {
   }
 
   /// Queues a text-box key (`KeyboardEvent.key`) for the next animation frame; returns whether the key was used.
-  pub fn queue_text_key(&mut self, key: &str, ctrl: bool, shift: bool, repeat: bool) -> bool {
+  pub fn queue_text_key(&mut self, key: &str, held: u8, repeat: bool) -> bool {
     if !self.editing_text() {
       return false;
     }
-    let Some(k) = text_key(key, ctrl, shift) else {
+    let Some(k) = text_key(key, shortcuts::held(held)) else {
       return false;
     };
     if self.opening() {
       let key = key.to_owned();
       let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
       return self.keep(writes, Some(k != TextKey::Blur), move |v| {
-        v.queue_text_key(&key, ctrl, shift, repeat);
+        v.queue_text_key(&key, held, repeat);
       });
     }
     match k {
@@ -1955,42 +2020,35 @@ impl Viewer {
   }
 
   /// Drops pending key-repeat backlog when `key` (`KeyboardEvent.key`) is released.
-  pub fn cancel_key_repeats(&mut self, key: &str) {
+  fn cancel_key_repeats(&mut self, key: &str) {
     if self.opening() {
       let key = key.to_owned();
       self.keep(false, None, move |v| v.cancel_key_repeats(&key));
       return;
     }
-    match key.to_ascii_lowercase().as_str() {
-      "z" => {
-        self.commands.cancel_repeats(KeyGroup::Undo);
-        self.commands.cancel_repeats(KeyGroup::Redo);
-      }
-      "y" => self.commands.cancel_repeats(KeyGroup::Redo),
-      "control" | "meta" => {
-        self.commands.cancel_repeats(KeyGroup::Undo);
-        self.commands.cancel_repeats(KeyGroup::Redo);
-      }
-      "delete" | "backspace" => {
-        self.commands.cancel_repeats(KeyGroup::Delete);
-        self.commands.cancel_repeats(KeyGroup::TextEdit);
-      }
-      "arrowleft" | "arrowright" | "arrowup" | "arrowdown" | "home" | "end" => {
-        self.commands.cancel_repeats(KeyGroup::TextMove);
-      }
-      "0" => self.commands.cancel_repeats(KeyGroup::Zoom),
+    let mut groups: Vec<_> = actions_of(key)
+      .filter_map(|a| match a {
+        Action::Undo => Some(KeyGroup::Undo),
+        Action::Redo => Some(KeyGroup::Redo),
+        Action::DeleteSelection => Some(KeyGroup::Delete),
+        Action::FitWidth => Some(KeyGroup::Zoom),
+        _ => None,
+      })
+      .collect();
+    match key {
+      "Control" | "Meta" => groups.extend([KeyGroup::Undo, KeyGroup::Redo]),
+      "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" => groups.push(KeyGroup::TextMove),
       // held on the undo or redo button it clicks again and again
-      "enter" => {
-        self.commands.cancel_repeats(KeyGroup::Undo);
-        self.commands.cancel_repeats(KeyGroup::Redo);
-        self.commands.cancel_repeats(KeyGroup::TextEdit);
-      }
-      _ => self.commands.cancel_repeats(KeyGroup::TextEdit),
+      "Enter" => groups.extend([KeyGroup::Undo, KeyGroup::Redo, KeyGroup::TextEdit]),
+      _ => groups.push(KeyGroup::TextEdit),
+    }
+    for group in groups {
+      self.commands.cancel_repeats(group);
     }
   }
 
   /// Drops all pending key-repeat backlog (window blur).
-  pub fn cancel_all_key_repeats(&mut self) {
+  fn cancel_all_key_repeats(&mut self) {
     if self.keep(false, None, |v| v.cancel_all_key_repeats()) {
       return;
     }
@@ -2027,37 +2085,6 @@ impl Viewer {
       return p.typing;
     }
     self.opened.as_ref().is_some_and(|o| o.editor.text_caret().is_some()) && !self.commands.closes_text_box()
-  }
-
-  /// A key (`KeyboardEvent.key`) while a text box is open; `ctrl`: Ctrl or Cmd. Returns whether it was used.
-  pub fn text_key(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
-    if !self.editing_text() {
-      return false;
-    }
-    let Some(k) = text_key(key, ctrl, shift) else {
-      return false;
-    };
-    let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
-    if self.opening() {
-      let key = key.to_owned();
-      return self.keep(writes, Some(k != TextKey::Blur), move |v| {
-        v.text_key(&key, ctrl, shift);
-      });
-    }
-    if writes && self.refuse_paused() {
-      return true;
-    }
-    match k {
-      TextKey::Enter => self.edit(|e| e.text_enter()),
-      TextKey::Backspace => self.edit(|e| e.text_backspace()),
-      TextKey::Delete => self.edit(|e| e.text_delete()),
-      TextKey::Move(m, extend) => self.edit(|e| e.text_move(m, extend)),
-      TextKey::Vertical { down, extend } => self.text_vertical(down, extend),
-      TextKey::Blur => self.edit(|e| e.text_blur()),
-      TextKey::Bold => self.edit(|e| e.text_toggle_bold()),
-      TextKey::Italic => self.edit(|e| e.text_toggle_italic()),
-    }
-    true
   }
 
   /// Typed or IME-committed text for the open text box.
@@ -2243,6 +2270,7 @@ impl Viewer {
   /// commands remain, the view still moves, PDF tiles or images still coming).
   pub fn frame(&mut self, start_ms: f64, waited_ms: f64) -> bool {
     self.flush_commands(Some(COMMAND_BUDGET_MS));
+    self.give_tool_back();
     // edits are not part of what the tip lags behind
     let start = now_ms();
     self.uploads_done();
@@ -2350,7 +2378,7 @@ impl Viewer {
 
   /// The tip where the pointer would do something on the page.
   fn wanted_preview(&self) -> Option<Preview> {
-    let (kind, at) = self.hover?;
+    let (kind, at) = self.hover.filter(|_| !self.space)?;
     let opened = self.opened.as_ref()?;
     if !self.editable()
       || opened.edit_refusal().is_some()
@@ -2450,6 +2478,41 @@ impl Viewer {
     }
   }
 
+  fn select(&mut self, tool: Option<Tool>) {
+    self.tool = tool;
+    match &mut self.preparing {
+      Some(p) if p.switch => {
+        p.typing &= tool == Some(Tool::Text);
+        p.kept.push(Kept::Tool(tool));
+      }
+      _ => self.use_tool(tool),
+    }
+  }
+
+  /// Whether another tool would end what is being done: it closes a text box and lets go of a dragged selection.
+  fn keeps_tool(&self) -> bool {
+    let drags = |o: &Opened| o.editor.in_gesture() && o.editor.drag_offset().is_some();
+    self.editing_text() || self.opened.as_ref().is_some_and(drags)
+  }
+
+  /// The tool from before a held key, once nothing keeps the other one any more.
+  fn give_tool_back(&mut self) {
+    if self.keys.waits()
+      && !self.keeps_tool()
+      && let Some(back) = self.keys.freed()
+    {
+      self.select(back);
+      self.commands_ran = true;
+    }
+  }
+
+  fn lend_hand(&mut self, on: bool) {
+    self.space = on;
+    if on {
+      self.pen_shows(PointerKind::Pen);
+    }
+  }
+
   /// What the pointer does, by the rule for the buttons of the pen.
   fn pointer_kind(&self, device: u8, buttons: u16) -> PointerKind {
     match pen::device(device) {
@@ -2466,7 +2529,7 @@ impl Viewer {
   }
 
   fn pen_shows(&mut self, kind: PointerKind) -> bool {
-    let shows = self.pen.shows(kind, self.editable());
+    let shows = self.pen.shows(kind, self.editable() && !self.space);
     self.pen_erases = shows.unwrap_or(self.pen_erases);
     shows.is_some()
   }
@@ -3262,11 +3325,6 @@ impl Viewer {
   }
 
   /// Up and down need the layout: the caret moves to the point one line above or below.
-  fn text_vertical(&mut self, down: bool, extend: bool) {
-    self.text_vertical_no_delta(down, extend);
-    self.apply_delta();
-  }
-
   fn text_vertical_no_delta(&mut self, down: bool, extend: bool) {
     let Some(tc) = self.opened.as_ref().and_then(|o| o.editor.text_caret()) else {
       return;
