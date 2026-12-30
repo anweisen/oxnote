@@ -2919,11 +2919,12 @@ impl Viewer {
   }
 
   fn update_sync(&mut self) {
+    let details = self.sync_open || self.card.kind == card::CardKind::Sync;
     self.sync = self
       .doc
       .as_ref()
       .and_then(|d| d.editor.store())
-      .map(|s| s.sync_status());
+      .map(|s| s.sync_report(details));
     self.resolve_sync();
     let why = sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store()));
     self.refused &= why.is_some();
@@ -3210,6 +3211,7 @@ impl Viewer {
       self.edit(cx, |e| e.text_blur());
     }
     self.sync_open = false;
+    self.card.close();
     self.settings_open = true;
     self.settings_return_focus = if from_button {
       Some(self.settings_button_focus.clone())

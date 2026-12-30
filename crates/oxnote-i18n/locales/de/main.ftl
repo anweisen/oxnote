@@ -207,7 +207,6 @@ close = Schließen
 read-only = Schreibgeschützt
 sync = Synchronisierung
 sync-label = Synchronisierung: { $status }
-sync-read-only = Synchronisierung: schreibgeschützt
 sync-import = Dieses Notizbuch wurde aus OneNote importiert und wird nicht synchronisiert.
 no-notebook = Kein Notizbuch
 no-pages = Dieses Notizbuch enthält keine Seiten.

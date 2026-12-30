@@ -8622,13 +8622,24 @@ fn sync_icon_card_mark_seen_and_touch_switch_menu() {
   shell_key(&mut c, "escape");
   assert_eq!(state(&mut c)["focus"], "touch");
 
-  // Re-open touch menu and click Open in Settings
+  // Re-open touch menu and click Open in Settings; right-clicking Touch while Settings is open dismisses Settings
   c.ok(json!({"cmd": "mouse", "button": "right", "phase": "down", "x": tx, "y": ty}));
   c.ok(json!({"cmd": "mouse", "button": "right", "phase": "up", "x": tx, "y": ty}));
   c.ok(json!({"cmd": "wait_idle"}));
   let settings_row = state(&mut c)["card_items"]["settings"].clone();
   shell_click(&mut c, &settings_row);
   assert_eq!(state(&mut c)["settings_open"], true);
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "down", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "mouse", "button": "right", "phase": "up", "x": tx, "y": ty}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  assert_eq!(state(&mut c)["card"], "touch");
+  // Switching directly from Touch card to Sync card moves focus to Sync's first item and Escape closes cleanly
+  shell_click(&mut c, &s0["sync_button"]);
+  assert_eq!(state(&mut c)["card"], "sync");
+  assert_eq!(state(&mut c)["focus"], "card");
+  shell_key(&mut c, "escape");
+  assert_eq!(state(&mut c)["card"], Value::Null);
   stop(app, c);
 
   // Restart with the same config dir: marked-as-seen conflict stays in_sync

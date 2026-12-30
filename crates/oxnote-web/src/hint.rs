@@ -152,6 +152,23 @@ mod tests {
         "pan":[icons::FINGER,icons::TOUCH_PAN_SIGN,"",false,false],
       })
     );
+    for (name, path) in [
+      ("tick", icons::TICK),
+      ("info", icons::INFO),
+      ("sync", icons::RETRY),
+      ("folder", icons::FOLDER),
+      ("copy", icons::COPY),
+    ] {
+      assert!(
+        js.contains(&format!("{name}: \"{path}\",")),
+        "action icon mismatch in web/icons.js: {name}"
+      );
+    }
+    let gear_joined = js.replace("\" +\n    \"", "");
+    assert!(
+      gear_joined.contains(&format!("gear: \"{}\",", icons::GEAR)),
+      "gear icon mismatch in web/icons.js"
+    );
     for line in [
       format!("pressMs: {},", motion::PRESS_MS),
       format!("pressScale: {},", motion::PRESS_SCALE),

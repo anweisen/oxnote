@@ -24,8 +24,8 @@ const SIZE: f32 = icons::DISPLAY_PX;
 const SCALE: f32 = SIZE / icons::VIEWBOX;
 const STROKE_PX: f32 = icons::STROKE_WIDTH * SCALE;
 
-/// Static SVG byte cache keyed by raw path data: at most ~15 static layer SVGs for the whole app.
-fn static_svg_bytes(d: &'static str) -> &'static [u8] {
+/// Static SVG byte cache keyed by raw path data: at most ~20 static layer SVGs for the whole app.
+pub(super) fn static_svg_bytes(d: &'static str) -> &'static [u8] {
   static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static [u8]>>> = OnceLock::new();
   let mut map = CACHE.get_or_init(Default::default).lock().unwrap();
   map
@@ -252,7 +252,15 @@ impl Glyphs {
     let frame = old.as_ref().map_or(1., |m| m.frame_alpha(now));
     let elapsed = old.as_ref().map(|m| m.progress(now) * motion::STATE_CHANGE_MS as f32);
     let mut leaving = old.map(|m| m.leaving).unwrap_or_default();
-    leaving.retain(|l| now.saturating_duration_since(l.started).as_millis() < morph::TURN_END_MS.into());
+    let frame_out_ms = (motion::STATE_CHANGE_MS as f32 * morph::FRAME_OUT_FRAC).round() as u128;
+    leaving.retain(|l| {
+      let dur = if l.turns {
+        u128::from(morph::TURN_END_MS)
+      } else {
+        frame_out_ms
+      };
+      now.saturating_duration_since(l.started).as_millis() < dur
+    });
     let layer = LeavingLayer {
       started: now,
       path: prev.frame,
@@ -867,6 +875,26 @@ mod tests {
       !layers
         .iter()
         .any(|l| l.path == icons::sync_icon(SyncState::LostEdits).frame)
+    );
+    assert!(g.cancel_for_stroke());
+    assert!(!g.is_animating());
+
+    // A non-turning leaving frame runs for 330 ms (STATE_CHANGE_MS * 0.55) and survives an interrupt at 310 ms.
+    g.start_sync(SyncState::Paused, SyncState::InSync, p, false, t0);
+    g.start_sync(
+      SyncState::InSync,
+      SyncState::Waiting,
+      p,
+      false,
+      t0 + Duration::from_millis(310),
+    );
+    assert!(
+      g.sync_morph
+        .as_ref()
+        .unwrap()
+        .leaving
+        .iter()
+        .any(|l| !l.turns && l.path == icons::sync_icon(SyncState::Paused).frame)
     );
     assert!(g.cancel_for_stroke());
     assert!(!g.is_animating());

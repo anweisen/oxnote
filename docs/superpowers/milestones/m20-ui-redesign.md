@@ -136,18 +136,20 @@ the change from one state to the next is animated in a way that fits it (a file 
 lost). The words stay in the tooltip, the accessible name and the panel. This settles "Sync" or "Synchronisierung" for
 the button, and its width never changes, so the canvas below never moves.
 
-- One rule in `oxnote-store` (`SyncState::resolve`, `WriteState`) turns a `SyncStatus` and host write/access facts into
-  the state in strict priority order: `ReadOnly`, `Paused`, `OnDevice`, `ReadError`, `LostEdits`, `Waiting`,
-  `BrowserOnly`, `InSync`. "Up to date" and Ctrl+S confirmation only apply when every edit up to now reached the folder;
-  unsaved edits change the words immediately ("Not saved yet") and show the clock after 1 s (or immediately on a failed
-  write with its reason and Retry, or when opened without a folder).
+- One rule in `oxnote-store` (`SyncState::resolve`, `WriteState`, `WriteTracker`) turns a `SyncStatus` and host
+  write/access facts into the state in strict priority order: `ReadOnly`, `Paused`, `OnDevice`, `ReadError`,
+  `LostEdits`, `Waiting`, `BrowserOnly`, `InSync`. "Up to date" and Ctrl+S confirmation only apply when every edit up to
+  now reached the folder; unsaved edits change the words immediately ("Not saved yet") and show the clock after 1 s (or
+  immediately on a failed write with its reason and Retry, or when opened without a folder), and details keep naming a
+  pending or failed write even when another warning wins.
 - Unbounded `ConflictId`s track lost edits (`SNAPSHOT_FORMAT = 22`; `FOLDER_FORMAT` unchanged), cached in
   `ConflictTracker` (`OnceLock<Arc<Vec<ConflictId>>>`) and `SeenConflicts` until conflicts change, with compact status
-  reads on web when the sync panel is closed. "Mark as seen" is bound to the conflicts actually presented when the card
-  or panel opened, merges per notebook under a lock (`seen-conflicts/<notebook>.json` with `.lock` on desktop;
-  `oxnote-seen-conflicts/<notebook>` under Web Locks on web, or per-write append keys without Web Locks), surfaces
-  storage failures without clearing the alert, prunes older overwritten repeats for the same field and device pair, and
-  lifts back to `LostEdits` whenever a new unseen conflict arrives.
+  reads when the sync panel is closed. "Mark as seen" is bound to the conflicts actually presented when the card or
+  panel opened, merges per notebook under a lock (`seen-conflicts/<notebook>.json` with `.lock` on desktop;
+  `oxnote-seen-conflicts/<notebook>` under Web Locks on web, or separate append keys compacted on the next open or mark
+  without Web Locks), treats corrupt values as empty and replaces them on mark while still surfacing I/O and quota
+  failures, drops unreported IDs on mark only when nothing is missing or unreadable, and lifts back to `LostEdits`
+  whenever a new unseen conflict arrives.
 - Shared 24-unit icon paths, motion timings and curves, and card/menu action lists live in `oxnote-editor`
   (`icons.rs`, `motion.rs`, `menus.rs`), consumed via `glyph_manifest()` on web and flattened directly from the shared
   path strings on desktop; English and German texts live in `oxnote-i18n` (`format::sync_copy`).

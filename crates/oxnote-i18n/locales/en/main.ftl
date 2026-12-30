@@ -200,7 +200,6 @@ close = close
 read-only = Read-only
 sync = Sync
 sync-label = Sync: { $status }
-sync-read-only = Sync: read-only
 sync-import = This notebook is imported from OneNote and is not synced.
 no-notebook = no notebook
 no-pages = This notebook has no pages.

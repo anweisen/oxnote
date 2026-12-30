@@ -6,28 +6,23 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use gpui::{
-  AnyElement, AvailableSpace, Bounds, DispatchPhase, MouseButton, MouseDownEvent, Pixels, canvas, div, point, px, rgb,
-  rgba, svg,
+  AnyElement, AvailableSpace, Bounds, DispatchPhase, MouseButton, MouseDownEvent, Pixels, Transformation, canvas, div,
+  point, px, rgb, size, svg,
 };
+use oxnote_editor::icons;
 use oxnote_editor::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_menu_actions, touch_menu_entries};
 use oxnote_editor::motion;
 use oxnote_editor::route::TouchMode;
 use oxnote_i18n::{Lang, format};
 
 use super::chrome::Palette;
-use super::glyph::{static_sync_glyph, static_touch_glyph};
+use super::glyph::{static_svg_bytes, static_sync_glyph, static_touch_glyph};
 use super::*;
 
 const CARD_WIDTH: f32 = 304.0;
 const CARD_GAP: f32 = 6.0;
 const CARD_MARGIN: f32 = 8.0;
-
-const TICK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L19 7"/></svg>"#;
-const INFO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v6M12 7.5v.1"/></svg>"#;
-const RETRY_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5v6h-6M3 19v-6h6M4 8a9 9 0 0 1 17 3M3 13a9 9 0 0 0 17 3"/></svg>"#;
-const FOLDER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 19V5h7l3 3h8v3M2 19l3-8h17l-3 8z"/></svg>"#;
-const COPY_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9h12v12H9zM5 15H3V3h12v2"/></svg>"#;
-const MENU_GEAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4l1 3 2 1 3-.5 2 3.5-2 2v2l2 2-2 3.5-3-.5-2 1-1 3h-4l-1-3-2-1-3 .5L2 15l2-2v-2L2 9l2-3.5L7 6l2-1zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"/></svg>"#;
+const CARD_SLIDE_PX: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CardKind {
@@ -57,6 +52,7 @@ pub(super) struct CardState {
   pub long_pressed: bool,
   pub origin: Option<gpui::Point<Pixels>>,
   back: Option<FocusHandle>,
+  focus_pending: bool,
 }
 
 impl Default for CardState {
@@ -70,6 +66,7 @@ impl Default for CardState {
       long_pressed: false,
       origin: None,
       back: None,
+      focus_pending: false,
     }
   }
 }
@@ -80,6 +77,9 @@ impl CardState {
   }
 
   pub fn open(&mut self, kind: CardKind) {
+    if self.kind != kind {
+      self.focus_pending = true;
+    }
     self.kind = kind;
     self.opened_at = Instant::now();
   }
@@ -89,6 +89,7 @@ impl CardState {
       return false;
     }
     self.kind = CardKind::None;
+    self.focus_pending = false;
     self.bounds.set(None);
     self.items.borrow_mut().clear();
     true
@@ -108,16 +109,6 @@ impl CardState {
   }
 }
 
-fn action_svg(action: SyncAction) -> &'static str {
-  match action {
-    SyncAction::MarkSeen => TICK_SVG,
-    SyncAction::Retry => RETRY_SVG,
-    SyncAction::KeepInFolder => FOLDER_SVG,
-    SyncAction::ExportCopy => COPY_SVG,
-    SyncAction::ShowDetails => INFO_SVG,
-  }
-}
-
 fn card_row(
   (p, scale): (Palette, f32),
   [id, key]: [&'static str; 2],
@@ -127,19 +118,18 @@ fn card_row(
   ticked: bool,
   items: Rc<RefCell<NamedBounds>>,
 ) -> gpui::Stateful<gpui::Div> {
-  let scaled = move |v: f32| px(v * scale);
   div()
     .id(id)
     .role(gpui::Role::Button)
     .aria_label(label)
     .flex()
     .items_center()
-    .gap(scaled(9.0))
+    .gap(px(9.0))
     .w_full()
-    .min_h(scaled(32.0))
-    .px(scaled(9.0))
-    .py(scaled(if more.is_some() { 5.0 } else { 4.0 }))
-    .rounded(scaled(6.0))
+    .min_h(px(32.0))
+    .px(px(9.0))
+    .py(px(if more.is_some() { 5.0 } else { 4.0 }))
+    .rounded(px(6.0))
     .cursor_pointer()
     .text_color(rgb(p.text))
     .focus_visible(move |d| d.bg(rgb(p.selected)))
@@ -166,15 +156,16 @@ fn card_row(
         .flex_col()
         .child(div().child(label))
         .when_some(more, |d, why| {
-          d.child(div().text_size(scaled(12.0)).text_color(rgb(p.muted)).child(why))
+          d.child(div().text_size(px(12.0)).text_color(rgb(p.muted)).child(why))
         }),
     )
     .when(ticked, |d| {
       d.child(
         svg()
-          .data(TICK_SVG.as_bytes())
-          .size(scaled(16.0))
+          .data(static_svg_bytes(icons::TICK))
+          .size(px(16.0))
           .text_color(rgb(p.accent))
+          .with_transformation(Transformation::scale(size(scale, scale)))
           .flex_none(),
       )
     })
@@ -260,9 +251,9 @@ impl Viewer {
       self.card.close();
     } else {
       self.dismiss_settings();
+      self.card.open(CardKind::Sync);
       self.update_sync();
       self.present_losses();
-      self.card.open(CardKind::Sync);
     }
     cx.notify();
   }
@@ -272,6 +263,7 @@ impl Viewer {
     if self.card.kind == CardKind::Touch {
       self.card.close();
     } else {
+      self.dismiss_settings();
       self.card.open(CardKind::Touch);
     }
     cx.notify();
@@ -310,29 +302,28 @@ impl Viewer {
     if state == oxnote_store::SyncState::LostEdits && !actions.contains(&SyncAction::MarkSeen) {
       copy.todo = None;
     }
-    let scaled = move |v: f32| px(v * scale);
     let items = self.card.items.clone();
     div()
       .id("sync-card")
-      .w(scaled(CARD_WIDTH))
-      .p(scaled(4.0))
-      .rounded(scaled(9.0))
+      .w(px(CARD_WIDTH))
+      .p(px(4.0))
+      .rounded(px(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.panel))
       .font_family("Noto Sans")
-      .text_size(scaled(13.0))
+      .text_size(px(13.0))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
       .flex_col()
       .child(
         div()
-          .px(scaled(10.0))
-          .py(scaled(8.0))
+          .px(px(10.0))
+          .py(px(8.0))
           .flex()
           .items_start()
-          .gap(scaled(10.0))
+          .gap(px(10.0))
           .child(static_sync_glyph(state, p))
           .child(
             div()
@@ -340,13 +331,13 @@ impl Viewer {
               .min_w_0()
               .flex()
               .flex_col()
-              .gap(scaled(3.0))
+              .gap(px(3.0))
               .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(copy.name))
               .child(div().text_color(rgb(p.muted)).child(copy.means))
               .when_some(copy.todo, |d, todo| d.child(div().text_color(rgb(p.muted)).child(todo))),
           ),
       )
-      .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)))
+      .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))
       .children(actions.into_iter().enumerate().map(|(i, action)| {
         let (id, key) = match action {
           SyncAction::MarkSeen => ("card-mark-seen", "mark_seen"),
@@ -356,9 +347,10 @@ impl Viewer {
           SyncAction::ShowDetails => ("card-details", "show_details"),
         };
         let icon = svg()
-          .data(action_svg(action).as_bytes())
-          .size(scaled(18.0))
+          .data(static_svg_bytes(icons::sync_action_path(action)))
+          .size(px(18.0))
           .text_color(rgb(p.muted))
+          .with_transformation(Transformation::scale(size(scale, scale)))
           .flex_none()
           .into_any_element();
         card_row(
@@ -391,30 +383,29 @@ impl Viewer {
       .pen_input()
       .map_or(self.settings.touch, |pen| pen.router.borrow().mode());
     let entries = touch_menu_entries(mode);
-    let scaled = move |v: f32| px(v * scale);
     let items = self.card.items.clone();
     let mut box_el = div()
       .id("touch-card")
-      .w(scaled(CARD_WIDTH))
-      .p(scaled(4.0))
-      .rounded(scaled(9.0))
+      .w(px(CARD_WIDTH))
+      .p(px(4.0))
+      .rounded(px(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.panel))
       .font_family("Noto Sans")
-      .text_size(scaled(13.0))
+      .text_size(px(13.0))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
       .flex_col()
       .child(
         div()
-          .px(scaled(10.0))
-          .py(scaled(8.0))
+          .px(px(10.0))
+          .py(px(8.0))
           .text_color(rgb(p.muted))
           .child(format::touch_menu_say(lang)),
       )
-      .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)));
+      .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)));
 
     for (i, entry) in entries.into_iter().enumerate() {
       match entry {
@@ -451,13 +442,14 @@ impl Viewer {
         }
         TouchMenuEntry::OpenSettings => {
           let gear = svg()
-            .data(MENU_GEAR_SVG.as_bytes())
-            .size(scaled(18.0))
+            .data(static_svg_bytes(icons::GEAR))
+            .size(px(18.0))
             .text_color(rgb(p.muted))
+            .with_transformation(Transformation::scale(size(scale, scale)))
             .flex_none()
             .into_any_element();
           box_el = box_el
-            .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)))
+            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))
             .child(
               card_row(
                 (p, scale),
@@ -493,7 +485,17 @@ impl Viewer {
       }
       return div().into_any_element();
     }
-    if self.card.back.is_none() {
+    if self.card.focus_pending {
+      self.card.focus_pending = false;
+      if let Some(focused) = window.focused(cx) {
+        if !self.card_focus.iter().any(|f| f == &focused) {
+          self.card.back = Some(focused);
+        }
+      } else if self.card.back.is_none() {
+        self.card.back = Some(self.focus.clone());
+      }
+      window.focus(&self.card_focus[0], cx);
+    } else if self.card.back.is_none() {
       self.card.back = Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
       window.focus(&self.card_focus[0], cx);
     }
@@ -508,7 +510,9 @@ impl Viewer {
     };
     let now = Instant::now();
     let alpha = self.card.opening_alpha(self.glyphs.reduced_motion(), now);
-    let scale = motion::MENU_START_SCALE + (1. - motion::MENU_START_SCALE) * alpha.unwrap_or(1.);
+    let progress = alpha.unwrap_or(1.);
+    let scale = motion::MENU_START_SCALE + (1. - motion::MENU_START_SCALE) * progress;
+    let slide = CARD_SLIDE_PX * (1. - progress);
     if alpha.is_some() {
       window.request_animation_frame();
     }
@@ -533,10 +537,7 @@ impl Viewer {
     canvas(
       move |_, window, cx| {
         let all = window.viewport_size();
-        let free = gpui::size(
-          AvailableSpace::Definite(px(CARD_WIDTH * scale)),
-          AvailableSpace::MaxContent,
-        );
+        let free = gpui::size(AvailableSpace::Definite(px(CARD_WIDTH)), AvailableSpace::MaxContent);
         let sz = element.layout_as_root(free, window, cx);
         let w = f32::from(all.width);
         let h = f32::from(all.height);
@@ -547,9 +548,9 @@ impl Viewer {
         let ah = f32::from(anchor.size.height);
         let left = ax.min(w - cw - CARD_MARGIN).max(CARD_MARGIN);
         let top = if ay + ah + CARD_GAP + ch <= h - CARD_MARGIN {
-          ay + ah + CARD_GAP
+          ay + ah + CARD_GAP - slide
         } else {
-          (ay - CARD_GAP - ch).max(CARD_MARGIN)
+          (ay - CARD_GAP - ch + slide).max(CARD_MARGIN)
         };
         let bounds = Bounds::new(point(px(left), px(top)), sz);
         card_bounds_slot.set(Some(bounds));
@@ -579,9 +580,4 @@ impl Viewer {
     .size_0()
     .into_any_element()
   }
-}
-
-#[allow(dead_code)]
-fn _keep_rgba() -> gpui::Rgba {
-  rgba(0)
 }

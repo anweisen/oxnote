@@ -1,15 +1,7 @@
-//! What the sync panel shows: the header button's label and one colored row per status line.
+//! What the sync panel shows: edit refusal and folder-poll cache invalidation.
 
-use oxnote_i18n::{Lang, format, msg};
+use oxnote_i18n::{Lang, format};
 use oxnote_store::{Storage, Store, SyncStatus};
-
-/// `None` is a OneNote import: it has no folder to sync.
-pub fn label(lang: Lang, status: Option<&SyncStatus>) -> String {
-  match status {
-    Some(s) => msg::sync_label(lang, &format::sync_summary(lang, s)),
-    None => msg::sync_read_only(lang).into(),
-  }
-}
 
 /// Why the store cannot save an edit now. A OneNote import has no store and the editor refuses its edits itself.
 pub fn edit_refusal<S: Storage, C: Storage>(lang: Lang, store: Option<&Store<S, C>>) -> Option<String> {
@@ -99,7 +91,6 @@ mod tests {
     let rows = s.lines();
     assert_eq!(rows[1].text, "edits paused: this device's log cannot be read");
     assert_eq!(rows[1].level, Level::Problem);
-    assert_eq!(label(Lang::En, Some(&s)), "Sync: 1 sync problem");
   }
 
   #[test]
@@ -179,18 +170,5 @@ mod tests {
       let refusal = edit_refusal(Lang::En, Some(&s)).unwrap();
       assert!(refusal.starts_with(&why), "{refusal}");
     }
-  }
-
-  #[test]
-  fn label_of_a_clean_folder() {
-    assert_eq!(
-      label(Lang::En, Some(&status(vec![device(true)]))),
-      "Sync: in sync (1 device)"
-    );
-  }
-
-  #[test]
-  fn label_of_a_onenote_import() {
-    assert_eq!(label(Lang::En, None), "Sync: read-only");
   }
 }

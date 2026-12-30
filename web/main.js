@@ -2827,13 +2827,13 @@ function input() {
     showSync(false);
     $("sync-button").focus();
   };
-  $("sync-button").onclick = () => {
+  $("sync-button").onclick = (e) => {
     if (!$("sync").hidden) {
       showSync(false);
     } else if (menuAnchor() === $("sync-button")) {
       closeMenu();
     } else {
-      openSyncCard();
+      openSyncCard({ keyboard: e.detail === 0 });
     }
   };
   window.addEventListener("keydown", (e) => {

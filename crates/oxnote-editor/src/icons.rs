@@ -3,6 +3,7 @@
 
 use oxnote_store::SyncState;
 
+use crate::menus::SyncAction;
 use crate::route::TouchMode;
 
 pub const VIEWBOX: f32 = 24.0;
@@ -110,6 +111,24 @@ pub const FINGER: &str = "M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-
 pub const TOUCH_DRAW_SIGN: &str = "M2.5 7C4 1.5 6.5 1.5 7 4s2.5 3 4 0 4-2 4.5 0 2.5 2 5.5-1.5";
 pub const TOUCH_PAN_SIGN: &str = "M3 5h18M6 2L3 5l3 3M18 2l3 3-3 3";
 pub const TOUCH_AUTO_SIGN: &str = "M6.2 12a6.5 6.5 0 1 1 11.6 0";
+
+/// Shared 24-unit menu action icon paths (used by desktop cards and verified against `web/icons.js`).
+pub const TICK: &str = "M5 12l5 5L19 7";
+pub const INFO: &str = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v6M12 7.5v.1";
+pub const RETRY: &str = "M21 5v6h-6M3 19v-6h6M4 8a9 9 0 0 1 17 3M3 13a9 9 0 0 0 17 3";
+pub const FOLDER: &str = "M2 19V5h7l3 3h8v3M2 19l3-8h17l-3 8z";
+pub const COPY: &str = "M9 9h12v12H9zM5 15H3V3h12v2";
+pub const GEAR: &str = "M10 2h4l1 3 2 1 3-.5 2 3.5-2 2v2l2 2-2 3.5-3-.5-2 1-1 3h-4l-1-3-2-1-3 .5L2 15l2-2v-2L2 9l2-3.5L7 6l2-1zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0";
+
+pub const fn sync_action_path(action: SyncAction) -> &'static str {
+  match action {
+    SyncAction::MarkSeen => TICK,
+    SyncAction::Retry => RETRY,
+    SyncAction::KeepInFolder => FOLDER,
+    SyncAction::ExportCopy => COPY,
+    SyncAction::ShowDetails => INFO,
+  }
+}
 
 pub const fn touch_sign(draws: bool) -> &'static str {
   if draws { TOUCH_DRAW_SIGN } else { TOUCH_PAN_SIGN }

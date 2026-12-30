@@ -115,7 +115,6 @@ impl<S: PartState> Part<S> {
 pub(super) struct SyncButton {
   pub state: oxnote_store::SyncState,
   pub tooltip: SharedString,
-  pub summary: SharedString,
   pub can_mark_seen: bool,
   pub write: oxnote_store::WriteState,
 }
@@ -135,7 +134,6 @@ impl SyncButton {
       state,
       write: host.write,
       tooltip: format::sync_copy(lang, state, host.write, None, None).tooltip.into(),
-      summary: sync_panel::label(lang, status).into(),
       can_mark_seen: has_unseen_lost,
     }
   }

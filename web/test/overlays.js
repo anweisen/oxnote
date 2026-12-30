@@ -2142,8 +2142,14 @@ const cases = {
     await page.waitForTimeout(100);
     assert.equal(await page.locator("#menu").count(), 1, "release does not dismiss the held card");
     await page.keyboard.press("Escape");
-    // Keyboard ContextMenu opens card and Escape restores focus
+    // Keyboard ContextMenu opens card and Escape restores focus; Enter also focuses the first item
     await page.locator("#sync-button").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#menu");
+    assert.equal(await page.evaluate(() => document.activeElement?.closest("#menu button") !== null), true,
+      "Enter on sync button focuses the first card item");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "sync-button");
     await page.keyboard.press("ContextMenu");
     await page.waitForSelector("#menu");
     await page.keyboard.press("Escape");
