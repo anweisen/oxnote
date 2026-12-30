@@ -521,3 +521,33 @@ Not proven, for the next trace:
   when the surface has to be configured again after a ticket was taken.
 
 Next: trace again.
+
+### M19-14 A large page shows nothing until all of it is prepared
+
+Status: open (2026-12-30). Hosts: all; on the web the page's only thread prepares, in steps (M19-9).
+
+Measured (`ink_page`, 1920x1080, Intel iGPU, Vulkan, Linux): the page is prepared whole before its first frame: about 40 ms
+for 2,000 strokes, 235 ms for 19,000. Showing it then takes 4 to 24 ms. A renderer that builds only what is in view shows the
+same strokes after 13 to 16 ms and 63 ms.
+
+Next: prepare what the first view needs, show it, then the rest in the background, and replace it without a visible change.
+Before and after numbers for opening, the first scroll and memory. No frame may get longer when the rest arrives.
+
+### M19-15 The first large ink upload while the view moves takes a frame of about 25 ms
+
+Status: open (2026-12-30). Hosts: measured on Linux only (Intel iGPU, Vulkan); Windows, macOS and the web are to be measured.
+
+Once per start, the first full upload budget (4 MB) that is sent while scrolling makes `queue.submit` take about 20 ms; later ones
+stay under 7 ms of CPU time. Pipelines are not the cause: it stays with all of them warmed up. Likely the driver's first
+allocation for a staging buffer of that size, not proven.
+
+Next: prove the cause, then do that work before the first motion.
+
+### M19-16 The notice "Loading..." stayed on a shown page
+
+Status: done (2026-12-30). Desktop (Windows, Linux, macOS share the code); the web has a notice of its own and was not seen to keep it.
+
+The notice is decided when the interface is built, the page arrives while it is painted, and nothing asked for another frame:
+on a page without pictures it stayed until something else drew. The frame that shows the first page now asks for one more.
+Test: `the_loading_notice_goes_when_the_page_shows`. Asking whether to show it copied the page in every frame of the
+interface, loading or not (0.07 ms at 2,000 strokes, 0.22 ms at 20,000): now it only looks up the id.

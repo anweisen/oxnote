@@ -341,6 +341,9 @@ struct Viewer {
   overlays: Vec<Bounds<Pixels>>,
   /// The overlays of the last paint: no preview over them.
   shown_overlays: Vec<Bounds<Pixels>>,
+  /// Whether the last frame built says that a page is coming.
+  #[cfg(gui_test)]
+  said_loading: bool,
   /// Space + left drag pans the view (outside the router).
   drag: Option<gpui::Point<Pixels>>,
   space: bool,
@@ -998,7 +1001,10 @@ impl Viewer {
     }
     if let Some((page, took)) = self.ready.take_if(|_| show) {
       self.for_pause = ForPause::No;
-      self.blank = false;
+      if std::mem::take(&mut self.blank) {
+        // this frame was built with the notice that a page is coming
+        window.request_animation_frame();
+      }
       self.still = None;
       let mut page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
@@ -3991,8 +3997,13 @@ impl Viewer {
 
   /// Whether the empty canvas says that a page is coming.
   fn awaits_page(&self) -> bool {
-    let open = self.doc.as_ref().is_some_and(|d| d.editor.page().is_some());
-    self.blank && (open || self.loading.path().is_some())
+    // asked in every frame: not `Editor::page`, which copies all the ink
+    let open = |d: &Doc| {
+      d.editor
+        .page_id()
+        .is_some_and(|id| d.editor.meta().pages.contains_key(&id))
+    };
+    self.blank && (self.doc.as_ref().is_some_and(open) || self.loading.path().is_some())
   }
 
   /// The notebook closed or lost its last page. Release the canvas data and discard pending work.
@@ -4924,6 +4935,11 @@ impl Render for Viewer {
     let p = self.palette();
     let compact = width < 1140.;
     let dock = self.settings_file.appearance.dock;
+    let awaits_page = self.awaits_page();
+    #[cfg(gui_test)]
+    {
+      self.said_loading = awaits_page;
+    }
     let nav = self.around.nav;
     let paint_entity = entity.clone();
     // a pen stroke draws a frame per sample, in which none of these changes
@@ -5200,7 +5216,7 @@ impl Render for Viewer {
                 )
                 .size_full(),
               )
-              .when(self.awaits_page(), |d| {
+              .when(awaits_page, |d| {
                 d.child(
                   div()
                     .absolute()
@@ -5356,6 +5372,8 @@ pub fn run(mut opts: Options) {
               settings_return_focus: None,
               overlays: Vec::new(),
               shown_overlays: Vec::new(),
+              #[cfg(gui_test)]
+              said_loading: false,
               drag: None,
               space: false,
               ctrl: false,

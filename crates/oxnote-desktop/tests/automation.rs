@@ -4485,6 +4485,23 @@ fn a_notebook_without_pages_does_not_wait_for_one() {
   stop(app, c);
 }
 
+/// The notice that a page is coming goes with the frame that shows the page, on one without pictures too.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_loading_notice_goes_when_the_page_shows() {
+  let dir = TempDir::new("loading-notice");
+  let notebook = fixture_notebook(&dir);
+  let mut app = App::start_env(&dir, &["--readback"], &[]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  // not wait_idle: it asks for frames
+  until_state(&mut c, "blank", json!(false));
+  until_state(&mut c, "said_loading", json!(false));
+  stop(app, c);
+}
+
 /// M14-6: a stroke in progress when the next notebook is ready stays on the page it was started on.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]

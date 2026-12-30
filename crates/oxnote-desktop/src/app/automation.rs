@@ -995,6 +995,7 @@ impl Viewer {
     {
       let at = window.mouse_position();
       let told = self.caption_told.iter();
+      state["said_loading"] = json!(self.said_loading);
       state["tooltip"] = self.tooltip_state();
       state["controls"] = self.control_bounds();
       state["sync_state"] = json!(self.shown_sync_state().as_str());

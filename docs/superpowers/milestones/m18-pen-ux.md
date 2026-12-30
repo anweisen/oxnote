@@ -808,3 +808,11 @@ To decide in the spec, with measurements where they help:
 
 Verify: contract cases for desktop and web, merge tests with two devices, golden pictures of cut ends at several zooms,
 the bench matrix for erasing, and the user with the S Pen on Windows and a finger or pen on the web.
+
+### M18-16 The pen on Linux and macOS
+
+Status: open (2026-12-30). Hosts: Linux and macOS desktop; Windows and the web read the pen already.
+
+The readback host reads no pen input, so there is no pressure, no eraser end and no pen button there. macOS: to be looked at. Wayland reports all
+of it through `zwp_tablet_manager_v2`, X11 through XInput 2. Next: try a reader beside GPUI on its display connection, which
+turns what it gets into the shared pen events and decides nothing itself. If that cannot work, the change belongs in GPUI.
