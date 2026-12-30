@@ -76,7 +76,14 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
   };
   const text = (page) => page.textContent("#status");
   const status = (page, pattern) =>
-    page.waitForFunction((p) => new RegExp(p).test(document.getElementById("status").textContent), pattern);
+    page
+      .waitForFunction((p) => new RegExp(p).test(document.getElementById("status").textContent), pattern)
+      .catch(async (e) => {
+        const shown = await page.evaluate(() =>
+          [...document.querySelectorAll("#status, .notice, dialog[open]")].map((el) => el.textContent.trim()),
+        );
+        throw new Error(`no status ${pattern}, the page shows ${JSON.stringify(shown)}`, { cause: e });
+      });
   const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
   const writer = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().writer()));
   const problems = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().sync_status("en")).problems);
