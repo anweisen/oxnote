@@ -3,6 +3,8 @@
 extend-exclude = [
   # `cargo xtask spell` checks German with Hunspell
   "crates/oxnote-i18n/locales/de/",
+  # German sentences as examples
+  "crates/oxnote-i18n/tests/catalogs.rs",
   "testdata/",
   "fuzz/corpus/",
   "*.lock",

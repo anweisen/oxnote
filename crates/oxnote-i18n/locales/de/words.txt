@@ -1,6 +1,7 @@
 Browserdaten
 Cloud
 Entf
+Frame
 ID
 Marker
 Megapixel

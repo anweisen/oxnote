@@ -355,6 +355,7 @@ tries exact match then progressively drops trailing subtags (`de-AT` -> `de`, `d
 ### German labels
 
 Use the familiar short form on controls when it is equally clear, such as "Auto" for an automatic choice.
+The app says "du", never the formal address (`crates/oxnote-i18n/tests/catalogs.rs`).
 Keep one name for each choice throughout the interface and write explanations and tooltips in full.
 
 ### Spelling

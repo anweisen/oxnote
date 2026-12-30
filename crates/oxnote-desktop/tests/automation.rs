@@ -8192,7 +8192,7 @@ fn tooltips_name_the_controls_and_their_keys() {
     ];
     if width > 1140.0 {
       controls.push(("redo:0", "Redo", json!(["Ctrl", "Shift", "Z"])));
-      controls.push(("insert:0", "Insert...", Value::Null));
+      controls.push(("insert:0", "Insert…", Value::Null));
     }
     for (control, name, keys) in controls {
       hover_control(&mut c, control);
