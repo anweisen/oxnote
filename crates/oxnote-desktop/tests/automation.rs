@@ -7771,6 +7771,26 @@ fn a_pdf_read_slowly_replaces_nothing_in_another_notebook() {
   stop(app, c);
 }
 
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn sync_icon_retry_reconciles_the_page_and_tree() {
+  let dir = TempDir::new("retry-page");
+  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  let header = notebook.join("oxnote.json");
+  let good = std::fs::read(&header).unwrap();
+  std::fs::remove_file(&header).unwrap();
+  until_state(&mut c, "sync_state", json!("paused"));
+  click_control(&mut c, "sync:0");
+  let retry = state(&mut c)["card_items"]["retry"].clone();
+  std::fs::write(&header, good).unwrap();
+  let id = other.store.notebook().pages().next().unwrap().id;
+  other.store.apply(vec![Op::DeletePage { id }], 0).unwrap();
+  shell_click(&mut c, &retry);
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tree_rows"], 1);
+  stop(app, c);
+}
+
 /// The page of a stroke is deleted on another device while edits are paused: the stroke has nowhere to go.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]

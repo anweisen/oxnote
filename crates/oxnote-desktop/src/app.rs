@@ -2914,15 +2914,10 @@ impl Viewer {
   }
 
   fn retry_sync_now(&mut self, cx: &mut Context<Self>) {
-    let changed = self
-      .doc
-      .as_mut()
-      .and_then(|d| d.editor.store_mut())
-      .and_then(|s| s.refresh().ok())
-      .is_some_and(|n| n > 0);
-    if changed {
-      self.redraw = true;
+    if self.inking || !self.commands.is_empty() {
+      return;
     }
+    self.look_at_folder(cx);
     self.update_sync();
     cx.notify();
   }
