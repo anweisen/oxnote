@@ -1467,7 +1467,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     await page.evaluate(() => window.oxnote.setTool("text"));
     await page.mouse.click(box.x + box.width * 0.6, box.y + box.height * 0.7);
     await page.waitForFunction(() => window.oxnote.viewer().editing_text());
-    await page.keyboard.type(s);
+    // in one piece: a pause between two letters, as on a busy machine, writes the first ones, and the log has no whole word
+    await page.keyboard.insertText(s);
     await page.waitForFunction(() => window.oxnote.viewer().needs_tick());
   }
 

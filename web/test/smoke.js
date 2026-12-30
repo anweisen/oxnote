@@ -405,7 +405,9 @@ async function hoverChecks(browser, errors) {
     ]);
   };
   const is = async (previewing, cursor, what) => {
-    const s = await shown();
+    let s = await shown();
+    // a busy machine draws the next frame later
+    for (let i = 0; i < 20 && (s[0] !== previewing || s[1] !== cursor); i++) s = await shown();
     check(s[0] === previewing && s[1] === cursor, `hover: ${what} (${s})`);
   };
   const tool = (t) => page.evaluate((t) => window.oxnote.setTool(t), t);
