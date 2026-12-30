@@ -525,7 +525,7 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
         _ if down => "up",
         _ => "move",
       };
-      let was_down = std::mem::replace(&mut down, e["tip"] != "air");
+      down = e["tip"] != "air";
       let report = match e.get("report") {
         None => "same",
         Some(Value::Null) => "away",
@@ -536,10 +536,6 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
       let t = &e["t"];
       let event = json!({"cmd": "pointer", "kind": "pen", "phase": phase, "eraser": is("eraser"),
         "barrel": is("barrel"), "report": report, "samples": [{"x": 700.0 + 40.0 * n as f32, "y": row(i), "t_ms": t}]});
-      if phase == "down" && was_down {
-        // a system that lost a lift takes the contact back before the next one
-        c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
-      }
       let answer = c.ok(event);
       assert_eq!(answer["inking"], down, "{}: {e}", case["name"]);
       let shown = c.ok(json!({"cmd": "state"}))["shown_tool"].clone();
@@ -555,6 +551,426 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
       .iter()
       .filter(|(_, at)| at.0 > 690.0 && (at.1 - row(i)).abs() < 1.0);
     assert_eq!(case["strokes"], left.count(), "{}", case["name"]);
+  }
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_text_tool_tip_selects_and_eraser_erases() {
+  let (_dir, notebook, _, app, mut c) = open_fixture("pen-text-eraser");
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "hello world"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  for y in [300.0, 360.0] {
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 700.0, "y": y, "t_ms": 10.0}]}));
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": [{"x": 780.0, "y": y, "t_ms": 20.0}]}));
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": [{"x": 780.0, "y": y, "t_ms": 30.0}]}));
+  }
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["text_caret"], Value::Null);
+
+  // pen tip drags across the text box and creates a real text selection
+  let down = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 100.0}]}));
+  assert_eq!(down["route"], "pointer", "tip routes through pen events: {down}");
+  assert_eq!(down["inking"], true, "tip owns contact: {down}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 140.0}]}));
+  let up = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 180.0}]}));
+  assert_eq!(up["inking"], false, "lift closes text selection drag: {up}");
+  let after_tip = state(&mut c);
+  let selected = after_tip["text_caret"]["selected"]
+    .as_str()
+    .unwrap_or_else(|| panic!("tip must select text: {after_tip}"))
+    .to_string();
+  assert!(!selected.is_empty(), "real text selection: {after_tip}");
+  // hovering move after lift must not change the selection
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 620.0, "y": 248.0, "t_ms": 220.0}]}));
+  assert_eq!(
+    state(&mut c)["text_caret"]["selected"].as_str(),
+    Some(selected.as_str()),
+    "hover after lift does not extend selection"
+  );
+
+  // side button and eraser end erase with the text tool too, showing the eraser while active
+  for (label, flag, y, t0) in [("barrel", "barrel", 300.0, 300.0), ("eraser", "eraser", 360.0, 500.0)] {
+    let down = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", flag: true,
+      "samples": [{"x": 700.0, "y": y, "t_ms": t0}]}));
+    assert_eq!(down["route"], "pointer", "{label} routed: {down}");
+    assert_eq!(down["inking"], true, "{label} erases: {down}");
+    assert_eq!(state(&mut c)["shown_tool"], "eraser", "{label} shows eraser");
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", flag: true,
+      "samples": [{"x": 780.0, "y": y, "t_ms": t0 + 30.0}]}));
+    let up = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+      "samples": [{"x": 780.0, "y": y, "t_ms": t0 + 60.0}]}));
+    assert_eq!(up["inking"], false, "{label} ends on lift: {up}");
+    assert_eq!(state(&mut c)["shown_tool"], "text", "{label} back to text");
+  }
+  quit(app, c, &notebook);
+  let left = stroke_starts(&notebook)
+    .into_iter()
+    .filter(|(_, at)| at.0 > 690.0 && at.1 >= 290.0 && at.1 <= 370.0)
+    .count();
+  assert_eq!(left, 0, "both strokes were erased under the text tool");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_text_tool_switches_mid_contact_and_reenters() {
+  let dir = tempfile::tempdir().unwrap();
+  let notebook = fixture_notebook(dir.path());
+  let (app, mut c) = start_fixture_env(dir.path(), &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "hello world"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  for y in [300.0, 360.0, 420.0] {
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 700.0, "y": y, "t_ms": 10.0}]}));
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": [{"x": 780.0, "y": y, "t_ms": 20.0}]}));
+    c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": [{"x": 780.0, "y": y, "t_ms": 30.0}]}));
+  }
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // One contact: tip (select text) -> barrel (erase y=300) -> tip (select text) -> barrel again (erase y=360) -> up
+  let down = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 100.0}]}));
+  assert_eq!(down["inking"], true, "tip down: {down}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 555.0, "y": 248.0, "t_ms": 140.0}]}));
+  let s1 = state(&mut c);
+  assert!(
+    s1["text_caret"]["selected"].as_str().is_some_and(|s| !s.is_empty()),
+    "tip phase 1 selected text: {s1}"
+  );
+
+  // Press barrel mid-contact (> 50 ms after down -> Switches): ends selection, starts erasing stroke at y=300
+  let to_barrel = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 200.0}]}));
+  assert_eq!(to_barrel["inking"], true, "tip->barrel keeps erasing: {to_barrel}");
+  assert_eq!(state(&mut c)["shown_tool"], "eraser");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 240.0}]}));
+
+  // Release barrel mid-contact (> 50 ms -> Switches): stops erasing, selects text in box again
+  let to_tip = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 320.0}]}));
+  assert_eq!(to_tip["inking"], true, "barrel->tip selects text: {to_tip}");
+  assert_eq!(state(&mut c)["shown_tool"], "text");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 360.0}]}));
+  let s2 = state(&mut c);
+  assert!(
+    s2["text_caret"]["selected"].as_str().is_some_and(|s| !s.is_empty()),
+    "barrel->tip selected text: {s2}"
+  );
+
+  // Second barrel press before lift: switches back to erasing and removes stroke at y=360
+  let second_barrel = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 360.0, "t_ms": 440.0}]}));
+  assert_eq!(
+    second_barrel["inking"], true,
+    "second barrel press erases: {second_barrel}"
+  );
+  assert_eq!(state(&mut c)["shown_tool"], "eraser");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 360.0, "t_ms": 480.0}]}));
+  let up = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 780.0, "y": 360.0, "t_ms": 520.0}]}));
+  assert_eq!(up["inking"], false);
+  assert_eq!(state(&mut c)["shown_tool"], "text");
+
+  // Separate contact: barrel down (erases y=420) -> release barrel mid-contact -> select text -> lift
+  let bdown = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 700.0, "y": 420.0, "t_ms": 700.0}]}));
+  assert_eq!(bdown["inking"], true);
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 420.0, "t_ms": 740.0}]}));
+  let rel = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 820.0}]}));
+  assert_eq!(rel["inking"], true);
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 860.0}]}));
+  let up2 = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 900.0}]}));
+  assert_eq!(up2["inking"], false);
+  let s3 = state(&mut c);
+  assert!(
+    s3["text_caret"]["selected"].as_str().is_some_and(|s| !s.is_empty()),
+    "barrel->tip->up keeps selection: {s3}"
+  );
+
+  quit(app, c, &notebook);
+  let left = stroke_starts(&notebook)
+    .into_iter()
+    .filter(|(_, at)| at.0 > 690.0 && at.1 >= 290.0 && at.1 <= 430.0)
+    .count();
+  assert_eq!(left, 0, "all three strokes erased across switches and re-entry");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_page_scrolls_after_the_pen_tried_to_erase_in_a_read_only_file() {
+  let dir = tempfile::tempdir().unwrap();
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture_env(dir.path(), &source, &[("OXNOTE_PEN_INPUT", "1")]);
+  let wheel = json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"});
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 100.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 130.0}]}));
+  let before = origin(&state(&mut c)).1;
+  c.ok(wheel);
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(origin(&state(&mut c)).1 > before, "the wheel scrolls");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_text_tool_cancel_in_each_phase() {
+  let dir = tempfile::tempdir().unwrap();
+  let notebook = fixture_notebook(dir.path());
+  {
+    let mut store = Store::open(FsStorage::new(&notebook), Uuid::parse_str(DEVICE).unwrap()).unwrap();
+    let section = store.notebook().sections()[0].1.id;
+    store.apply(vec![page_op(section, "Second", "z0")], 0).unwrap();
+  }
+  let (app, mut c) = start_fixture_env(dir.path(), &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "hello world"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // 1. Cancel during tip selection closes the selection drag
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 100.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 545.0, "y": 248.0, "t_ms": 130.0}]}));
+  let sel_before = state(&mut c)["text_caret"]["selected"].clone();
+  let cancelled = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+  assert_eq!(cancelled["inking"], false, "cancel ends tip selection: {cancelled}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 620.0, "y": 248.0, "t_ms": 160.0}]}));
+  assert_eq!(
+    state(&mut c)["text_caret"]["selected"],
+    sel_before,
+    "moves after cancel do not extend selection"
+  );
+
+  // 2. Cancel during barrel erasing
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 200.0}]}));
+  assert_eq!(state(&mut c)["shown_tool"], "eraser");
+  let cancelled = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+  assert_eq!(cancelled["inking"], false, "cancel ends barrel erase: {cancelled}");
+  assert_eq!(state(&mut c)["shown_tool"], "text");
+
+  // 3. Cancel during eraser-end erasing
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "eraser": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 300.0}]}));
+  assert_eq!(state(&mut c)["shown_tool"], "eraser");
+  let cancelled = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+  assert_eq!(cancelled["inking"], false, "cancel ends eraser-end erase: {cancelled}");
+  assert_eq!(state(&mut c)["shown_tool"], "text");
+
+  // 4. Cancel after tip -> barrel switch
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 400.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 500.0}]}));
+  assert_eq!(state(&mut c)["shown_tool"], "eraser");
+  let cancelled = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+  assert_eq!(cancelled["inking"], false, "cancel after tip->barrel: {cancelled}");
+  assert_eq!(state(&mut c)["shown_tool"], "text");
+
+  // 5. Cancel after barrel -> tip switch
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 600.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 700.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 545.0, "y": 248.0, "t_ms": 740.0}]}));
+  let sel_before = state(&mut c)["text_caret"]["selected"].clone();
+  let cancelled = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+  assert_eq!(cancelled["inking"], false, "cancel after barrel->tip: {cancelled}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 620.0, "y": 248.0, "t_ms": 780.0}]}));
+  assert_eq!(
+    state(&mut c)["text_caret"]["selected"],
+    sel_before,
+    "moves after cancel of barrel->tip do not extend selection"
+  );
+
+  // 6. Tool change mid-contact leaves no selection open
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 800.0}]}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 840.0}]}));
+  assert_eq!(mv["inking"], false, "tool change closed text selection: {mv}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 880.0}]}));
+
+  // 7. Page change mid-contact leaves no selection or stroke open
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 900.0}]}));
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 940.0}]}));
+  assert_eq!(mv["inking"], false, "page change closed text selection: {mv}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 980.0}]}));
+
+  quit(app, c, &notebook);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_text_tool_button_switch_after_page_notebook_or_tool_change_is_silent() {
+  let dir = tempfile::tempdir().unwrap();
+  let notebook1 = fixture_notebook(dir.path());
+  {
+    let mut store = Store::open(FsStorage::new(&notebook1), Uuid::parse_str(DEVICE).unwrap()).unwrap();
+    let section = store.notebook().sections()[0].1.id;
+    store.apply(vec![page_op(section, "Second", "z0")], 0).unwrap();
+  }
+  let dir2 = tempfile::tempdir().unwrap();
+  let notebook2 = dir2.path().join("other.oxnote");
+  {
+    let mut store = Store::create(
+      FsStorage::new(&notebook2),
+      oxnote_core::NotebookId::new(),
+      Uuid::parse_str(DEVICE).unwrap(),
+    )
+    .unwrap();
+    let sec_id = oxnote_core::SectionId::new();
+    let sec = section_op(sec_id, "S");
+    let page = page_op(sec_id, "Other", "a0");
+    store.apply(vec![sec, page], 0).unwrap();
+  }
+
+  let (app, mut c) = start_fixture_env(dir.path(), &notebook1, &[("OXNOTE_PEN_INPUT", "1")]);
+  // Put a stroke and a text box on page 1 (index 1) of notebook1
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "page two"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 700.0, "y": 300.0, "t_ms": 10.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": [{"x": 780.0, "y": 300.0, "t_ms": 20.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": [{"x": 780.0, "y": 300.0, "t_ms": 30.0}]}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // Also put a stroke and text box on notebook2
+  c.ok(json!({"cmd": "open", "path": notebook2.to_str().unwrap()}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "other book"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 700.0, "y": 300.0, "t_ms": 10.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": [{"x": 780.0, "y": 300.0, "t_ms": 20.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": [{"x": 780.0, "y": 300.0, "t_ms": 30.0}]}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // Back to notebook1 page 0
+  c.ok(json!({"cmd": "open", "path": notebook1.to_str().unwrap()}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+
+  // 1a. Page change: tip down on page 0 -> switch to page 1 -> press barrel over stroke: must NOT erase on page 1
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 100.0}]}));
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 200.0}]}));
+  assert_eq!(
+    mv["inking"], false,
+    "barrel after page change must not start erasing: {mv}"
+  );
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 240.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 280.0}]}));
+
+  // 1b. Page change (reverse direction): barrel down on page 0 -> switch to page 1 -> release barrel over text box
+  c.ok(json!({"cmd": "page", "index": 0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 300.0}]}));
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 400.0}]}));
+  assert_eq!(
+    mv["inking"], false,
+    "release barrel after page change must stay silent: {mv}"
+  );
+  assert_eq!(
+    state(&mut c)["text_caret"],
+    Value::Null,
+    "must not open text box on page 1"
+  );
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 440.0}]}));
+
+  // 2. Tool change: tip down on Text -> switch to Pen -> press barrel: must NOT erase on page 1
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 500.0}]}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 600.0}]}));
+  assert_eq!(mv["inking"], false, "barrel after tool change must stay silent: {mv}");
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 640.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 680.0}]}));
+
+  // 3a. Notebook change: tip down on notebook1 -> open notebook2 -> press barrel over stroke: must NOT erase
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 700.0}]}));
+  c.ok(json!({"cmd": "open", "path": notebook2.to_str().unwrap()}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 700.0, "y": 300.0, "t_ms": 800.0}]}));
+  assert_eq!(
+    mv["inking"], false,
+    "barrel after notebook change must stay silent: {mv}"
+  );
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "barrel": true,
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 840.0}]}));
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 780.0, "y": 300.0, "t_ms": 880.0}]}));
+
+  // 3b. Notebook change (reverse direction): barrel down on notebook2 -> open notebook1 -> release barrel
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "barrel": true,
+    "samples": [{"x": 500.0, "y": 500.0, "t_ms": 900.0}]}));
+  c.ok(json!({"cmd": "open", "path": notebook1.to_str().unwrap()}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mv = c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move",
+    "samples": [{"x": 522.0, "y": 248.0, "t_ms": 1000.0}]}));
+  assert_eq!(
+    mv["inking"], false,
+    "release barrel after notebook change must stay silent: {mv}"
+  );
+  assert_eq!(state(&mut c)["text_caret"], Value::Null);
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up",
+    "samples": [{"x": 565.0, "y": 248.0, "t_ms": 1040.0}]}));
+
+  quit(app, c, &notebook1);
+  // Both strokes (on notebook1 page 1 and notebook2) survived untouched
+  for (label, nb) in [("notebook1", &notebook1), ("notebook2", &notebook2)] {
+    let kept = stroke_starts(nb)
+      .into_iter()
+      .filter(|(_, at)| at.0 > 690.0 && (at.1 - 300.0).abs() < 5.0)
+      .count();
+    assert_eq!(kept, 1, "{label} stroke must survive silenced contacts");
   }
 }
 

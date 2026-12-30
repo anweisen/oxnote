@@ -613,11 +613,23 @@ the reason from the capability table (`contracts/missing.json`, which a native t
 
 A pen with Ctrl held draws on the web too, as on the desktop: it was taken for a mouse and moved the page.
 
-Differs (open on the desktop): with the Text tool the desktop treats the pen as a mouse, while the web follows the
-shared rule and erases with the side button and the eraser end.
-
-Open, checks: Windows with the real pen (side button pressed in the air, before the touch and while drawing: as before);
-on macOS the desktop app does not read a pen yet, so there is nothing to check.
+Platforms (2026-12-30):
+- Windows: done in code (`PenInput::route_pen` owns every pen contact from touch to lift for all tools including Text;
+  with the Text tool, the tip runs `text_down`/`text_drag`, the side button and eraser end erase, and `PenButtons`
+  switches between them mid-contact in both directions; page, notebook and cancelled-text tool changes silence the old
+  contact until its lift; lost capture clears the eraser indicator; a second pen is swallowed without changing the
+  toolbar or promoting to mouse; a repeated landing of the same pen id after a missed lift recovers in the shared
+  `InputRouter` without losing written ink; a routed `WM_POINTERDOWN` activates an inactive window and gives the GPUI
+  parent keyboard focus explicitly; Space held still promotes to mouse for panning). Open: check with a real S Pen on
+  Windows (in the air, before touch, mid-stroke, and under the Text tool including inactive-window focus).
+  Also there: if Windows ever ends a pen contact without a lift, a leave or a lost capture, a pen with another id is
+  ignored until the first one is seen again (as before this change). Look in the raw events whether that happens.
+- Linux: not affected (the GPUI readback host does not read pen input yet; desktop automation tests run the shared
+  `PenInput::route_pen` path under Xvfb).
+- macOS: not affected (the GPUI readback host does not read pen input yet).
+- Web: done (uses the shared `PenButtons` rule, including erasing with the side button and eraser end under the Text
+  tool; `contacts.js` already ends the previous contact on a repeated `pointerdown` of the same id, saving its stroke).
+  Open: real-pen check in browsers that report the side button.
 
 Report: in the web app the eraser is only chosen if the side button is held before the pen comes near the screen. Pressed
 while the pen hovers or draws, it is ignored.

@@ -37,7 +37,7 @@ use crate::hover;
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
-use crate::pen::{Lasso, PadGesture, PenEvent, TextTouch, TextTouchEffect, guide};
+use crate::pen::{Lasso, PadGesture, PenEvent, PenInput, TextTouch, TextTouchEffect, guide};
 use crate::rest::RestTimer;
 use crate::settings::SettingsFile;
 use crate::stats::Samples;
@@ -342,8 +342,8 @@ struct Viewer {
   /// Ctrl or Cmd is held: the mouse pans.
   ctrl: bool,
   /// Routes mouse and automation pointers when the host has no pen input of its own (everywhere but the Windows
-  /// child window).
-  router: InputRouter,
+  /// Fallback pen/router state when the host does not own native pen input (used by mouse and automation).
+  fallback_pen: Rc<PenInput>,
   /// The router pointer id of the mouse button held over the canvas.
   mouse: Option<u32>,
   notices: Messages,
@@ -727,11 +727,10 @@ impl Viewer {
     if !trace::on() {
       self.trace_note = None;
     }
-    if let Some(pen) = self.host.pen_input() {
-      pen.forget_stroke();
-    }
+    self.pen_state().forget_stroke();
     self.cancel_text_touch();
-    self.text_selecting = false;
+    self.cancel_text_selecting();
+    self.inking = false;
     if let (Some(doc), Some(id)) = (&mut self.doc, page) {
       match doc.editor.open_page(id) {
         // it asks for what is done below
@@ -1722,7 +1721,7 @@ impl Viewer {
       self.set_page_bounds(bounds);
     }
     if let (Some(doc), Some(pen)) = (&mut self.doc, self.host.pen_input()) {
-      let routed = !self.space && !self.blank && self.tool != Some(Tool::Text);
+      let routed = !self.space && !self.blank;
       pen.sync_after_edit(&mut doc.editor, self.tool, routed, snapped);
     }
     // one that was asked for and is not shown yet
@@ -1742,7 +1741,7 @@ impl Viewer {
     self.drain_pen(cx);
     self.flush_commands(None, None, cx);
     self.cancel_text_touch();
-    self.text_selecting = false;
+    self.cancel_text_selecting();
     self.tool = tool;
     match tool {
       Some(t) => self.edit(cx, |e| e.set_tool(t)),
@@ -1864,10 +1863,7 @@ impl Viewer {
 
   /// Whether a pen, finger or mouse button is down on the canvas, or fingers on a trackpad move it.
   fn touched(&self) -> bool {
-    let pressed = match self.host.pen_input() {
-      Some(pen) => pen.router.borrow().pressed(),
-      None => self.router.pressed(),
-    };
+    let pressed = self.pen_state().router.borrow().pressed();
     pressed || self.inking || self.drag.is_some() || self.gestures.active(Instant::now())
   }
 
@@ -1944,13 +1940,15 @@ impl Viewer {
     }
   }
 
+  /// The host's pen state when it sees pointers itself, else the viewer's own (shared by mouse and automation).
+  pub(super) fn pen_state(&self) -> Rc<PenInput> {
+    self.host.pen_input().unwrap_or_else(|| self.fallback_pen.clone())
+  }
+
   /// The host's router when it has pen input (pointers from the window, the mouse and automation meet there), else
   /// the viewer's own.
   fn with_router<R>(&mut self, f: impl FnOnce(&mut InputRouter) -> R) -> R {
-    match self.host.pen_input() {
-      Some(pen) => f(&mut pen.router.borrow_mut()),
-      None => f(&mut self.router),
-    }
+    f(&mut self.pen_state().router.borrow_mut())
   }
 
   /// An action of the user's own: finger strokes before it are not a palm.
@@ -2077,9 +2075,9 @@ impl Viewer {
       return;
     }
     self.mouse = None;
-    self.text_selecting = false;
     // `Ignore`: a pen took over, its gesture is not the mouse's to end
     if self.with_router(|r| r.up(id)) == Route::Pointer {
+      self.text_selecting = false;
       self.pointer_up(cx);
     }
   }
@@ -2094,7 +2092,7 @@ impl Viewer {
       self.drag = None;
       self.gestures.clear();
       self.cancel_text_touch();
-      self.text_selecting = false;
+      self.cancel_text_selecting();
       self.dismiss_tooltip(cx);
       let keeps = self.keeps_tool();
       if let Some(back) = self.tool_keys.blur(keeps) {
@@ -2242,6 +2240,13 @@ impl Viewer {
     }
   }
 
+  fn cancel_text_selecting(&mut self) {
+    if std::mem::take(&mut self.text_selecting) {
+      self.inking = false;
+      self.pen_state().silence_contact();
+    }
+  }
+
   fn ignore_pending_text_touch(&mut self) {
     if matches!(self.text_touch, Some(TextTouch::Pending { .. })) {
       self.text_touch = Some(TextTouch::Ignored);
@@ -2336,7 +2341,9 @@ impl Viewer {
     // nothing begins while a gesture before it waits
     let refused = result.is_err() && !began;
     if refused && let Some(pen) = self.host.pen_input() {
+      // silent until its lift, which then says nothing either
       pen.forget_stroke();
+      self.inking = false;
     }
     self.edit_ended(result, refused.then_some(undone));
     self.edited(cx);
@@ -2361,6 +2368,10 @@ impl Viewer {
   /// Pen input the host received outside GPUI (Windows `WM_POINTER`), fed to the editor like the mouse.
   fn drain_pen(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
+    self.drain_pen_from(&pen, cx);
+  }
+
+  pub(super) fn drain_pen_from(&mut self, pen: &PenInput, cx: &mut Context<Self>) {
     let mut moved = false;
     let mut direct_pan = pen.direct_pan();
     for e in pen.drain() {
@@ -2392,6 +2403,7 @@ impl Viewer {
     }
     match e {
       PenEvent::Down(kind, sample) => {
+        self.text_selecting = false;
         self.tool_keys.used();
         self.dismiss_tooltip(cx);
         self.focus_canvas = true;
@@ -2410,6 +2422,16 @@ impl Viewer {
           self.text_touch = Some(TextTouch::down(sample));
           return;
         }
+        if self.tool == Some(Tool::Text) && kind == PointerKind::Pen {
+          if self.blank || self.refuse_paused(cx) {
+            return;
+          }
+          self.inking = true;
+          self.text_selecting = true;
+          self.host.hover().point(None);
+          self.text_down(oxnote_core::Point::new(sample.x, sample.y), cx);
+          return;
+        }
         // refused: the rest of this gesture finds no gesture in the editor and does nothing
         if self.refuse_paused(cx) {
           return;
@@ -2425,6 +2447,12 @@ impl Viewer {
           self.apply_text_touch(effect, true, cx);
           return;
         }
+        if self.text_selecting {
+          if let Some(s) = samples.iter().rev().find(|s| !s.predicted) {
+            self.text_drag(oxnote_core::Point::new(s.x, s.y), cx);
+          }
+          return;
+        }
         trace::input("draw");
         self.rest.sample(Instant::now());
         self.sync_text_lines(|ed| ed.text_lines_for_eraser(&samples));
@@ -2432,6 +2460,9 @@ impl Viewer {
       }
       PenEvent::Up => {
         self.inking = false;
+        if std::mem::take(&mut self.text_selecting) {
+          return;
+        }
         if let Some(touch) = self.text_touch.take() {
           let effect = touch.up();
           self.apply_text_touch(effect, false, cx);
@@ -2442,6 +2473,9 @@ impl Viewer {
       }
       PenEvent::UpAt(t_ms) => {
         self.inking = false;
+        if std::mem::take(&mut self.text_selecting) {
+          return;
+        }
         if let Some(touch) = self.text_touch.take() {
           let effect = touch.up();
           self.apply_text_touch(effect, false, cx);
@@ -2452,6 +2486,9 @@ impl Viewer {
       }
       PenEvent::PalmCancel => {
         self.inking = false;
+        if std::mem::take(&mut self.text_selecting) {
+          return;
+        }
         if let Some(touch) = self.text_touch.take() {
           if matches!(touch, TextTouch::Dragging) {
             self.edit(cx, |ed| ed.palm_cancel());
@@ -2462,6 +2499,9 @@ impl Viewer {
       }
       PenEvent::Cancel => {
         self.inking = false;
+        if std::mem::take(&mut self.text_selecting) {
+          return;
+        }
         if self.text_touch.take().is_some() {
           return;
         }
@@ -2549,24 +2589,28 @@ impl Viewer {
 
   /// Tells the host what the pointers do now and how ink looks.
   fn sync_pen(&mut self) {
-    let routed = !self.space && self.tool != Some(Tool::Text);
+    let routed = !self.space;
     let editor = self.doc.as_ref().filter(|_| routed && !self.blank).map(|d| &d.editor);
     let (mut tips, wet) = hover::taken(editor, self.tool);
     if self.ctrl {
       tips.mouse = None;
     }
     self.host.hover().set_tips(tips);
-    if let Some(pen) = self.host.pen_input() {
-      pen.set_tool(routed, self.tool.is_some(), wet);
-      pen.set_touch_routed(!self.space);
-      let lasso = tips.pen == Some(Tip::Lasso);
-      match self.doc.as_mut() {
-        Some(doc) => pen.sync_lasso(&mut doc.editor, lasso),
-        None => {
-          pen.set_lasso(Lasso::Off);
-          pen.set_lassoing(false);
+    match self.host.pen_input() {
+      Some(pen) => {
+        pen.set_tool(routed, self.tool.is_some(), wet);
+        pen.set_touch_routed(!self.space);
+        let lasso = tips.pen == Some(Tip::Lasso);
+        match self.doc.as_mut() {
+          Some(doc) => pen.sync_lasso(&mut doc.editor, lasso),
+          None => {
+            pen.set_lasso(Lasso::Off);
+            pen.set_lassoing(false);
+          }
         }
       }
+      None if self.automation.is_some() => self.fallback_pen.set_tool(routed, self.tool.is_some(), None),
+      None => {}
     }
   }
 
@@ -3557,8 +3601,9 @@ impl Viewer {
     // input still queued and a stroke in progress belong to the page they were made on
     self.drain_pen(cx);
     self.cancel_text_touch();
-    self.text_selecting = false;
+    self.cancel_text_selecting();
     self.pointer_up(cx);
+    self.pen_state().forget_stroke();
     self.flush_commands(None, None, cx);
     let mut saved = self.save_doc();
     if saved.is_err() {
@@ -3643,10 +3688,8 @@ impl Viewer {
   fn clear_canvas(&mut self) {
     self.blank = true;
     self.cancel_text_touch();
-    self.text_selecting = false;
-    if let Some(pen) = self.host.pen_input() {
-      pen.forget_stroke();
-    }
+    self.cancel_text_selecting();
+    self.pen_state().forget_stroke();
     self.sync_pen();
     self.drop_for_pause();
     self.ready = None;
@@ -4930,7 +4973,7 @@ pub fn run(mut opts: Options) {
               drag: None,
               space: false,
               ctrl: false,
-              router: InputRouter::default(),
+              fallback_pen: Rc::default(),
               mouse: None,
               notices: Messages::new(lang),
               failures: Messages::new(lang),
@@ -5030,11 +5073,10 @@ pub fn run(mut opts: Options) {
             let (mode, pen_seen) = (settings.touch, settings.pen_seen);
             let expected = crate::pen::pen_expected();
             v.nav.set_reduced_motion(crate::pen::reduced_motion());
-            v.router = InputRouter::new(mode, pen_seen);
-            v.router.set_pen_expected(expected);
+            v.pen_state().set_touch(mode, pen_seen);
+            v.pen_state().router.borrow_mut().set_pen_expected(expected);
+            v.sync_pen();
             if let Some(pen) = v.host.pen_input() {
-              pen.set_touch(mode, pen_seen);
-              pen.router.borrow_mut().set_pen_expected(expected);
               cx.spawn(async move |this, cx| {
                 loop {
                   pen.wait().await;

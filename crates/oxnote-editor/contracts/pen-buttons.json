@@ -104,6 +104,17 @@
       ]
     },
     {
+      "name": "a drawn stroke whose lift got lost is kept when the same pen lands again",
+      "strokes": 2,
+      "events": [
+        { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 20, "tip": "on", "kind": "pen", "step": "goes_on" },
+        { "t": 500, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 520, "tip": "on", "kind": "pen", "step": "goes_on" },
+        { "t": 600, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
       "name": "a contact taken for over that goes on is a new stroke, with the buttons as they are then",
       "strokes": 1,
       "events": [

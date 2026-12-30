@@ -6,12 +6,12 @@
 //! nothing, or the old picture stretched, until the next frame is composed.
 //!
 //! The child owns input over the canvas. Pen and touch (`WM_POINTER`) are routed by the [`InputRouter`] in
-//! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
-//! to the editor (with the coalesced history): the pen with every tool but text (with the hand it writes with the
-//! editor's tool), touch with a drawing tool; the stroke in progress is drawn and presented right in the window
-//! procedure, without waiting for GPUI, and so are the line of the lasso and the page moved by one finger. Mouse
-//! messages, and pen or touch acting as a mouse otherwise (the text tool, touch with the hand), are posted to the GPUI
-//! window with its coordinates, where the mouse meets the same router.
+//! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Pen contacts go
+//! through [`PenInput::route_pen`] for all tools including Text (where the tip selects text and the side button or
+//! eraser end erases, switching mid-contact via the shared rule), and touch goes through [`PenInput::route_touch`];
+//! the stroke in progress is drawn and presented right in the window procedure, without waiting for GPUI, and so are
+//! the line of the lasso and the page moved by one finger. Mouse messages, and pen or touch promoted while Space is
+//! held, are posted to the GPUI window with its coordinates, where the mouse meets the same router.
 //!
 //! The tip of a hovering pen or mouse ([`Hover`]) is the system cursor, which follows the pointer without a frame. Where
 //! it cannot be ([`tip_cursor`]) it is drawn from the window procedure as well; the cursor is hidden exactly while the
@@ -32,7 +32,6 @@ use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
 use oxnote_core::Rect;
 use oxnote_editor::pen::{PenButtons, PenFlags};
-use oxnote_editor::route::{Button, Device, Press, Route};
 use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
@@ -45,8 +44,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-  GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
-  VK_SHIFT,
+  GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+  VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
   GetPointerDeviceRects, GetPointerInfo, GetPointerInfoHistory, GetPointerPenInfo, GetPointerPenInfoHistory,
@@ -62,7 +61,7 @@ use super::watch::Watch;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
-use crate::pen::{PenEvent, PenInput, TouchAction, TouchPhase, pen_tip};
+use crate::pen::{PenAction, PenEvent, PenInput, PenPhase, TouchAction, TouchPhase};
 use crate::tickets::Tickets;
 use crate::tip_cursor::{self, Cursors, Pointer, Way};
 use crate::trace;
@@ -200,12 +199,14 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
       }
       WM_POINTERCAPTURECHANGED => {
         let id = (wparam.0 & 0xffff) as u32;
-        if shared.pen_id.get() == Some(id) {
-          shared.pen.buttons(PenButtons::ends);
-        }
         if shared.pen.capture_lost(id, &shared.inking) {
           show_hover(&shared, hwnd);
           return LRESULT(0);
+        }
+        if shared.pen_id.get() == Some(id) && shared.inking.get().is_none() {
+          shared.pen.buttons(PenButtons::ends);
+          shared.pen.show_kind(PointerKind::Pen);
+          show_hover(&shared, hwnd);
         }
       }
       WM_INPUT => {
@@ -374,18 +375,33 @@ fn client_px(p: &POINTER_INFO, hwnd: HWND) -> (f32, f32) {
   )
 }
 
+/// Brings the top-level GPUI window to the foreground and gives it Win32 keyboard focus when a routed pointer lands
+/// on the child canvas while the window is inactive or unfocused: promoted mouse clicks do this via `DefWindowProcW`,
+/// whereas handled `WM_POINTERDOWN` messages do not. Must run with nothing in `shared` borrowed, as both Win32 calls
+/// send synchronous messages.
+fn activate_parent(shared: &Shared) {
+  let Some(parent) = shared.parent.get() else { return };
+  // SAFETY: `parent` is our top-level GPUI window on this thread; during `WM_POINTERDOWN` Win32 allows foreground activation.
+  unsafe {
+    if GetForegroundWindow() != parent {
+      let _ = SetForegroundWindow(parent);
+    }
+    if GetFocus() != parent {
+      let _ = SetFocus(Some(parent));
+    }
+  }
+}
+
 fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   if msg == WM_POINTERLEAVE {
-    shared.hover.pen(None, Instant::now());
-    shared.hover.pen_left();
-    pen.promoted(id, true);
-    pen.router.borrow_mut().pen_leave();
-    pen.buttons(|b| b.reports(None));
-    pen.show_kind(PointerKind::Pen);
+    if shared.inking.get().is_none_or(|active| active == id) {
+      shared.hover.pen(None, Instant::now());
+      shared.hover.pen_left();
+    }
+    pen.route_pen(id, PenPhase::Leave, PenFlags::default(), (0.0, 0.0), 0, &shared.inking);
     return false;
   }
-  shared.pen_id.set(Some(id));
   let mut latest = POINTER_PEN_INFO::default();
   if unsafe { GetPointerPenInfo(id, &mut latest) }.is_err() {
     return false;
@@ -396,71 +412,43 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     latest.penFlags & PEN_FLAG_BARREL != 0,
     latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0,
   );
-  let kind = pen.buttons(|b| b.kind(held));
-  pen.show_kind(kind);
-  let hovers = msg == WM_POINTERUPDATE && !flags.contains(POINTER_FLAG_INCONTACT) && shared.inking.get().is_none();
-  let at = (hovers && !flags.contains(POINTER_FLAG_CANCELED)).then(|| (kind, client_px(&info, hwnd)));
-  shared.hover.pen(at, Instant::now());
-  if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
-    return false;
-  }
-  let t = info.dwTime as f64;
-  let first = !pen.router.borrow().pen_seen();
-  let route = match msg {
-    WM_POINTERDOWN => pen.router.borrow_mut().down(
-      id,
-      Device::Pen,
-      client_px(&info, hwnd),
-      t,
-      Press {
-        hand: !pen.tool(),
-        button: Button::Primary,
-        ctrl: false,
-        contact_mm: None,
-      },
-    ),
-    WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) && !flags.contains(POINTER_FLAG_CANCELED) => {
-      pen.router.borrow_mut().moved(id, client_px(&info, hwnd))
-    }
-    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => {
-      pen.router.borrow_mut().pen_hover(t);
-      Route::Ignore
-    }
-    _ => pen.router.borrow_mut().up(id),
+  let at = client_px(&info, hwnd);
+  let canceled = flags.contains(POINTER_FLAG_CANCELED);
+  let in_contact = flags.contains(POINTER_FLAG_INCONTACT);
+  let phase = match msg {
+    WM_POINTERDOWN => PenPhase::Down,
+    WM_POINTERUPDATE if canceled => PenPhase::Cancel,
+    WM_POINTERUPDATE if in_contact => PenPhase::Move,
+    WM_POINTERUPDATE => PenPhase::Hover,
+    _ if canceled => PenPhase::Cancel,
+    _ => PenPhase::Up,
   };
-  // a palm that drew before the pen came: the touch stroke in progress and those from just before go
-  let palm = pen.router.borrow_mut().take_palm();
-  let inking_touch = shared.inking.get().is_some_and(|i| i != id);
-  for e in crate::pen::palm_events(palm, inking_touch, route == Route::CancelThenPointer) {
-    if e == PenEvent::PalmCancel {
-      shared.inking.set(None);
-    }
-    pen.push(e);
+  let action = pen.route_pen(id, phase, held, at, info.dwTime, &shared.inking);
+  if shared.inking.get().is_none_or(|active| active == id) {
+    shared.pen_id.set(Some(id));
+    let hover = match action {
+      PenAction::Hover(kind) => Some((kind, at)),
+      _ => None,
+    };
+    shared.hover.pen(hover, Instant::now());
   }
-  if first && pen.router.borrow().pen_seen() {
-    pen.push(PenEvent::PenSeen);
+  let (kind, step) = match action {
+    PenAction::Handled | PenAction::Cancelled => return true,
+    PenAction::Hover(_) | PenAction::Promote => return false,
+    PenAction::Pointer { kind, step } => (kind, step),
+  };
+  if phase == PenPhase::Down {
+    activate_parent(shared);
   }
-  let inking = shared.inking.get() == Some(id);
-  match route {
-    // hovering: a stroke in progress keeps the messages, otherwise they move the mouse; a second pen is swallowed
-    Route::Ignore | Route::Gesture | Route::Release | Route::View { .. } => return inking || msg == WM_POINTERDOWN,
-    _ => {}
+  if phase == PenPhase::Up {
+    pen.push_pen(kind, step, Vec::new(), Some(info.dwTime));
+    return true;
   }
-  if let Some(e) = crate::pen::takeover(route, shared.inking.get().is_some()) {
-    if e == PenEvent::PalmCancel {
-      shared.inking.set(None);
-    }
-    pen.push(e);
-  }
-  if msg == WM_POINTERDOWN && !pen.routed() {
-    // acts as the mouse: the router gets the mouse messages Windows makes from it instead
-    pen.promote(id);
+  let Some(view) = pen.view() else {
+    pen.buttons(PenButtons::ends);
+    pen.capture_lost(id, &shared.inking);
     return false;
-  }
-  if !inking && msg != WM_POINTERDOWN {
-    return false;
-  }
-  let Some(view) = pen.view() else { return false };
+  };
   // coalesced samples since the last message, newest first
   let mut n = 0u32;
   let mut history = Vec::new();
@@ -480,17 +468,15 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let mut origin = POINT::default();
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
   let samples: Vec<Sample> = history.iter().map(|i| pen_sample(i, origin, &view)).collect();
-  let tip = pen_tip(
-    msg == WM_POINTERDOWN,
-    msg == WM_POINTERUPDATE && flags.contains(POINTER_FLAG_INCONTACT),
-    flags.contains(POINTER_FLAG_CANCELED),
-  );
-  let step = pen.buttons(|b| b.step(kind, tip, info.dwTime));
-  if let Some(end) = crate::pen::switched(step, info.dwTime) {
-    pen.push(end);
-    return ink(shared, hwnd, WM_POINTERDOWN, id, kind, flags, samples);
+  pen.push_pen(kind, step, samples, None);
+  if pen.has_wet() {
+    let since = shared.wet_drawn.get().map(|t| t.elapsed());
+    if crate::pen::draws_now(more_samples(hwnd), since) {
+      shared.wet_drawn.set(Some(Instant::now()));
+      render_wet(shared);
+    }
   }
-  ink(shared, hwnd, msg, id, kind, flags, samples)
+  true
 }
 
 /// A finger: pans and zooms, or draws like the pen, or acts as the mouse (returns false), as the router says.

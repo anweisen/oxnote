@@ -13,7 +13,7 @@ use std::time::Duration;
 use oxnote_canvas::{View, nav};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::hint::By;
-use oxnote_editor::pen::{PenButtons, PenStep, PenTip};
+use oxnote_editor::pen::{PenButtons, PenFlags, PenStep, PenTip};
 use oxnote_editor::route::{
   Button, Device, InputRouter, Palm, Press, Route, TWO_FINGERS_MS, TWO_FINGERS_PX, TouchMode,
 };
@@ -115,6 +115,32 @@ pub fn guide(points: Vec<InkPoint>) -> Stroke {
     flat_ends: false,
     points: points.into(),
   }
+}
+
+/// Phase of a pen pointer event from the host window or automation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenPhase {
+  Hover,
+  Down,
+  Move,
+  Up,
+  Cancel,
+  Leave,
+}
+
+/// What the host does after [`PenInput::route_pen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenAction {
+  /// Handled (swallowed second pen, leave cleanup, or hover during an active contact).
+  Handled,
+  /// Pen hovers with no active contact: Windows moves the cursor and shows the tip for `kind`.
+  Hover(PointerKind),
+  /// Contact acts as the mouse (while Space is held): Windows synthesizes mouse messages.
+  Promote,
+  /// Contact goes to the editor: push samples via [`PenInput::push_pen`] with `kind` and `step`.
+  Pointer { kind: PointerKind, step: PenStep },
+  /// Active contact ended with Cancel (`PenEvent::Cancel` already pushed).
+  Cancelled,
 }
 
 /// Phase of a touch pointer message from the host window.
@@ -261,7 +287,7 @@ pub struct PenInput {
   /// Two fingers zoomed since `view`: only the app knows where that leads.
   zoomed: Cell<bool>,
   lasso: Cell<Lasso>,
-  /// Pen input goes to the editor (any tool but text, also the hand); otherwise it acts as a mouse.
+  /// Pen input goes through [`PenEvent`] (all tools including Text and hand); false promotes to mouse (Space held).
   routed: Cell<bool>,
   /// Touch input promotes to Windows mouse messages (only while Space is held for mouse drag-pan).
   touch_promoted: Cell<bool>,
@@ -274,6 +300,8 @@ pub struct PenInput {
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
   buttons: Cell<PenButtons>,
+  /// The held contact was cut off by a page, notebook or tool change and stays silent until its lift.
+  silenced: Cell<bool>,
   /// Pointers handed to Windows to act as the mouse: their messages bypass the router until they lift.
   promoted: RefCell<Vec<u32>>,
 }
@@ -388,8 +416,9 @@ impl PenInput {
   }
 
   /// Cleans up a pointer whose capture was stolen (`WM_POINTERCAPTURECHANGED` or missed lift on leave) without
-  /// needing `GetPointerInfo`: forgets promoted state, removes `id` from [`InputRouter`], and cancels any in-flight
-  /// gesture on `id`. Returns true when `id` was tracked by oxnote rather than promoted to Windows.
+  /// needing `GetPointerInfo`: forgets promoted state, removes `id` from [`InputRouter`], clears pen button state
+  /// and indicator when `id` owns the contact, and cancels any active gesture on `id`. Returns true when `id` was
+  /// tracked by oxnote rather than promoted to Windows.
   #[cfg_attr(not(windows), allow(dead_code, reason = "called by the Windows host"))]
   pub fn capture_lost(&self, id: u32, inking: &Cell<Option<u32>>) -> bool {
     if self.promoted(id, true) {
@@ -398,10 +427,201 @@ impl PenInput {
     let route = self.router.borrow_mut().up(id);
     if inking.get() == Some(id) {
       inking.set(None);
-      self.push(PenEvent::Cancel);
+      let was_silenced = self.silenced.replace(false);
+      self.buttons(PenButtons::ends);
+      self.show_kind(PointerKind::Pen);
+      if !was_silenced {
+        self.push(PenEvent::Cancel);
+      }
       return true;
     }
     route != Route::Ignore
+  }
+
+  /// Routes one pen pointer event through [`InputRouter`] and [`PenButtons`], shared by the Windows window procedure
+  /// and desktop automation. Emits side-effect events (`Erases`, `PalmCancel`, `Retract`, `PenSeen`, takeover `Up`,
+  /// mid-contact switch `UpAt`/`Cancel`, and active `Cancel`) directly into `self`.
+  pub fn route_pen(
+    &self,
+    id: u32,
+    phase: PenPhase,
+    held: PenFlags,
+    at_px: (f32, f32),
+    t_ms: u32,
+    inking: &Cell<Option<u32>>,
+  ) -> PenAction {
+    if phase == PenPhase::Leave {
+      if self.promoted(id, true) {
+        return PenAction::Handled;
+      }
+      if inking.get().is_some_and(|other| other != id) {
+        return PenAction::Handled;
+      }
+      if inking.get() == Some(id) {
+        inking.set(None);
+        let was_silenced = self.silenced.replace(false);
+        self.buttons(PenButtons::ends);
+        self.router.borrow_mut().up(id);
+        if !was_silenced {
+          self.push(PenEvent::Cancel);
+        }
+      }
+      self.router.borrow_mut().pen_leave();
+      self.buttons(|b| b.reports(None));
+      self.show_kind(PointerKind::Pen);
+      return PenAction::Handled;
+    }
+    if phase != PenPhase::Down && self.promoted(id, matches!(phase, PenPhase::Up | PenPhase::Cancel)) {
+      return PenAction::Promote;
+    }
+    let t = f64::from(t_ms);
+    let (route, palm, pen_seen) = {
+      let mut router = self.router.borrow_mut();
+      let first = !router.pen_seen();
+      let route = match phase {
+        PenPhase::Down => router.down(
+          id,
+          Device::Pen,
+          at_px,
+          t,
+          Press {
+            hand: !self.tool(),
+            button: Button::Primary,
+            ctrl: false,
+            contact_mm: None,
+          },
+        ),
+        PenPhase::Move => router.moved(id, at_px),
+        PenPhase::Hover => {
+          router.pen_hover(t);
+          Route::Ignore
+        }
+        PenPhase::Up | PenPhase::Cancel => router.up(id),
+        PenPhase::Leave => unreachable!(),
+      };
+      let palm = router.take_palm();
+      (route, palm, first && router.pen_seen())
+    };
+    let inking_touch = inking.get().is_some_and(|i| i != id);
+    if (palm.cancel || route == Route::CancelThenPointer) && inking_touch {
+      inking.set(None);
+      self.silenced.set(false);
+      self.push(PenEvent::PalmCancel);
+    }
+    if let Some(since) = palm.retract_since {
+      self.push(PenEvent::Retract(since));
+    }
+    if pen_seen {
+      self.push(PenEvent::PenSeen);
+    }
+    let active = inking.get() == Some(id);
+    if phase == PenPhase::Hover {
+      if inking.get().is_some() {
+        return PenAction::Handled;
+      }
+      let kind = self.buttons(|b| b.kind(held));
+      self.show_kind(kind);
+      return PenAction::Hover(kind);
+    }
+    if !matches!(phase, PenPhase::Up | PenPhase::Cancel) {
+      match route {
+        Route::Ignore | Route::Gesture | Route::Release | Route::View { .. } => {
+          return PenAction::Handled;
+        }
+        _ => {}
+      }
+    }
+    if phase == PenPhase::Down {
+      let was_silenced = self.silenced.replace(false);
+      if let Some(e) = takeover(route, inking.get().is_some()) {
+        inking.set(None);
+        if !was_silenced {
+          self.push(e);
+        }
+      }
+      let kind = self.buttons(|b| b.kind(held));
+      self.show_kind(kind);
+      if !self.routed() {
+        self.promote(id);
+        return PenAction::Promote;
+      }
+      let step = self.buttons(|b| b.step(kind, PenTip::Lands, t_ms));
+      inking.set(Some(id));
+      return PenAction::Pointer { kind, step };
+    }
+    match phase {
+      PenPhase::Move => {
+        if !active || self.silenced.get() {
+          return PenAction::Handled;
+        }
+        let kind = self.buttons(|b| b.kind(held));
+        self.show_kind(kind);
+        let step = self.buttons(|b| b.step(kind, PenTip::On, t_ms));
+        if let Some(end) = switched(step, t_ms) {
+          self.push(end);
+        }
+        PenAction::Pointer { kind, step }
+      }
+      PenPhase::Up => {
+        if !active {
+          return PenAction::Handled;
+        }
+        inking.set(None);
+        let was_silenced = self.silenced.replace(false);
+        let kind = self.buttons(|b| b.kind(held));
+        self.show_kind(kind);
+        let step = self.buttons(|b| b.step(kind, PenTip::Air, t_ms));
+        if was_silenced {
+          return PenAction::Handled;
+        }
+        PenAction::Pointer { kind, step }
+      }
+      PenPhase::Cancel => {
+        if !active {
+          return PenAction::Handled;
+        }
+        inking.set(None);
+        let was_silenced = self.silenced.replace(false);
+        self.buttons(PenButtons::ends);
+        self.show_kind(PointerKind::Pen);
+        if was_silenced {
+          return PenAction::Handled;
+        }
+        self.push(PenEvent::Cancel);
+        PenAction::Cancelled
+      }
+      PenPhase::Down | PenPhase::Hover | PenPhase::Leave => unreachable!(),
+    }
+  }
+
+  /// Pushes the gesture events for a routed [`PenAction::Pointer`] (`Down`, `Move`, or `Up`).
+  pub fn push_pen(&self, kind: PointerKind, step: PenStep, samples: Vec<Sample>, up_at: Option<u32>) {
+    match step {
+      PenStep::Begins | PenStep::Restarts | PenStep::Switches => {
+        let mut iter = samples.into_iter();
+        if let Some(first) = iter.next() {
+          self.push(PenEvent::Down(kind, first));
+          let rest: Vec<Sample> = iter.collect();
+          if !rest.is_empty() {
+            self.push(PenEvent::Move(rest));
+          }
+        }
+      }
+      PenStep::GoesOn => {
+        if !samples.is_empty() {
+          self.push(PenEvent::Move(samples));
+        }
+      }
+      PenStep::Lifts | PenStep::Air => {
+        if !samples.is_empty() {
+          self.push(PenEvent::Move(samples));
+        }
+        self.push(match up_at {
+          Some(t) => PenEvent::UpAt(t),
+          None => PenEvent::Up,
+        });
+      }
+    }
   }
 
   /// Routes one touch pointer message through [`InputRouter`], handling promoted pointers, palm/two-finger
@@ -511,9 +731,18 @@ impl PenInput {
     self.promoted.borrow_mut().push(id);
   }
 
+  /// Whether `id` is currently promoted to Windows mouse messages.
+  pub fn is_promoted(&self, id: u32) -> bool {
+    let promoted = self.promoted.borrow();
+    !promoted.is_empty() && promoted.contains(&id)
+  }
+
   /// Whether `id` acts as the mouse; `ends` (it lifted, was cancelled or left) forgets it.
   pub fn promoted(&self, id: u32, ends: bool) -> bool {
     let mut promoted = self.promoted.borrow_mut();
+    if promoted.is_empty() {
+      return false;
+    }
     let Some(i) = promoted.iter().position(|p| *p == id) else {
       return false;
     };
@@ -531,10 +760,24 @@ impl PenInput {
     }
   }
 
-  /// The page changes under a stroke in progress, which the editor drops: nothing of it is drawn on the next page.
+  /// Silences the contact currently held in the router until its lift, cancel, leave, or a fresh landing of the same
+  /// id (after a page, notebook, or cancelled-text tool change).
+  pub fn silence_contact(&self) {
+    if self.router.borrow().pressed() {
+      self.silenced.set(true);
+      self.buttons(PenButtons::ends);
+      self.show_kind(PointerKind::Pen);
+    } else {
+      self.silenced.set(false);
+    }
+  }
+
+  /// The page changes under a stroke in progress, which the editor drops: nothing of it is drawn on the next page,
+  /// and the held contact stays silent until its lift.
   pub fn forget_stroke(&self) {
     *self.wet.borrow_mut() = None;
     *self.snapped.borrow_mut() = None;
+    self.silence_contact();
   }
 
   pub fn push(&self, e: PenEvent) {
@@ -641,16 +884,6 @@ impl PenInput {
   /// Resolves when events are queued.
   pub fn wait(self: &Rc<Self>) -> Wait {
     Wait(self.clone())
-  }
-}
-
-/// Where the tip of a pen is, from what the pointer message says: `lands` is the message of the touch itself.
-#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows host"))]
-pub fn pen_tip(lands: bool, in_contact: bool, cancelled: bool) -> PenTip {
-  match (lands, in_contact && !cancelled) {
-    (true, _) => PenTip::Lands,
-    (_, true) => PenTip::On,
-    _ => PenTip::Air,
   }
 }
 
@@ -839,7 +1072,6 @@ impl Future for Wait {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_editor::pen::PenFlags;
   use oxnote_editor::route::{Device, Press};
 
   const MOUSE: u32 = 0xb000_0001;
@@ -1549,7 +1781,7 @@ mod tests {
     );
   }
 
-  /// The shared cases as the window procedure hands them over: pointer flags in, events for the app out.
+  /// The shared cases through `PenInput::route_pen`: pointer flags in, actions and events out.
   #[test]
   fn pen_buttons_arrive_as_the_shared_rule_says() {
     let file: serde_json::Value =
@@ -1557,34 +1789,452 @@ mod tests {
     for case in file["cases"].as_array().unwrap() {
       let pen = PenInput::default();
       pen.set_tool(true, true, Some(InkStyle::pen()));
+      let inking = Cell::new(None);
       let mut shows = false;
       for e in case["events"].as_array().unwrap() {
         let is = |name: &str| e[name].as_bool().unwrap_or(false);
         if let Some(report) = e.get("report") {
           pen.buttons(|b| b.reports(report.as_bool()));
         }
-        if is("lost") {
-          pen.buttons(PenButtons::ends);
-        }
-        let kind = pen.buttons(|b| b.kind(PenFlags::new(is("barrel"), is("eraser"))));
-        pen.show_kind(kind);
         let t = e["t"].as_u64().unwrap() as u32;
-        let tip = pen_tip(e["tip"] == "lands", e["tip"] != "air", false);
-        let end = switched(pen.buttons(|b| b.step(kind, tip, t)), t);
+        let held = PenFlags::new(is("barrel"), is("eraser"));
+        let down = inking.get().is_some();
+        let phase = match e["tip"].as_str().unwrap() {
+          _ if is("lost") => PenPhase::Cancel,
+          "lands" => PenPhase::Down,
+          "on" if !down => PenPhase::Down,
+          "on" => PenPhase::Move,
+          _ if down => PenPhase::Up,
+          _ => PenPhase::Hover,
+        };
+        let action = pen.route_pen(1, phase, held, (10.0, 10.0), t, &inking);
+        let mut end = None;
         for told in pen.drain() {
-          let PenEvent::Erases(on) = told else { panic!("{told:?}") };
-          shows = on;
+          match told {
+            PenEvent::Erases(on) => shows = on,
+            PenEvent::PenSeen | PenEvent::Up => {}
+            PenEvent::Cancel | PenEvent::UpAt(_) => end = Some(told),
+            other => panic!("{}: {other:?}", case["name"]),
+          }
         }
         assert_eq!(shows, is("shows"), "{}: {e}", case["name"]);
-        let expected = match e["step"].as_str().unwrap() {
-          "restarts" => Some(PenEvent::Cancel),
-          "switches" => Some(PenEvent::UpAt(t)),
-          _ => None,
+        let expected_step = match e["step"].as_str().unwrap() {
+          "air" => PenStep::Air,
+          "begins" => PenStep::Begins,
+          "goes_on" => PenStep::GoesOn,
+          "restarts" => PenStep::Restarts,
+          "switches" => PenStep::Switches,
+          "lifts" => PenStep::Lifts,
+          other => panic!("unknown step {other}"),
         };
-        assert_eq!(end, expected, "{}: {e}", case["name"]);
+        match action {
+          PenAction::Pointer { step, .. } => assert_eq!(step, expected_step, "{}: {e}", case["name"]),
+          PenAction::Hover(_) => assert_eq!(expected_step, PenStep::Air, "{}: {e}", case["name"]),
+          PenAction::Cancelled => assert!(is("lost"), "{}: {e}", case["name"]),
+          other => panic!("{}: unexpected {other:?} for {e}", case["name"]),
+        }
+        if !is("lost") {
+          let expected_end = match expected_step {
+            PenStep::Restarts => Some(PenEvent::Cancel),
+            PenStep::Switches => Some(PenEvent::UpAt(t)),
+            _ => None,
+          };
+          assert_eq!(end, expected_end, "{}: {e}", case["name"]);
+        }
       }
     }
-    assert_eq!(pen_tip(false, true, true), PenTip::Air, "cancelled");
+  }
+
+  #[test]
+  fn route_pen_owns_text_tool_contact_and_switches_both_ways() {
+    let pen = PenInput::default();
+    // Text tool: routed = true, tool = true, no ink style (so no wet ink is drawn)
+    pen.set_tool(true, true, None);
+    let inking = Cell::new(None);
+    let s = |x: f32, t: u32| Sample::new(x, 20.0, t);
+    let barrel = PenFlags::new(true, false);
+    let eraser = PenFlags::new(false, true);
+    let tip = PenFlags::default();
+
+    // Hover with barrel shows eraser without starting a contact
+    assert_eq!(
+      pen.route_pen(7, PenPhase::Hover, barrel, (10.0, 20.0), 0, &inking),
+      PenAction::Hover(PointerKind::Eraser)
+    );
+    assert_eq!(inking.get(), None);
+    assert_eq!(pen.drain(), vec![PenEvent::PenSeen, PenEvent::Erases(true)]);
+
+    // One contact: tip -> barrel -> tip -> barrel again -> lift (no promotion, one owner throughout)
+    let a = pen.route_pen(7, PenPhase::Down, tip, (10.0, 20.0), 100, &inking);
+    assert_eq!(
+      a,
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins
+      }
+    );
+    assert_eq!(inking.get(), Some(7));
+    assert!(!pen.is_promoted(7));
+    pen.push_pen(PointerKind::Pen, PenStep::Begins, vec![s(10.0, 100)], None);
+    assert!(!pen.has_wet(), "text tool draws no wet ink");
+    assert_eq!(
+      pen.drain(),
+      vec![PenEvent::Erases(false), PenEvent::Down(PointerKind::Pen, s(10.0, 100))]
+    );
+
+    // Tip -> barrel (> 50 ms -> Switches)
+    let a = pen.route_pen(7, PenPhase::Move, barrel, (20.0, 20.0), 200, &inking);
+    assert_eq!(
+      a,
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Switches
+      }
+    );
+    pen.push_pen(PointerKind::Eraser, PenStep::Switches, vec![s(20.0, 200)], None);
+    assert_eq!(
+      pen.drain(),
+      vec![
+        PenEvent::Erases(true),
+        PenEvent::UpAt(200),
+        PenEvent::Down(PointerKind::Eraser, s(20.0, 200)),
+      ]
+    );
+
+    // Barrel -> tip (> 50 ms -> Switches)
+    let a = pen.route_pen(7, PenPhase::Move, tip, (30.0, 20.0), 300, &inking);
+    assert_eq!(
+      a,
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Switches
+      }
+    );
+    pen.push_pen(PointerKind::Pen, PenStep::Switches, vec![s(30.0, 300)], None);
+    assert_eq!(
+      pen.drain(),
+      vec![
+        PenEvent::Erases(false),
+        PenEvent::UpAt(300),
+        PenEvent::Down(PointerKind::Pen, s(30.0, 300)),
+      ]
+    );
+
+    // Second barrel press before lift (< 50 ms -> Restarts)
+    let a = pen.route_pen(7, PenPhase::Move, barrel, (40.0, 20.0), 320, &inking);
+    assert_eq!(
+      a,
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Restarts
+      }
+    );
+    pen.push_pen(PointerKind::Eraser, PenStep::Restarts, vec![s(40.0, 320)], None);
+    assert_eq!(
+      pen.drain(),
+      vec![
+        PenEvent::Erases(true),
+        PenEvent::Cancel,
+        PenEvent::Down(PointerKind::Eraser, s(40.0, 320)),
+      ]
+    );
+
+    // Lift ends contact and frees router
+    let a = pen.route_pen(7, PenPhase::Up, tip, (40.0, 20.0), 400, &inking);
+    assert_eq!(
+      a,
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Lifts
+      }
+    );
+    pen.push_pen(PointerKind::Pen, PenStep::Lifts, vec![], Some(400));
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed(), "router clean after lift");
+    assert_eq!(pen.drain(), vec![PenEvent::Erases(false), PenEvent::UpAt(400)]);
+
+    // Eraser end down -> cancel cleans up router, inking, and buttons
+    assert_eq!(
+      pen.route_pen(8, PenPhase::Down, eraser, (10.0, 20.0), 500, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Begins
+      }
+    );
+    assert_eq!(
+      pen.route_pen(8, PenPhase::Cancel, tip, (10.0, 20.0), 530, &inking),
+      PenAction::Cancelled
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed(), "router clean after cancel");
+    assert_eq!(
+      pen.drain(),
+      vec![PenEvent::Erases(true), PenEvent::Erases(false), PenEvent::Cancel]
+    );
+
+    // Leave while active (missed lift) cancels contact and clears router and eraser indicator
+    assert_eq!(
+      pen.route_pen(9, PenPhase::Down, barrel, (10.0, 20.0), 600, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Begins
+      }
+    );
+    pen.drain();
+    assert_eq!(
+      pen.route_pen(9, PenPhase::Leave, tip, (0.0, 0.0), 0, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed(), "router clean after missed-lift leave");
+    assert_eq!(pen.drain(), vec![PenEvent::Cancel, PenEvent::Erases(false)]);
+
+    // Space held (routed = false): promotes contact to mouse, leaves router free, stays promoted until lift
+    pen.set_tool(false, true, None);
+    assert_eq!(
+      pen.route_pen(10, PenPhase::Down, barrel, (10.0, 20.0), 700, &inking),
+      PenAction::Promote
+    );
+    assert_eq!(inking.get(), None);
+    assert!(pen.is_promoted(10));
+    assert!(!pen.router.borrow().pressed(), "promoted pointer left router");
+    assert!(pen.drain().is_empty(), "no eraser shown while Space is held");
+    // Even if Space is released mid-pan, the promoted contact stays promoted until lift
+    pen.set_tool(true, true, None);
+    assert_eq!(
+      pen.route_pen(10, PenPhase::Move, barrel, (20.0, 20.0), 720, &inking),
+      PenAction::Promote
+    );
+    assert_eq!(
+      pen.route_pen(10, PenPhase::Up, tip, (20.0, 20.0), 740, &inking),
+      PenAction::Promote
+    );
+    assert!(!pen.is_promoted(10));
+    // Next contact after lift is routed normally again
+    assert_eq!(
+      pen.route_pen(11, PenPhase::Down, tip, (10.0, 20.0), 800, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins
+      }
+    );
+    assert_eq!(
+      pen.route_pen(11, PenPhase::Cancel, tip, (10.0, 20.0), 810, &inking),
+      PenAction::Cancelled
+    );
+    pen.drain();
+
+    // Second pen while first pen is down is swallowed without disrupting the active contact
+    assert_eq!(
+      pen.route_pen(12, PenPhase::Down, tip, (10.0, 20.0), 900, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins
+      }
+    );
+    assert_eq!(
+      pen.route_pen(13, PenPhase::Down, barrel, (50.0, 50.0), 910, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(inking.get(), Some(12));
+    assert_eq!(
+      pen.route_pen(12, PenPhase::Up, tip, (15.0, 20.0), 950, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Lifts
+      }
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed());
+  }
+
+  #[test]
+  fn page_or_tool_change_silences_contact_until_lift() {
+    let pen = PenInput::default();
+    pen.set_tool(true, true, None);
+    let inking = Cell::new(None);
+    let tip = PenFlags::default();
+    let barrel = PenFlags::new(true, false);
+
+    // Tip down -> forget_stroke (page/notebook change) -> pressing barrel stays silent until lift
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Down, tip, (10.0, 20.0), 100, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins,
+      }
+    );
+    pen.drain();
+    pen.forget_stroke();
+    pen.drain();
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Move, barrel, (20.0, 20.0), 200, &inking),
+      PenAction::Handled,
+      "barrel press after page change must stay silent"
+    );
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Move, tip, (30.0, 20.0), 300, &inking),
+      PenAction::Handled,
+      "barrel release after page change must stay silent"
+    );
+    assert!(pen.drain().is_empty(), "no Down/UpAt/Erases emitted while silenced");
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Up, tip, (30.0, 20.0), 350, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed());
+    assert!(pen.drain().is_empty(), "silenced lift emits no UpAt on the new page");
+
+    // Barrel down -> forget_stroke -> releasing barrel and pressing again stays silent until lift
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Down, barrel, (10.0, 20.0), 400, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Begins,
+      }
+    );
+    pen.drain();
+    pen.forget_stroke();
+    assert_eq!(pen.drain(), vec![PenEvent::Erases(false)]);
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Move, tip, (20.0, 20.0), 500, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Move, barrel, (30.0, 20.0), 600, &inking),
+      PenAction::Handled
+    );
+    assert!(pen.drain().is_empty());
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Up, tip, (30.0, 20.0), 650, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed());
+
+    // Next fresh contact after lift works normally
+    assert_eq!(
+      pen.route_pen(3, PenPhase::Down, tip, (10.0, 20.0), 700, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins,
+      }
+    );
+    assert_eq!(
+      pen.route_pen(3, PenPhase::Up, tip, (10.0, 20.0), 720, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Lifts,
+      }
+    );
+  }
+
+  #[test]
+  fn capture_lost_with_barrel_clears_eraser_indicator() {
+    let pen = PenInput::default();
+    pen.set_tool(true, true, None);
+    let inking = Cell::new(None);
+    let barrel = PenFlags::new(true, false);
+
+    assert_eq!(
+      pen.route_pen(4, PenPhase::Down, barrel, (10.0, 20.0), 100, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Begins,
+      }
+    );
+    assert_eq!(pen.drain(), vec![PenEvent::PenSeen, PenEvent::Erases(true)]);
+    assert!(pen.capture_lost(4, &inking));
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed());
+    assert_eq!(
+      pen.drain(),
+      vec![PenEvent::Erases(false), PenEvent::Cancel],
+      "lost capture clears PenButtons::shown (Erases(false)) and cancels"
+    );
+    // Pressing barrel on a subsequent hover re-emits Erases(true)
+    assert_eq!(
+      pen.route_pen(4, PenPhase::Hover, barrel, (15.0, 20.0), 200, &inking),
+      PenAction::Hover(PointerKind::Eraser)
+    );
+    assert_eq!(pen.drain(), vec![PenEvent::Erases(true)]);
+  }
+
+  #[test]
+  fn second_pen_never_changes_toolbar_or_promotes() {
+    let pen = PenInput::default();
+    pen.set_tool(true, true, None);
+    let inking = Cell::new(None);
+    let tip = PenFlags::default();
+    let barrel = PenFlags::new(true, false);
+
+    // Pen 1 lands with tip (no eraser shown)
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Down, tip, (10.0, 20.0), 100, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Begins,
+      }
+    );
+    assert_eq!(pen.drain(), vec![PenEvent::PenSeen]);
+
+    // Pen 2 lands, moves, lifts, and leaves with barrel held: swallowed, never promotes, never flashes Erases
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Down, barrel, (50.0, 50.0), 120, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Move, barrel, (60.0, 50.0), 140, &inking),
+      PenAction::Handled,
+      "second pen move must not Promote"
+    );
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Up, barrel, (60.0, 50.0), 160, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Leave, tip, (0.0, 0.0), 170, &inking),
+      PenAction::Handled
+    );
+    assert!(pen.drain().is_empty(), "second pen must emit no Erases or Cancel");
+    assert_eq!(inking.get(), Some(1));
+
+    // Pen 1 switches to barrel, then Pen 2 leaves / loses capture: Pen 1 keeps Erases(true) and ownership
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Move, barrel, (20.0, 20.0), 200, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Eraser,
+        step: PenStep::Switches,
+      }
+    );
+    assert_eq!(pen.drain(), vec![PenEvent::Erases(true), PenEvent::UpAt(200)]);
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Hover, tip, (80.0, 80.0), 210, &inking),
+      PenAction::Handled
+    );
+    assert_eq!(
+      pen.route_pen(2, PenPhase::Leave, tip, (0.0, 0.0), 220, &inking),
+      PenAction::Handled
+    );
+    assert!(!pen.capture_lost(2, &inking));
+    assert!(
+      pen.drain().is_empty(),
+      "second pen leave/capture_lost must not clear pen 1"
+    );
+    assert_eq!(inking.get(), Some(1));
+
+    // Pen 1 lifts cleanly
+    assert_eq!(
+      pen.route_pen(1, PenPhase::Up, tip, (25.0, 20.0), 260, &inking),
+      PenAction::Pointer {
+        kind: PointerKind::Pen,
+        step: PenStep::Lifts,
+      }
+    );
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed());
+    assert_eq!(pen.drain(), vec![PenEvent::Erases(false)]);
   }
 
   #[test]

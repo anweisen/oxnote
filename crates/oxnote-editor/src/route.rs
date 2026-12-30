@@ -100,7 +100,7 @@ pub enum Route {
   Pointer,
   /// The pen takes over: the touch stroke in progress (a palm that landed first) is cancelled, then as `Pointer`.
   CancelThenPointer,
-  /// The mouse gesture in progress ends, then as `Pointer`.
+  /// The mouse or previous same-id pen gesture in progress ends, then as `Pointer`.
   EndThenPointer,
   /// The pointer drags the view; later `moved` returns `View`, `up` returns `Pointer`.
   Pan,
@@ -300,6 +300,11 @@ impl InputRouter {
         // fingers on the page now are a resting hand: their pan stops
         self.end_gesture();
         let route = match self.primary {
+          Some(Primary {
+            id: old,
+            device: Device::Pen,
+            ..
+          }) if old == id => Route::EndThenPointer,
           Some(Primary {
             device: Device::Pen, ..
           }) => return Route::Ignore,
@@ -810,6 +815,29 @@ mod tests {
       r.down(PEN + 1, Device::Pen, (5.0, 5.0), 1.0, draw_press()),
       Route::Ignore
     );
+  }
+
+  #[test]
+  fn same_pen_down_after_missed_lift_ends_previous_and_begins_new() {
+    let mut r = InputRouter::default();
+    assert_eq!(
+      r.down(PEN, Device::Pen, (10.0, 10.0), 0.0, draw_press()),
+      Route::Pointer
+    );
+    assert_eq!(r.moved(PEN, (20.0, 10.0)), Route::Pointer);
+    // missed lift: the same pen id lands again -> ends the previous contact and starts a fresh one
+    assert_eq!(
+      r.down(PEN, Device::Pen, (50.0, 50.0), 500.0, draw_press()),
+      Route::EndThenPointer
+    );
+    assert_eq!(r.moved(PEN, (60.0, 50.0)), Route::Pointer);
+    // a different pen is still ignored
+    assert_eq!(
+      r.down(PEN + 1, Device::Pen, (70.0, 50.0), 510.0, draw_press()),
+      Route::Ignore
+    );
+    assert_eq!(r.up(PEN), Route::Pointer);
+    assert!(!r.pressed());
   }
 
   #[test]

@@ -107,7 +107,7 @@ fn pen_buttons() {
         PenStep::Lifts => "lifts",
       };
       assert_eq!(e["step"], step, "{at}");
-      strokes += u32::from(draws && matches!(step, "lifts" | "switches"));
+      strokes += u32::from(draws && matches!(step, "lifts" | "switches" | "begins"));
       draws = kind == PointerKind::Pen && (draws || step != "air") && step != "lifts";
     }
     assert_eq!(case["strokes"], strokes, "{}", case["name"]);
