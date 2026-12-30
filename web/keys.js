@@ -3,7 +3,7 @@
 import { shortcut, shortcuts } from "./pkg/oxnote_web.js";
 
 const { lang } = window.oxLang;
-const mac = /Mac|iP(hone|ad)/.test(navigator.platform);
+export const mac = /Mac|iP(hone|ad)/.test(navigator.platform);
 let ready = false;
 const tables = new Map();
 

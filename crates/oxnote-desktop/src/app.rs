@@ -456,6 +456,8 @@ struct Viewer {
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_label: chrome::SyncButton,
+  pending_since: Option<Instant>,
+  pending_timer: Option<gpui::Task<()>>,
   sync_open: bool,
   seen_conflicts: oxnote_store::SeenConflicts,
   presented: oxnote_store::SeenConflicts,
@@ -722,13 +724,10 @@ impl Viewer {
       saving: None,
       save_again: false,
     });
-    self.sync = self
-      .doc
-      .as_ref()
-      .and_then(|d| d.editor.store())
-      .map(|s| s.sync_status());
-    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts);
+    self.pending_since = None;
+    self.pending_timer = None;
     self.update_sync();
+    self.glyphs.cancel_for_stroke();
     self.watch_folder(cx);
     self.deliver_pdf_tiles(cx);
     self.select(first, cx);
@@ -2743,6 +2742,9 @@ impl Viewer {
 
   /// The editor stores a text box after a pause; it needs its clock advanced until then.
   fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+    if !self.inking {
+      self.track_writes(cx);
+    }
     let needs = self.doc.as_ref().is_some_and(|d| d.editor.needs_tick());
     if !needs || self.tick_scheduled {
       return;
@@ -2890,21 +2892,66 @@ impl Viewer {
   }
 
   fn update_sync(&mut self) {
-    let prev = self.sync_label.state;
     self.sync = self
       .doc
       .as_ref()
       .and_then(|d| d.editor.store())
       .map(|s| s.sync_status());
-    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts);
+    self.resolve_sync();
+    let why = sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store()));
+    self.refused &= why.is_some();
+    self.paused = why.map(Into::into);
+  }
+
+  fn write_state(&self) -> oxnote_store::WriteState {
+    let ms = self
+      .pending_since
+      .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32);
+    oxnote_store::WriteState::of(false, self.waiting.is_some(), ms)
+  }
+
+  fn track_writes(&mut self, cx: &mut Context<Self>) {
+    let pending = self.doc.as_ref().is_some_and(|d| {
+      d.editor.needs_tick() || d.editor.has_waiting() || d.editor.store().is_some_and(|s| s.has_unwritten_ops())
+    });
+    if !pending {
+      self.pending_since = None;
+      self.pending_timer = None;
+    } else if self.pending_since.is_none() {
+      self.pending_since = Some(Instant::now());
+      self.pending_timer = Some(cx.spawn(async move |this, cx| {
+        cx.background_executor()
+          .timer(Duration::from_millis(oxnote_store::WriteState::DELAY_MS.into()))
+          .await;
+        let _ = this.update(cx, |this, cx| {
+          this.resolve_sync();
+          cx.notify();
+        });
+      }));
+    }
+    if self.sync_label.write != self.write_state() {
+      self.resolve_sync();
+      cx.notify();
+    }
+  }
+
+  fn resolve_sync(&mut self) {
+    let prev = self.sync_label.state;
+    let host = oxnote_store::SyncHost {
+      write: self.write_state(),
+      no_destination: self
+        .doc
+        .as_ref()
+        .and_then(|d| d.editor.store())
+        .is_some_and(|s| s.is_read_only()),
+      ..Default::default()
+    };
+    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts, host);
     if self.doc.is_some() && prev != self.sync_label.state {
       self
         .glyphs
         .start_sync(prev, self.sync_label.state, self.palette(), self.inking, Instant::now());
     }
-    let why = sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store()));
-    self.refused &= why.is_some();
-    self.paused = why.map(Into::into);
   }
 
   fn mark_conflicts_seen(&mut self, cx: &mut Context<Self>) {
@@ -2954,9 +3001,14 @@ impl Viewer {
     if self.doc.is_none() {
       return;
     }
-    let ok = self.save_edits().is_ok();
+    let saved = self.save_edits();
+    self.track_writes(cx);
     self.update_sync();
-    if ok {
+    if let Err(why) = saved {
+      if !self.inking {
+        self.fail(why);
+      }
+    } else if self.sync_label.write == oxnote_store::WriteState::Saved && self.commands.is_empty() {
       self
         .glyphs
         .start_confirm(self.shown_sync_state(), self.inking, Instant::now());
@@ -3489,11 +3541,17 @@ impl Viewer {
       |s| format::sync_summary(self.lang, s),
     );
     let state = self.shown_sync_state();
+    let summary = if self.sync_label.write.explains(state) || state == oxnote_store::SyncState::Paused {
+      self.sync_label.tooltip.to_string()
+    } else {
+      summary
+    };
     let show_seen = self.sync_label.can_mark_seen;
-    let show_retry = matches!(
-      state,
-      oxnote_store::SyncState::Paused | oxnote_store::SyncState::OnDevice
-    ) && self.doc.as_ref().is_some_and(|d| d.editor.store().is_some());
+    let show_retry = self.sync_label.write == oxnote_store::WriteState::Failed
+      || matches!(
+        state,
+        oxnote_store::SyncState::Paused | oxnote_store::SyncState::OnDevice
+      ) && self.doc.as_ref().is_some_and(|d| d.editor.store().is_some());
     div()
       .id("sync-panel")
       .w(self.panel_width(window))
@@ -3666,6 +3724,7 @@ impl Viewer {
       }
       Err(e) => self.refreshed(Some(Text::new(|l| format::editor_error(l, &e)))),
     }
+    self.track_writes(cx);
     done
   }
 
@@ -5271,7 +5330,14 @@ pub fn run(mut opts: Options) {
               hits_after_paint: false,
               hits_steps: 0,
               sync: None,
-              sync_label: chrome::SyncButton::of(lang, None, &oxnote_store::SeenConflicts::default()),
+              sync_label: chrome::SyncButton::of(
+                lang,
+                None,
+                &oxnote_store::SeenConflicts::default(),
+                Default::default(),
+              ),
+              pending_since: None,
+              pending_timer: None,
               sync_open: false,
               seen_conflicts: oxnote_store::SeenConflicts::default(),
               presented: Default::default(),

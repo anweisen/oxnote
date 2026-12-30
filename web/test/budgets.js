@@ -814,7 +814,7 @@ async function syncPanelWhileDrawing(page, check) {
     const v = window.oxnote.viewer();
     const read = v.sync_status.bind(v);
     window.__reads = 0;
-    v.sync_status = (lang) => (window.__reads++, read(lang));
+    v.sync_status = (...args) => (window.__reads++, read(...args));
     window.oxnote.setTool("pen");
   });
   if (await page.locator("#sync").isHidden()) {

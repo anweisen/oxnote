@@ -6,7 +6,7 @@ import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
 import { MOTION, SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, morph } from "./icons.js";
-import { actionOf, focusedByKey, heldWith, keysReady } from "./keys.js";
+import { actionOf, focusedByKey, heldWith, keysReady, mac } from "./keys.js";
 import { closeMenu, menuAnchor, openMenu, renewMenu } from "./menu.js";
 import { ask, modalOpen } from "./modal.js";
 import { dismissHint, hintsInput } from "./hints.js";
@@ -169,7 +169,9 @@ const pointersDown = contacts({
     return DRAWS;
   },
   changed() {
+    const wasDrawing = inking;
     inking = pointersDown.drawing !== null;
+    if (wasDrawing && !inking && folder && pendingSince === null) trackWrites(unsaved());
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
     // in a task of its own: the lift is being handled
@@ -565,6 +567,35 @@ let syncStale = false;
 let syncOps = 0;
 // last resolved sync JSON and state, so animations and live announcements fire only on a real change
 let lastSync = null;
+let pendingSince = null;
+let writeDeadline = null;
+let writeFailure = null;
+
+function readSync() {
+  const age = pendingSince === null ? undefined : Math.min(0xffffffff, performance.now() - pendingSince);
+  return viewer?.sync_status(lang(), !folder, !!folder && !mayStillWrite(), age, say(writeFailure), mac);
+}
+
+function trackWrites(dirty) {
+  if (!folder || inking || dirty === (pendingSince !== null)) return;
+  if (dirty) {
+    pendingSince = performance.now();
+    const delay = viewer.write_delay_ms();
+    const due = () => {
+      const left = delay - (performance.now() - pendingSince);
+      if (left > 0) writeDeadline = setTimeout(due, Math.ceil(left));
+      else {
+        writeDeadline = null;
+        updateSync(!inking);
+      }
+    };
+    writeDeadline = setTimeout(due, delay);
+  } else {
+    clearTimeout(writeDeadline);
+    writeDeadline = pendingSince = null;
+  }
+  updateSync(false);
+}
 let lastSyncState = null;
 let lastTouchDraws = null;
 
@@ -637,7 +668,7 @@ function renderSyncActions(s) {
     };
     buttons.push(b);
   }
-  if (s.state === "paused" || s.state === "on_device") {
+  if (s.actions.some((a) => a.id === "retry")) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "plain";
@@ -652,7 +683,7 @@ function renderSyncActions(s) {
 
 // the sync status of the open notebook: the header icon, its tooltip, accessible name, and while open, the side panel
 function updateSync(animate = true) {
-  const json = viewer?.sync_status(lang());
+  const json = readSync();
   syncStale = false;
   syncOps = viewer?.op_count();
   const button = $("sync-button");
@@ -677,7 +708,7 @@ function updateSync(animate = true) {
   button.dataset.hint = s.tooltip;
   button.setAttribute("aria-label", s.tooltip);
   button.classList.toggle("warn", s.warns);
-  if (changed) $("status").textContent = s.tooltip;
+  if (changed) $("sync-live").textContent = s.tooltip;
   if (menuAnchor() === button) renewMenu();
   $("sync-summary").textContent = s.summary;
   if ($("sync").hidden) return;
@@ -708,7 +739,7 @@ function openSyncCard({ keyboard = false } = {}) {
   if (!lastSync) return;
   let mark;
   const build = () => {
-    const cur = viewer?.sync_status(lang());
+    const cur = readSync();
     if (!cur) return closeMenu();
     const s = JSON.parse(cur);
     if (s.can_mark_seen) mark ??= presentedConflicts();
@@ -1464,6 +1495,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   }
   controls();
   lastSyncState = null;
+  clearTimeout(writeDeadline);
+  writeDeadline = pendingSince = writeFailure = null;
   panelSeen = null;
   closeMenu();
   loadSeenConflicts();
@@ -1748,7 +1781,9 @@ function saveButton() {
     $("save").setAttribute("aria-label", label);
     $("save").dataset.hint = label;
   }
-  $("save").disabled = !folder || !(n || unsaved());
+  const dirty = !!folder && (!!n || unsaved());
+  $("save").disabled = !dirty;
+  trackWrites(dirty);
 }
 
 // the eraser while the pen erases or would, else the selected tool; true if another one is selected than before
@@ -2108,6 +2143,10 @@ function save(pressed = true) {
       return await writeBack(notebook, pressed, refused, pending);
     } catch (e) {
       const why = whyOf(e);
+      if (notebook === opens) {
+        writeFailure = why;
+        updateSync(true);
+      }
       status(() => t.saving_failed(why()), "problem", { about: "save", again: !pressed });
       // it may have failed before it came to a new try
       if (right.state === "paused" && notebook === opens) setRight("paused", right.reason, right.cause);
@@ -2187,8 +2226,12 @@ async function writeBack(notebook, pressed, refused, pending) {
         status(() => t.saved_files(count), pressed ? "result" : "quiet", { shown, about: "saved" });
       } else status(() => t.saved_but_name({ n: count, name: refused }), "problem", { about: "save" });
     } else if (waited) status(() => t.log_back, "result", { about: "right" });
-    updateSync(true);
-    if (pressed && refused === null && !moved() && !waitsForLog() && lastSync?.allow_confirm && !inking) {
+    if (!moved()) {
+      writeFailure = null;
+      saveButton();
+      updateSync(true);
+    }
+    if (pressed && refused === null && !moved() && !unsaved() && lastSync?.allow_confirm && !inking) {
       confirmPress($("sync-glyph"));
     }
   } catch (e) {
@@ -2196,6 +2239,10 @@ async function writeBack(notebook, pressed, refused, pending) {
     const later = right.state === "paused" && !moved();
     const cause = whyOf(e);
     why = cause;
+    if (!moved()) {
+      writeFailure = cause;
+      updateSync(true);
+    }
     if (pressed || viewer.changed_files().length || !later) {
       if (later) tellPaused(!pressed, () => t.saving_failed_trying(cause()));
       else status(() => t.saving_failed(cause()), "problem", { about: "save", again: !pressed });

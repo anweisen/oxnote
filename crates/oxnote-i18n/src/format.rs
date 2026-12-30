@@ -507,6 +507,52 @@ pub fn sync_state_todo(lang: Lang, state: SyncState) -> Option<&'static str> {
   }
 }
 
+pub struct SyncCopy {
+  pub name: &'static str,
+  pub means: &'static str,
+  pub todo: Option<String>,
+  pub tooltip: String,
+}
+
+pub fn sync_copy(
+  lang: Lang,
+  state: SyncState,
+  write: oxnote_store::WriteState,
+  failure: Option<&str>,
+  web_mac: Option<bool>,
+) -> SyncCopy {
+  use oxnote_store::WriteState;
+  let (name, means, todo) = if write.explains(state) {
+    let means = if write == WriteState::Temporary {
+      msg::sync_temporary(lang)
+    } else {
+      msg::sync_pending(lang)
+    };
+    let todo = match write {
+      WriteState::Failed => failure.map(str::to_owned),
+      WriteState::Delayed | WriteState::Pending => web_mac.and_then(|mac| {
+        Action::Save
+          .combo()
+          .map(|combo| msg::sync_save_key(lang, &keys(lang, mac, combo)))
+      }),
+      _ => None,
+    };
+    (msg::sync_unsaved(lang), means, todo)
+  } else {
+    (
+      sync_state_name(lang, state),
+      sync_state_means(lang, state),
+      sync_state_todo(lang, state).map(str::to_owned),
+    )
+  };
+  SyncCopy {
+    name,
+    means,
+    todo,
+    tooltip: msg::sync_label(lang, name),
+  }
+}
+
 /// Tooltip and accessible name of the sync button: what it is and its state.
 pub fn sync_tooltip(lang: Lang, state: SyncState) -> String {
   msg::sync_label(lang, sync_state_name(lang, state))

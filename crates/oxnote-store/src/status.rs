@@ -158,6 +158,35 @@ pub struct SyncHost {
   pub no_destination: bool,
   /// Every active lost conflict has already been marked as seen on this device.
   pub lost_seen: bool,
+  pub write: WriteState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteState {
+  #[default]
+  Saved,
+  Pending,
+  Delayed,
+  Failed,
+  Temporary,
+}
+
+impl WriteState {
+  pub const DELAY_MS: u32 = 1000;
+
+  pub fn of(temporary: bool, failed: bool, pending_ms: Option<u32>) -> Self {
+    match (temporary, failed, pending_ms) {
+      (true, _, _) => Self::Temporary,
+      (_, true, _) => Self::Failed,
+      (_, _, Some(ms)) if ms >= Self::DELAY_MS => Self::Delayed,
+      (_, _, Some(_)) => Self::Pending,
+      _ => Self::Saved,
+    }
+  }
+
+  pub fn explains(self, state: SyncState) -> bool {
+    self != Self::Saved && matches!(state, SyncState::Waiting | SyncState::InSync)
+  }
 }
 
 /// Which icon and explanation the sync control shows. Priority order (first match wins):
@@ -398,7 +427,12 @@ impl SyncStatus {
       SyncState::ReadError
     } else if self.lost_edits() > 0 && !host.lost_seen {
       SyncState::LostEdits
-    } else if self.is_waiting() {
+    } else if self.is_waiting()
+      || matches!(
+        host.write,
+        WriteState::Delayed | WriteState::Temporary | WriteState::Failed
+      )
+    {
       SyncState::Waiting
     } else if host.browser_only {
       SyncState::BrowserOnly
@@ -833,6 +867,24 @@ mod tests {
   }
 
   #[test]
+  fn unsaved_priority_and_delay() {
+    let host = |write| SyncHost {
+      write,
+      ..Default::default()
+    };
+    let mut s = clean_status();
+    assert_eq!(WriteState::of(false, false, Some(999)), WriteState::Pending);
+    assert_eq!(WriteState::of(false, false, Some(1000)), WriteState::Delayed);
+    for write in [WriteState::Delayed, WriteState::Failed, WriteState::Temporary] {
+      assert_eq!(s.state(host(write)), SyncState::Waiting);
+    }
+    s.conflict_count = 1;
+    assert_eq!(s.state(host(WriteState::Failed)), SyncState::LostEdits);
+    s.writable = false;
+    assert_eq!(s.state(host(WriteState::Temporary)), SyncState::Paused);
+  }
+
+  #[test]
   fn sync_state_every_row_and_priority_pairs() {
     let default_host = SyncHost::default();
     // 1. ReadOnly wins over every host flag
@@ -844,6 +896,7 @@ mod tests {
           browser_only: true,
           no_destination: true,
           lost_seen: false,
+          write: WriteState::Saved,
         }
       ),
       SyncState::ReadOnly

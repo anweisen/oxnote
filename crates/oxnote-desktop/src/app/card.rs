@@ -238,9 +238,12 @@ impl Viewer {
 
   fn build_sync_card(&self, lang: Lang, p: Palette, cx: &Context<Self>) -> AnyElement {
     let state = self.shown_sync_state();
+    let failure = self.waiting.as_ref().map(|(why, _)| why.get(lang));
+    let copy = format::sync_copy(lang, state, self.sync_label.write, failure.as_deref(), None);
     let caps = SyncMenuCaps {
       can_mark_seen: self.sync_label.can_mark_seen,
-      can_retry: self.doc.as_ref().is_some_and(|d| d.editor.store().is_some()),
+      can_retry: self.doc.as_ref().is_some_and(|d| d.editor.store().is_some())
+        && (state != oxnote_store::SyncState::Waiting || self.sync_label.write == oxnote_store::WriteState::Failed),
       can_folder: false,
       can_export: false,
     };
@@ -275,19 +278,9 @@ impl Viewer {
               .flex()
               .flex_col()
               .gap(px(3.0))
-              .child(
-                div()
-                  .font_weight(gpui::FontWeight::SEMIBOLD)
-                  .child(format::sync_state_name(lang, state)),
-              )
-              .child(
-                div()
-                  .text_color(rgb(p.muted))
-                  .child(format::sync_state_means(lang, state)),
-              )
-              .when_some(format::sync_state_todo(lang, state), |d, todo| {
-                d.child(div().text_color(rgb(p.muted)).child(todo))
-              }),
+              .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(copy.name))
+              .child(div().text_color(rgb(p.muted)).child(copy.means))
+              .when_some(copy.todo, |d, todo| d.child(div().text_color(rgb(p.muted)).child(todo))),
           ),
       )
       .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))

@@ -387,6 +387,12 @@ const cases = {
     assert.equal(await page.getAttribute("#sync-button", "data-state"), "read_only");
     assert.equal(await page.getAttribute("#sync-button", "aria-label"), "Sync: View only");
 
+    await open(page, notebook);
+    assert.equal(await page.getAttribute("#sync-button", "aria-label"), "Sync: Not saved yet");
+    await page.click("#sync-button");
+    assert.match(await page.innerText("#menu"), /only until you close it/);
+    await page.keyboard.press("Escape");
+
     await pickFolder(page, notebook);
     assert.equal(await page.getAttribute("#sync-button", "data-state"), "in_sync");
     assert.equal(await page.getAttribute("#sync-button", "aria-label"), "Sync: Up to date");

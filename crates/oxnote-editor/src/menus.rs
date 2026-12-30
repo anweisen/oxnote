@@ -47,7 +47,7 @@ pub fn sync_menu_actions(state: SyncState, caps: SyncMenuCaps) -> Vec<SyncAction
   if state == SyncState::LostEdits && caps.can_mark_seen {
     out.push(SyncAction::MarkSeen);
   }
-  if matches!(state, SyncState::OnDevice | SyncState::Paused) && caps.can_retry {
+  if matches!(state, SyncState::OnDevice | SyncState::Paused | SyncState::Waiting) && caps.can_retry {
     out.push(SyncAction::Retry);
   }
   if state == SyncState::BrowserOnly {
@@ -107,7 +107,10 @@ mod tests {
       can_export: true,
     };
     assert_eq!(sync_menu_actions(SyncState::InSync, all), [SyncAction::ShowDetails]);
-    assert_eq!(sync_menu_actions(SyncState::Waiting, all), [SyncAction::ShowDetails]);
+    assert_eq!(
+      sync_menu_actions(SyncState::Waiting, all),
+      [SyncAction::Retry, SyncAction::ShowDetails]
+    );
     assert_eq!(sync_menu_actions(SyncState::ReadError, all), [SyncAction::ShowDetails]);
     assert_eq!(sync_menu_actions(SyncState::ReadOnly, all), [SyncAction::ShowDetails]);
     assert_eq!(

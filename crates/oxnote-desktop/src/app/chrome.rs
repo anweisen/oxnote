@@ -117,20 +117,24 @@ pub(super) struct SyncButton {
   pub tooltip: SharedString,
   pub summary: SharedString,
   pub can_mark_seen: bool,
+  pub write: oxnote_store::WriteState,
 }
 
 impl SyncButton {
   /// `None` is an explicit OneNote read-only import. Uses the shared `SyncState::resolve` rule.
-  pub fn of(lang: Lang, status: Option<&SyncStatus>, seen: &oxnote_store::SeenConflicts) -> Self {
+  pub fn of(
+    lang: Lang,
+    status: Option<&SyncStatus>,
+    seen: &oxnote_store::SeenConflicts,
+    mut host: oxnote_store::SyncHost,
+  ) -> Self {
     let has_unseen_lost = status.is_some_and(|s| s.has_unseen_lost(seen));
-    let host = oxnote_store::SyncHost {
-      lost_seen: !has_unseen_lost,
-      ..oxnote_store::SyncHost::default()
-    };
+    host.lost_seen = !has_unseen_lost;
     let state = oxnote_store::SyncState::resolve(status, host);
     Self {
       state,
-      tooltip: format::sync_tooltip(lang, state).into(),
+      write: host.write,
+      tooltip: format::sync_copy(lang, state, host.write, None, None).tooltip.into(),
       summary: sync_panel::label(lang, status).into(),
       can_mark_seen: has_unseen_lost,
     }
@@ -1034,7 +1038,8 @@ mod tests {
     let store = Store::create(MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
     let mut status = store.sync_status();
     let empty = SeenConflicts::default();
-    let state = |s: &SyncStatus, seen: &SeenConflicts| SyncButton::of(Lang::En, Some(s), seen).state;
+    let state =
+      |s: &SyncStatus, seen: &SeenConflicts| SyncButton::of(Lang::En, Some(s), seen, Default::default()).state;
     assert_eq!(state(&status, &empty), SyncState::InSync);
     (status.conflict_count, status.merged_count) = (2, 2);
     assert_eq!(state(&status, &empty), SyncState::InSync);
@@ -1058,8 +1063,14 @@ mod tests {
     assert_eq!(state(&status, &seen), SyncState::InSync);
     status.writable = false;
     assert_eq!(state(&status, &seen), SyncState::Paused);
-    assert_eq!(SyncButton::of(Lang::En, None, &empty).state, SyncState::ReadOnly);
-    assert_eq!(SyncButton::of(Lang::En, None, &empty).tooltip, "Sync: View only");
+    assert_eq!(
+      SyncButton::of(Lang::En, None, &empty, Default::default()).state,
+      SyncState::ReadOnly
+    );
+    assert_eq!(
+      SyncButton::of(Lang::En, None, &empty, Default::default()).tooltip,
+      "Sync: View only"
+    );
   }
 
   fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f32 {

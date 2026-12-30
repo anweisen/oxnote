@@ -1180,9 +1180,20 @@ impl Viewer {
     }
   }
 
-  /// The sync status of the open notebook as JSON (resolved state, `problems`, copy, shared actions and detail lines)
-  /// in `lang`; `None` when no notebook is open.
-  pub fn sync_status(&self, lang: &str) -> Option<String> {
+  pub fn write_delay_ms(&self) -> u32 {
+    oxnote_store::WriteState::DELAY_MS
+  }
+
+  /// Resolved state, copy, shared actions and details, or None without a notebook.
+  pub fn sync_status(
+    &self,
+    lang: &str,
+    temporary: bool,
+    blocked: bool,
+    pending_ms: Option<u32>,
+    failure: Option<String>,
+    mac: bool,
+  ) -> Option<String> {
     let opened = self.opened.as_ref()?;
     let lang = said::language(lang);
     let Some(status) = opened.sync_status() else {
@@ -1191,7 +1202,24 @@ impl Viewer {
     let header = opened.editor.store().and_then(Store::header_error);
     let none = Default::default();
     let reasons = opened.unreadable().unwrap_or(&none);
-    Some(sync_json(lang, status, header.as_ref(), reasons, &self.seen_conflicts))
+    let host = oxnote_store::SyncHost {
+      no_destination: blocked,
+      write: oxnote_store::WriteState::of(temporary, failure.is_some(), pending_ms),
+      ..Default::default()
+    };
+    let access = said::Access {
+      host,
+      failure: failure.as_deref(),
+      mac,
+    };
+    Some(sync_json(
+      lang,
+      status,
+      header.as_ref(),
+      reasons,
+      &self.seen_conflicts,
+      access,
+    ))
   }
 
   /// The open notebook's stable UUID string (for per-notebook browser storage), `None` for imports or when closed.

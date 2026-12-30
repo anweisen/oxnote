@@ -126,6 +126,10 @@ sync-earlier = { $n ->
     [one] und 1 früherer Konflikt
    *[other] und { $n } frühere Konflikte
   }
+sync-unsaved = Noch nicht gespeichert
+sync-pending = Deine letzten Änderungen sind noch nicht im Ordner des Notizbuchs.
+sync-temporary = Dieses Notizbuch wurde ohne Ordner geöffnet. Deine Änderungen gehen beim Schließen verloren.
+sync-save-key = Speichere sie mit { $key }.
 sync-state-ok = Alles aktuell
 sync-means-ok = Deine Änderungen sind gespeichert, und alles, was von deinen anderen Geräten angekommen ist, steht in diesem Notizbuch.
 sync-todo-ok = Nichts zu tun.

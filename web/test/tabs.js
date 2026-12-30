@@ -3324,6 +3324,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await pick(page);
       const start = await ops(page);
       const drawn = await stroke(page, 0.5);
+      const sync = page.locator("#sync-button");
+      await page.waitForSelector('#sync-button[data-state="waiting"]', { timeout: 3500 });
+      check(await sync.getAttribute("aria-label") === "Sync: Not saved yet", "an outstanding write shows the clock");
       for (const name of ["text_blur", "writer"]) {
         await page.evaluate((name) => {
           const viewer = window.oxnote.viewer();
@@ -3334,10 +3337,14 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         }, name);
         const said = await pressSave(page);
         check(said === "saving failed: no luck", `${name} fails: ${said}`);
+        await sync.click();
+        check((await page.innerText("#menu")).includes("no luck"), "the card explains the failed write");
+        await page.keyboard.press("Escape");
         await page.waitForFunction((name) => !Object.hasOwn(window.oxnote.viewer(), name), name);
       }
       await save(page);
       check((await opsInFolder(page)) === start + drawn, "a save that failed does not stop the next");
+      check(await sync.getAttribute("data-state") === "in_sync", "the saved revision is current");
     });
 
   return [

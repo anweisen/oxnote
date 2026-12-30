@@ -67,6 +67,15 @@ Touch switch, finger `M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-6q0-
 | Move the page | `M3 5h18M6 2L3 5l3 3M18 2l3 3-3 3` |
 | Automatic (menu only) | `M6.2 12a6.5 6.5 0 1 1 11.6 0` |
 
+## When the notebook is saved
+
+Only confirm a save or say "Up to date" when every edit through the current revision reached the folder. A short
+pending write changes the words immediately and keeps the resting glyph for the first second. After one second the
+clock shows "Not saved yet". Use a single deadline from the first outstanding edit and cancel it on success. A write
+failure shows the clock immediately with its reason and Retry. A temporary notebook without a folder shows the clock
+and explains that closing loses the changes. Neither case implies a durable local copy. View only, paused access,
+unreadable files and unseen losses take precedence. Keep the pending reason in details when another warning wins.
+
 ## Hover and right click
 
 - **Hover: what is this, or what state is it in?** A few words and the key. No explanation, no advice, and nothing that is

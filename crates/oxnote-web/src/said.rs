@@ -144,6 +144,13 @@ fn tag(lang: Lang) -> &'static str {
     .map_or("pseudo", |(_, tag, _)| tag)
 }
 
+#[derive(Default)]
+pub struct Access<'a> {
+  pub host: SyncHost,
+  pub failure: Option<&'a str>,
+  pub mac: bool,
+}
+
 /// The sync status as the page shows it: resolved state, shared copy, actions and detail lines. `reasons`: why the
 /// page's files cannot be read, by path.
 pub fn sync_json(
@@ -152,6 +159,7 @@ pub fn sync_json(
   header_error: Option<&StoreError>,
   reasons: &BTreeMap<String, Reason>,
   seen: &SeenConflicts,
+  access: Access<'_>,
 ) -> String {
   let said = |path: &str, error: &mut String| {
     if let Some(reason) = reasons.get(path) {
@@ -169,12 +177,13 @@ pub fn sync_json(
   let has_unseen_lost = status.has_unseen_lost(seen);
   let host = SyncHost {
     lost_seen: !has_unseen_lost,
-    ..SyncHost::default()
+    ..access.host
   };
   let state = status.state(host);
+  let copy = format::sync_copy(lang, state, host.write, access.failure, Some(access.mac));
   let caps = SyncMenuCaps {
     can_mark_seen: has_unseen_lost,
-    can_retry: true,
+    can_retry: !host.no_destination && (state != SyncState::Waiting || access.failure.is_some()),
     can_folder: false,
     can_export: false,
   };
@@ -190,15 +199,15 @@ pub fn sync_json(
     .collect();
   let json = serde_json::json!({
     "state": state.as_str(),
-    "name": format::sync_state_name(lang, state),
-    "tooltip": format::sync_tooltip(lang, state),
-    "means": format::sync_state_means(lang, state),
-    "todo": format::sync_state_todo(lang, state),
-    "summary": format::sync_summary(lang, &status),
+    "name": copy.name,
+    "tooltip": copy.tooltip,
+    "means": copy.means,
+    "todo": copy.todo,
+    "summary": if host.write.explains(state) || host.no_destination { copy.name.to_owned() } else { format::sync_summary(lang, &status) },
     "problems": status.problems(),
     "warns": !matches!(state, SyncState::InSync | SyncState::ReadOnly),
     "can_mark_seen": has_unseen_lost,
-    "allow_confirm": state.allows_save_confirm(),
+    "allow_confirm": state.allows_save_confirm() && host.write == oxnote_store::WriteState::Saved,
     "actions": actions,
     "lines": format::sync_lines(lang, &status, header_error),
   });
@@ -320,7 +329,7 @@ mod tests {
       ),
     ]);
     let seen = SeenConflicts::default();
-    let json = sync_json(Lang::De, status.clone(), None, &reasons, &seen);
+    let json = sync_json(Lang::De, status.clone(), None, &reasons, &seen, Access::default());
     let store = format::store_error(Lang::De, &StoreError::OwnLogUnreadable);
     assert!(json.contains("Cloud-Platzhalter") && json.contains(&store), "{json}");
     assert!(!json.contains("cannot be read right now"), "{json}");
@@ -335,8 +344,15 @@ mod tests {
       (3, 2, "lost_edits", true),
     ] {
       (status.conflict_count, status.merged_count) = (conflicts, merged);
-      let json: serde_json::Value =
-        serde_json::from_str(&sync_json(Lang::De, status.clone(), None, &reasons, &seen)).unwrap();
+      let json: serde_json::Value = serde_json::from_str(&sync_json(
+        Lang::De,
+        status.clone(),
+        None,
+        &reasons,
+        &seen,
+        Access::default(),
+      ))
+      .unwrap();
       assert_eq!(json["state"], state);
       assert_eq!(json["warns"], warns, "{conflicts} conflicts, {merged} merged");
     }
