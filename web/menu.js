@@ -53,8 +53,12 @@ export function openMenu(items, { x, y, anchor = null, label, name, say = null, 
   if (!kept.length && !say) return onClose?.();
   shown = kept;
   shownSay = say;
-  opener = document.activeElement;
+  opener = anchor ?? document.activeElement;
   anchorEl = anchor;
+  if (anchor) {
+    anchor.setAttribute("aria-expanded", "true");
+    anchor.setAttribute("aria-controls", "menu");
+  }
   closed = onClose;
   renew = nextRenew ?? null;
   menu = document.createElement("div");
@@ -203,6 +207,12 @@ function entry(it, bare = false) {
 export function closeMenu(restore = true) {
   if (!menu) return;
   const [el, done, back] = [menu, closed, opener];
+  if (anchorEl) {
+    const panel = anchorEl.id === "sync-button" && document.getElementById("sync");
+    anchorEl.setAttribute("aria-expanded", String(!!panel && !panel.hidden));
+    if (panel) anchorEl.setAttribute("aria-controls", panel.id);
+    else anchorEl.removeAttribute("aria-controls");
+  }
   menu = closed = renew = opener = anchorEl = null;
   shownSay = null;
   pressed = later = false;

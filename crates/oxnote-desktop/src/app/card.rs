@@ -55,6 +55,8 @@ pub(super) struct CardState {
   pub items: Rc<RefCell<NamedBounds>>,
   pub long_press: Option<gpui::Task<()>>,
   pub long_pressed: bool,
+  pub origin: Option<gpui::Point<Pixels>>,
+  back: Option<FocusHandle>,
 }
 
 impl Default for CardState {
@@ -66,6 +68,8 @@ impl Default for CardState {
       items: Rc::new(RefCell::new(NamedBounds::default())),
       long_press: None,
       long_pressed: false,
+      origin: None,
+      back: None,
     }
   }
 }
@@ -137,6 +141,7 @@ fn card_row(
     .rounded(px(6.0))
     .cursor_pointer()
     .text_color(rgb(p.text))
+    .focus_visible(move |d| d.bg(rgb(p.selected)))
     .hover(move |d| d.bg(rgb(p.hover)))
     .active(move |d| d.bg(rgb(p.selected)))
     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -175,12 +180,42 @@ fn card_row(
 }
 
 impl Viewer {
-  pub(super) fn begin_card_long_press(&mut self, kind: CardKind, cx: &mut Context<Self>) {
+  pub(super) fn card_key(&mut self, k: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+    let n = self.card.items.borrow().len().min(self.card_focus.len());
+    if n == 0 {
+      return;
+    }
+    let at = self.card_focus.iter().position(|f| f.is_focused(window)).unwrap_or(0);
+    if matches!(k.key.as_str(), "escape" | "tab") {
+      return self.dismiss_card(window, cx);
+    }
+    let Some(next) = choice_index(&k.key, at, n) else {
+      return;
+    };
+    window.focus(&self.card_focus[next], cx);
+    cx.notify();
+  }
+
+  fn dismiss_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.close_card(cx);
+    if let Some(back) = self.card.back.take() {
+      window.focus(&back, cx);
+    }
+  }
+
+  pub(super) fn begin_card_long_press(
+    &mut self,
+    kind: CardKind,
+    position: gpui::Point<Pixels>,
+    cx: &mut Context<Self>,
+  ) {
     self.card.long_press = None;
     self.card.long_pressed = false;
     if crate::pen::pointed_by() != oxnote_editor::hint::By::Finger {
       return;
     }
+    self.card.origin = Some(position);
+    cx.notify();
     let delay = Duration::from_millis(u64::from(motion::LONG_PRESS_MS));
     self.card.long_press = Some(cx.spawn(async move |this, cx| {
       cx.background_executor().timer(delay).await;
@@ -197,6 +232,7 @@ impl Viewer {
   }
 
   pub(super) fn cancel_card_long_press(&mut self) {
+    self.card.origin = None;
     self.card.long_press = None;
   }
 
@@ -284,7 +320,7 @@ impl Viewer {
           ),
       )
       .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))
-      .children(actions.into_iter().map(|action| {
+      .children(actions.into_iter().enumerate().map(|(i, action)| {
         let (id, key) = match action {
           SyncAction::MarkSeen => ("card-mark-seen", "mark_seen"),
           SyncAction::Retry => ("card-retry", "retry"),
@@ -307,8 +343,9 @@ impl Viewer {
           false,
           items.clone(),
         )
+        .track_focus(&self.card_focus[i])
         .on_click(cx.listener(move |this, _, window, cx| {
-          this.card.close();
+          this.dismiss_card(window, cx);
           match action {
             SyncAction::MarkSeen => this.mark_conflicts_seen(cx),
             SyncAction::Retry => this.retry_sync_now(cx),
@@ -351,7 +388,7 @@ impl Viewer {
       )
       .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)));
 
-    for entry in entries {
+    for (i, entry) in entries.into_iter().enumerate() {
       match entry {
         TouchMenuEntry::Mode {
           mode: choice,
@@ -375,8 +412,11 @@ impl Viewer {
               selected,
               items.clone(),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-              this.card.close();
+            .track_focus(&self.card_focus[i])
+            .role(gpui::Role::MenuItemRadio)
+            .aria_toggled(selected.into())
+            .on_click(cx.listener(move |this, _, window, cx| {
+              this.dismiss_card(window, cx);
               this.set_touch_mode(choice, cx);
             })),
           );
@@ -400,8 +440,9 @@ impl Viewer {
                 false,
                 items.clone(),
               )
+              .track_focus(&self.card_focus[i])
               .on_click(cx.listener(|this, _, window, cx| {
-                this.card.close();
+                this.dismiss_card(window, cx);
                 if !this.settings_open {
                   this.toggle_settings(false, window, cx);
                 }
@@ -414,10 +455,19 @@ impl Viewer {
   }
 
   /// Floating card overlay (sync card or touch menu). Click outside closes it cleanly.
-  pub(super) fn card_layer(&mut self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+  pub(super) fn card_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let kind = self.card.kind;
     if kind == CardKind::None {
+      if let Some(back) = self.card.back.take()
+        && self.card_focus.iter().any(|f| f.is_focused(window))
+      {
+        window.focus(&back, cx);
+      }
       return div().into_any_element();
+    }
+    if self.card.back.is_none() {
+      self.card.back = Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
+      window.focus(&self.card_focus[0], cx);
     }
     let anchor = match kind {
       CardKind::Sync => *self.sync_button.borrow(),

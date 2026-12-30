@@ -330,6 +330,9 @@ struct Viewer {
   settings_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   settings_panel: Rc<RefCell<Option<Bounds<Pixels>>>>,
   settings_items: Rc<RefCell<NamedBounds>>,
+  sync_focus: FocusHandle,
+  touch_focus: FocusHandle,
+  card_focus: [FocusHandle; 4],
   settings_button_focus: FocusHandle,
   settings_option_focus: [FocusHandle; 3],
   /// Of the whole panel: something in it has the focus.
@@ -499,6 +502,16 @@ fn mods_of(e: &KeyDownEvent) -> u8 {
 }
 
 /// What the table of shortcuts has for a key at `place`.
+fn choice_index(key: &str, at: usize, n: usize) -> Option<usize> {
+  match key {
+    "down" | "right" => Some((at + 1) % n),
+    "up" | "left" => Some((at + n - 1) % n),
+    "home" => Some(0),
+    "end" => Some(n - 1),
+    _ => None,
+  }
+}
+
 fn action_of(e: &KeyDownEvent, place: KeyPlace) -> Option<Action> {
   shortcuts::find(place, mods_of(e), Key::named(&e.keystroke.key)?, true)
 }
@@ -2110,6 +2123,8 @@ impl Viewer {
   /// releases may go elsewhere. A pen or finger ends by itself.
   fn activation_changed(&mut self, active: bool, window: &Window, cx: &mut Context<Self>) {
     if !active {
+      self.cancel_card_long_press();
+      self.close_card(cx);
       if let Some(id) = self.mouse {
         self.mouse_up(id, cx);
       }
@@ -3079,6 +3094,12 @@ impl Viewer {
   }
 
   pub(super) fn focused_control_name(&self, window: &Window) -> Option<&'static str> {
+    if self.sync_focus.is_focused(window) {
+      return Some("sync");
+    }
+    if self.touch_focus.is_focused(window) {
+      return Some("touch");
+    }
     if self.tree_focus.is_focused(window) {
       return Some("tree");
     }
@@ -4434,12 +4455,13 @@ impl Viewer {
               .role(gpui::Role::Button)
               .aria_label(label)
               .aria_selected(draws)
-              .tab_index(10)
+              .aria_expanded(self.card.kind == card::CardKind::Touch)
+              .track_focus(&self.touch_focus)
               .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
                   window.prevent_default();
-                  this.begin_card_long_press(card::CardKind::Touch, cx);
+                  this.begin_card_long_press(card::CardKind::Touch, e.position, cx);
                 }),
               )
               .on_mouse_up(
@@ -4875,6 +4897,17 @@ impl Render for Viewer {
         MouseButton::Left,
         cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)),
       )
+      .when(self.card.long_press.is_some(), |d| {
+        d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
+          if this
+            .card
+            .origin
+            .is_some_and(|p| (p.x - e.position.x).abs().max((p.y - e.position.y).abs()) > px(8.))
+          {
+            this.cancel_card_long_press();
+          }
+        }))
+      })
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
         this.keep_touch_strokes();
         this.dismiss_tooltip(cx);
@@ -4898,6 +4931,18 @@ impl Render for Viewer {
         let k = &e.keystroke;
         let repeat = e.is_held;
         let ctrl = k.modifiers.control || k.modifiers.platform;
+        if this.card.is_open() {
+          this.card_key(k, window, cx);
+          return;
+        }
+        if action_of(e, KeyPlace::Window) == Some(Action::ContextMenu) && !repeat {
+          if this.touch_focus.is_focused(window) {
+            this.open_touch_card(cx);
+          } else if this.sync_focus.is_focused(window) {
+            this.open_sync_card(cx);
+          }
+          return;
+        }
         if repeat && tool_of(k).is_some_and(|tool| this.tool_keys.holds(tool)) {
           return;
         }
@@ -4910,23 +4955,9 @@ impl Render for Viewer {
             let n = PRESSURE_OPTIONS.len();
             let mut handled = true;
             match (k.key.as_str(), ctrl) {
-              ("down" | "right", false) => {
-                let next = (i + 1) % n;
+              (key, false) if let Some(next) = choice_index(key, i, n) => {
                 this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
                 window.focus(&this.settings_option_focus[next], cx);
-              }
-              ("up" | "left", false) => {
-                let next = (i + n - 1) % n;
-                this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
-                window.focus(&this.settings_option_focus[next], cx);
-              }
-              ("home", false) => {
-                this.set_pressure_response(PRESSURE_OPTIONS[0].response, cx);
-                window.focus(&this.settings_option_focus[0], cx);
-              }
-              ("end", false) => {
-                this.set_pressure_response(PRESSURE_OPTIONS[n - 1].response, cx);
-                window.focus(&this.settings_option_focus[n - 1], cx);
               }
               ("enter" | "space", false) => {
                 this.set_pressure_response(PRESSURE_OPTIONS[i].response, cx);
@@ -4969,10 +5000,6 @@ impl Render for Viewer {
           KeyPlace::Panel
         };
         match (k.key.as_str(), ctrl) {
-          ("escape", false) if this.card.is_open() => {
-            this.close_card(cx);
-            return;
-          }
           ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
             return this.close_panel(window, cx);
           }
@@ -5248,6 +5275,9 @@ pub fn run(mut opts: Options) {
               settings_button: Rc::default(),
               settings_panel: Rc::default(),
               settings_items: Rc::default(),
+              sync_focus: cx.focus_handle().tab_stop(true).tab_index(10),
+              touch_focus: cx.focus_handle().tab_stop(true).tab_index(10),
+              card_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(false)),
               settings_button_focus: cx.focus_handle().tab_stop(true).tab_index(1),
               settings_focus: cx.focus_handle(),
               settings_option_focus: [2, 3, 4].map(|i| cx.focus_handle().tab_stop(true).tab_index(i)),

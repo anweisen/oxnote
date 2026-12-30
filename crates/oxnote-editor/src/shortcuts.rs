@@ -462,7 +462,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
   ),
   row(
     Place::Window,
-    Hosts::Web("the desktop has no context menus so far"),
+    Hosts::Every,
     &[
       on(Action::ContextMenu, SHIFT, Key::F10),
       also(Action::ContextMenu, 0, Key::ContextMenu),

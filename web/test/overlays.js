@@ -2073,6 +2073,8 @@ const cases = {
     assert.equal(await page.locator("#menu .say strong").textContent(), "Up to date");
     assert.match(await page.locator("#menu .say").textContent(), /Your changes are saved/);
     assert.equal(await page.locator("#menu button").last().textContent(), "Show details");
+    assert.equal(await page.getAttribute("#sync-button", "aria-expanded"), "true");
+    assert.equal(await page.getAttribute("#sync-button", "aria-controls"), "menu");
     // Clicking sync button again closes card
     await page.click("#sync-button");
     assert.equal(await page.locator("#menu").count(), 0);
@@ -2119,6 +2121,14 @@ const cases = {
     await page.locator("#menu button", { hasText: "Finger moves the page" }).click();
     assert.equal(await page.getAttribute("#touch", "aria-pressed"), "false");
     assert.equal(await page.getAttribute("#touch", "data-mode"), "pan");
+
+    await page.locator("#touch").focus();
+    await page.keyboard.press("Shift+F10");
+    await page.waitForSelector("#menu");
+    assert.equal(await page.getAttribute("#touch", "aria-expanded"), "true");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "touch");
+    assert.equal(await page.getAttribute("#touch", "aria-expanded"), "false");
 
     // 500 ms touch long press opens menu and MUST NOT also toggle the touch button
     const send = await touches(page);

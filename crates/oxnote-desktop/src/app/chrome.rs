@@ -576,12 +576,12 @@ impl Viewer {
           .role(gpui::Role::Button)
           .aria_label(sync.tooltip.clone())
           .aria_expanded(s.sync_open || s.sync_card_open)
-          .tab_index(10)
+          .track_focus(&self.sync_focus)
           .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
               window.prevent_default();
-              this.begin_card_long_press(card::CardKind::Sync, cx);
+              this.begin_card_long_press(card::CardKind::Sync, e.position, cx);
             }),
           )
           .on_mouse_up(

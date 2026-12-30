@@ -8597,6 +8597,24 @@ fn sync_icon_card_mark_seen_and_touch_switch_menu() {
   shell_click(&mut c, &s3["card_items"]["auto"]);
   assert_eq!(state(&mut c)["settings"]["touch"], "auto");
 
+  // Context key and arrows operate the same menu as a pointer, with focus returned to the trigger.
+  for _ in 0..50 {
+    if state(&mut c)["focus"] == "touch" {
+      break;
+    }
+    shell_key(&mut c, "tab");
+  }
+  assert_eq!(state(&mut c)["focus"], "touch");
+  shell_key(&mut c, "shift-f10");
+  assert_eq!(state(&mut c)["card"], "touch");
+  shell_key(&mut c, "down");
+  press_button(&mut c, "enter");
+  assert_eq!(state(&mut c)["settings"]["touch"], "draw");
+  assert_eq!(state(&mut c)["focus"], "touch");
+  shell_key(&mut c, "shift-f10");
+  shell_key(&mut c, "escape");
+  assert_eq!(state(&mut c)["focus"], "touch");
+
   // Re-open touch menu and click Open in Settings
   c.ok(json!({"cmd": "mouse", "button": "right", "phase": "down", "x": tx, "y": ty}));
   c.ok(json!({"cmd": "mouse", "button": "right", "phase": "up", "x": tx, "y": ty}));
