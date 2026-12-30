@@ -1,6 +1,11 @@
-//! Deterministic synthetic pages for benchmarks and latency tests.
+//! Deterministic synthetic pages and notebooks for layout and latency tests.
 
-use crate::{Block, BlockContent, Color, InkContent, InkPoint, InkTool, Page, Point, Stroke, StrokeId, StrokePoints};
+use uuid::Uuid;
+
+use crate::{
+  Block, BlockContent, Color, FORMAT_VERSION, InkContent, InkPoint, InkTool, Notebook, NotebookId, Page, PageId, Point,
+  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, StrokePoints,
+};
 
 pub const SEED: u64 = 0x0A11_CE5E_ED00_0009;
 pub const LARGE_STROKES: usize = 20_000;
@@ -91,9 +96,216 @@ pub fn ink_page(strokes: usize) -> Page {
   page
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hard {
+  Empty,
+  OnePage,
+  LongTitles,
+  Scripts,
+  Deep,
+  Many(usize),
+}
+
+/// A notebook with stable ids for exercising the page list and section tree.
+pub fn hard_notebook(kind: Hard) -> Notebook {
+  let name = match kind {
+    Hard::Empty => "Empty".into(),
+    Hard::OnePage => "One page".into(),
+    Hard::LongTitles => "Long titles".into(),
+    Hard::Scripts => "Scripts".into(),
+    Hard::Deep => "Deep".into(),
+    Hard::Many(count) => format!("Many {count}"),
+  };
+  let id = NotebookId::derived(Uuid::NAMESPACE_OID, format!("oxnote synthetic {name}").as_bytes());
+  let entries = match kind {
+    Hard::Empty => Vec::new(),
+    Hard::OnePage => vec![SectionEntry::Section(fixture_section(id.0, 1, ["A page".into()]))],
+    Hard::LongTitles => vec![SectionEntry::Section(fixture_section(
+      id.0,
+      1,
+      ["a".repeat(300), "word ".repeat(59) + "words", String::new()],
+    ))],
+    Hard::Scripts => {
+      let samples = ["العربية", "עברית", "中文", "👩\u{200d}💻", "e\u{301}"];
+      let titles = samples.into_iter().map(str::to_owned).chain([samples.join(" ")]);
+      vec![SectionEntry::Section(fixture_section(id.0, 1, titles))]
+    }
+    Hard::Deep => {
+      let mut section = fixture_section(
+        SectionGroupId::derived(id.0, &[12]).0,
+        1,
+        (0..=5).map(|level| format!("Page at level {level}")),
+      );
+      for (level, page) in (0..=5).zip(&mut section.pages) {
+        page.level = level;
+      }
+      let mut entries = vec![SectionEntry::Section(section)];
+      for number in (1..=12).rev() {
+        entries = vec![SectionEntry::Group(SectionGroup {
+          id: SectionGroupId::derived(id.0, &[number]),
+          name: format!("Group {number}"),
+          entries,
+        })];
+      }
+      entries
+    }
+    Hard::Many(count) => {
+      const GROUPS: usize = 20;
+      const SECTIONS: usize = 10;
+      let total_sections = GROUPS * SECTIONS;
+      let mut rng = Rng::new(SEED);
+      (0..GROUPS)
+        .map(|group| {
+          let name = format!("Group {}", group + 1);
+          let id = SectionGroupId::derived(id.0, name.as_bytes());
+          let entries = (0..SECTIONS)
+            .map(|section| {
+              let index = group * SECTIONS + section;
+              let pages = count / total_sections + usize::from(index < count % total_sections);
+              let titles = (0..pages).map(|_| {
+                let len = 12 + rng.next_u64() % 29;
+                (0..len)
+                  .map(|_| char::from(b'a' + (rng.next_u64() % 26) as u8))
+                  .collect()
+              });
+              SectionEntry::Section(fixture_section(id.0, section + 1, titles))
+            })
+            .collect();
+          SectionEntry::Group(SectionGroup { id, name, entries })
+        })
+        .collect()
+    }
+  };
+  Notebook {
+    format: FORMAT_VERSION,
+    id,
+    name,
+    color: None,
+    entries,
+    assets: Default::default(),
+    documents: Vec::new(),
+  }
+}
+
+fn fixture_section(parent: Uuid, number: usize, titles: impl IntoIterator<Item = String>) -> Section {
+  let name = format!("Section {number}");
+  let id = SectionId::derived(parent, name.as_bytes());
+  let pages = titles
+    .into_iter()
+    .enumerate()
+    .map(|(index, title)| Page {
+      id: PageId::derived(id.0, &(index as u64).to_le_bytes()),
+      title,
+      level: 0,
+      created_ms: None,
+      modified_ms: None,
+      author: None,
+      background: None,
+      blocks: Vec::new(),
+    })
+    .collect();
+  Section {
+    id,
+    name,
+    color: None,
+    pages,
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hard_empty_and_one_page() {
+    assert_eq!(hard_notebook(Hard::Empty).pages().count(), 0);
+    assert_eq!(hard_notebook(Hard::OnePage).pages().count(), 1);
+  }
+
+  #[test]
+  fn hard_long_titles() {
+    let notebook = hard_notebook(Hard::LongTitles);
+    let titles: Vec<_> = notebook.pages().map(|p| p.title.as_str()).collect();
+    assert!(
+      titles
+        .iter()
+        .any(|title| { title.chars().count() == 300 && title.chars().all(char::is_alphabetic) })
+    );
+    assert!(
+      titles
+        .iter()
+        .any(|title| { title.chars().count() == 300 && title.split_whitespace().count() > 1 })
+    );
+    assert!(titles.contains(&""));
+  }
+
+  #[test]
+  fn hard_scripts() {
+    let notebook = hard_notebook(Hard::Scripts);
+    let titles: Vec<_> = notebook.pages().map(|p| p.title.as_str()).collect();
+    let samples = ["العربية", "עברית", "中文", "👩\u{200d}💻", "e\u{301}"];
+    for sample in samples {
+      assert!(titles.contains(&sample));
+    }
+    assert!(
+      titles
+        .iter()
+        .any(|title| samples.iter().all(|sample| title.contains(sample)))
+    );
+  }
+
+  #[test]
+  fn hard_deep_tree() {
+    let notebook = hard_notebook(Hard::Deep);
+    let sections = notebook.sections();
+    let [(path, section)] = sections.as_slice() else {
+      panic!("expected exactly one section");
+    };
+    assert_eq!(path.len(), 12);
+    assert_eq!(
+      section.pages.iter().map(|page| page.level).collect::<Vec<_>>(),
+      [0, 1, 2, 3, 4, 5]
+    );
+  }
+
+  #[test]
+  fn hard_many_pages() {
+    for count in [0, 201, 3_000, 30_000] {
+      let notebook = hard_notebook(Hard::Many(count));
+      assert_eq!(notebook.entries.len(), 20);
+      for entry in &notebook.entries {
+        let SectionEntry::Group(group) = entry else {
+          panic!("expected a top-level group");
+        };
+        assert_eq!(group.entries.len(), 10);
+        assert!(
+          group
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, SectionEntry::Section(_)))
+        );
+      }
+      assert_eq!(notebook.pages().count(), count);
+      assert!(notebook.pages().all(|page| {
+        (12..=40).contains(&page.title.chars().count()) && page.title.chars().all(char::is_alphabetic)
+      }));
+    }
+  }
+
+  #[test]
+  fn hard_notebooks_are_repeatable() {
+    let kinds = [
+      Hard::Empty,
+      Hard::OnePage,
+      Hard::LongTitles,
+      Hard::Scripts,
+      Hard::Deep,
+      Hard::Many(3_000),
+    ];
+    for kind in kinds {
+      assert_eq!(hard_notebook(kind), hard_notebook(kind));
+    }
+  }
 
   #[test]
   fn stable_page() {
