@@ -373,7 +373,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
   - **Pre-pass threshold decision (zero 79 MiB transient CPU spike):** `Scene::build` counts Level 0 ink segments
     before allocating `shapes[0]`. Pages with count <= `prep.ink_tile_threshold` (default `INK_TILE_THRESHOLD_SHAPES =
     65_536`, ~3 MiB; copied into `PagePreparer::Prep`) keep a single contiguous Level 0 buffer (every small golden test
-    takes the exact same path).
+    takes the exact same path). Since M18-8 a curve counts 5/4 per span: it has fewer points than the lines it replaced,
+    and pages of them would lose the level for whole-page views.
   - **Command separation (`Cmd::Shapes` vs `Cmd::InkTiles`):** On tiled pages, non-ink shapes (header rule, table
     borders, highlights, placeholders, PDF frames) stay in small contiguous `Cmd::Shapes([Range<u32>; LEVELS])`
     commands, while each contiguous run of ink blocks between non-ink commands becomes a `Cmd::InkTiles(usize)` layer
@@ -384,7 +385,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     bounds are the union of its strokes' bounds, so strokes crossing a tile edge are never clipped. A layer also keeps
     its strokes in page order as runs of consecutive strokes sharing a tile (built 2026-12-18, Task 5) and draws the
     runs in that order, adjacent runs of one tile as one draw: overlapping strokes of different tiles blend exactly as
-    from one buffer.
+    from one buffer. Since M18-8 a run ends at about 256 instances (`RUN_SHAPES`), so that a zoomed-in view skips
+    most of a tile instead of drawing all of it.
   - **Compact CPU tile source:** each tile stores its strokes' metadata + `oxnote_core::ink::packed` raw point bytes
     (~6 MiB total on page #83 vs 79 MiB of `Vec<Shape>`!). Hidden/erased stroke ids are tracked in
     `Scene::hidden_strokes: HashSet<(BlockId, StrokeId)>` so evicted tiles re-upload with erased or lifted strokes

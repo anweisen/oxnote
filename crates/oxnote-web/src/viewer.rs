@@ -571,6 +571,11 @@ impl Viewer {
     })
   }
 
+  /// See [`Canvas::finish_late`].
+  pub fn finish_late(&mut self) {
+    self.canvas.finish_late(&self.device);
+  }
+
   /// Starts to make `gpu` ready to take over; go on with [`Self::step_switch`].
   pub fn begin_switch(&mut self, gpu: Gpu) {
     let options = crate::canvas_options(format_header_date);

@@ -1,19 +1,12 @@
 //! From pointer samples to a stored stroke: smoothing with bounded lag, wet preview incl. predicted samples,
-//! thinning of straight runs, canonical grid.
+//! the points that shape its curve ([`crate::fit`]), canonical grid.
 
-use oxnote_core::{InkPoint, Stroke, StrokeId, StrokePoints};
+use oxnote_core::{InkPoint, Stroke, StrokeId};
 
+use crate::fit::fit_for_stroke;
 use crate::sample::{PointerKind, Sample};
 use crate::style::InkStyle;
 
-/// Largest distance in points between a sample dropped by [`thin`] and the stored polyline (0.035 mm).
-pub const THIN_TOLERANCE: f32 = 0.1;
-/// Largest pressure error of a dropped sample (0..=1 scale).
-const PRESSURE_TOLERANCE: f32 = 0.01;
-/// Same visual tolerance as the original pen response, in diameter multipliers.
-const FACTOR_TOLERANCE: f32 = 0.015;
-/// Largest tilt or azimuth error of a dropped sample, radians.
-const ANGLE_TOLERANCE: f32 = 0.02;
 /// Time step assumed for samples with equal or decreasing timestamps (coalesced samples from one event).
 const MIN_DT_S: f32 = 0.001;
 
@@ -166,7 +159,7 @@ impl StrokeBuilder {
     self.wet.committed = self.wet.points.len();
   }
 
-  /// The stroke to store: smoothed points ending at the last raw sample, thinned, on the canonical grid. `None` if
+  /// The stroke to store: a curve along the smoothed points ending at the last raw sample, on the canonical grid. `None` if
   /// no sample was committed.
   pub fn finish(mut self, id: StrokeId) -> Option<Stroke> {
     let last = self.last_raw?;
@@ -176,136 +169,33 @@ impl StrokeBuilder {
       p.x = last.x;
       p.y = last.y;
     }
-    let mut out = StrokePoints::with_capacity(points.len());
-    for p in thin(&points, THIN_TOLERANCE) {
-      let p = p.canonical();
-      match out.last() {
-        Some(q)
-          if q.x == p.x
-            && q.y == p.y
-            && q.pressure == p.pressure
-            && q.width_factor == p.width_factor
-            && q.tilt == p.tilt => {}
-        _ => out.push(p),
-      }
-    }
-    out.shrink_to_fit();
+    let (mut out, bent) = fit_for_stroke(&points, MAX_CURVE_COST);
+    // Mark the grid canonical before the editor shares these points with undo and the log.
+    out.canonicalize();
     Some(Stroke {
       id,
       tool: self.wet.style.tool,
       color: self.wet.style.color,
       width: self.wet.style.width,
-      fit_to_curve: false,
+      fit_to_curve: bent,
       flat_ends: false,
       points: out,
     })
   }
 }
 
+/// How many times the pieces of the straight lines a curve may take to draw. Loops take fewer than those; hatching, whose
+/// corners the curve has to be tied down at, takes several times as many and is all straight lines anyway.
+const MAX_CURVE_COST: f32 = 1.5;
+
 fn alpha(cutoff_hz: f32, dt_s: f32) -> f32 {
   let tau = 1.0 / (std::f32::consts::TAU * cutoff_hz.max(1e-3));
   1.0 / (1.0 + tau / dt_s)
 }
 
-/// Douglas-Peucker on position, pressure, width and angles: drops points whose distance to the kept polyline is at most
-/// `tolerance` and whose pressure, tilt and azimuth are within small bounds of the interpolated values. Endpoints
-/// always stay.
-pub fn thin(points: &[InkPoint], tolerance: f32) -> Vec<InkPoint> {
-  if points.len() < 3 {
-    return points.to_vec();
-  }
-  let mut keep = vec![false; points.len()];
-  keep[0] = true;
-  keep[points.len() - 1] = true;
-  let mut stack = vec![(0, points.len() - 1)];
-  while let Some((a, b)) = stack.pop() {
-    let mut worst = (1.0, 0);
-    for i in a + 1..b {
-      let e = error(&points[a], &points[b], &points[i], tolerance);
-      if e > worst.0 {
-        worst = (e, i);
-      }
-    }
-    if worst.1 != 0 {
-      keep[worst.1] = true;
-      stack.push((a, worst.1));
-      stack.push((worst.1, b));
-    }
-  }
-  points.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
-}
-
-/// Error of dropping `p` between `a` and `b`, scaled so that 1 is the largest allowed in every channel.
-fn error(a: &InkPoint, b: &InkPoint, p: &InkPoint, tolerance: f32) -> f32 {
-  let (dx, dy) = (b.x - a.x, b.y - a.y);
-  let len2 = dx * dx + dy * dy;
-  let t = if len2 > 0.0 {
-    (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
-  } else {
-    0.0
-  };
-  let (qx, qy) = (a.x + t * dx, a.y + t * dy);
-  let mut e = ((p.x - qx).powi(2) + (p.y - qy).powi(2)).sqrt() / tolerance.max(1e-6);
-  let channel = |va: Option<f32>, vb: Option<f32>, vp: Option<f32>, tol: f32| match (va, vb, vp) {
-    (None, None, None) => 0.0,
-    (Some(va), Some(vb), Some(vp)) => (va + t * (vb - va) - vp).abs() / tol,
-    _ => f32::INFINITY,
-  };
-  e = e.max(channel(a.pressure, b.pressure, p.pressure, PRESSURE_TOLERANCE));
-  let start = crate::point_factor(a);
-  let predicted = start + t * (crate::point_factor(b) - start);
-  e = e.max((predicted - crate::point_factor(p)).abs() / FACTOR_TOLERANCE);
-  e = e.max(channel(a.tilt, b.tilt, p.tilt, ANGLE_TOLERANCE));
-  e.max(channel(a.azimuth, b.azimuth, p.azimuth, ANGLE_TOLERANCE))
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  fn seg_dist(p: &InkPoint, a: &InkPoint, b: &InkPoint) -> f32 {
-    crate::hit::point_segment_distance((p.x, p.y), (a.x, a.y), (b.x, b.y))
-  }
-
-  #[test]
-  fn thinning_keeps_corners_and_bounds_the_error() {
-    let mut pts: Vec<InkPoint> = (0..=100).map(|i| InkPoint::new(i as f32, 0.0)).collect();
-    pts.extend((1..=100).map(|i| InkPoint::new(100.0, i as f32 * 0.5)));
-    let thinned = thin(&pts, THIN_TOLERANCE);
-    assert_eq!(thinned.len(), 3, "{thinned:?}");
-    let mut state = 1u64;
-    let mut rnd = || {
-      state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-      ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-    };
-    let wobbly: Vec<InkPoint> = (0..2000)
-      .map(|i| InkPoint::new(i as f32 * 0.3, (i as f32 * 0.01).sin() * 20.0 + rnd() * 0.15))
-      .collect();
-    let thinned = thin(&wobbly, THIN_TOLERANCE);
-    assert!(thinned.len() < wobbly.len() / 2, "{}", thinned.len());
-    for p in &wobbly {
-      let d = thinned
-        .windows(2)
-        .map(|w| seg_dist(p, &w[0], &w[1]))
-        .fold(f32::INFINITY, f32::min);
-      assert!(d <= THIN_TOLERANCE + 1e-4, "{d}");
-    }
-  }
-
-  #[test]
-  fn thinning_keeps_factor_changes() {
-    let mut points = [0., 1., 2.].map(|x| InkPoint::new(x, 0.));
-    points[1].width_factor = Some(3.);
-    assert_eq!(thin(&points, THIN_TOLERANCE), points);
-  }
-
-  #[test]
-  fn thinning_keeps_pressure_changes() {
-    let pts: Vec<InkPoint> = (0..=10)
-      .map(|i| InkPoint::with_pressure(i as f32, 0.0, if i == 5 { 0.9 } else { 0.5 }))
-      .collect();
-    assert_eq!(thin(&pts, THIN_TOLERANCE).len(), 5);
-  }
 
   #[test]
   fn lag_is_at_most_one_sample() {

@@ -2683,6 +2683,9 @@ async function main() {
   motion.addEventListener("change", (e) => viewer.set_reduced_motion(e.matches));
   const backend = viewer.backend();
   status(() => t.ready(backend), "quiet");
+  // Safari has no idle callbacks
+  const idle = window.requestIdleCallback ?? ((then) => setTimeout(then, 300));
+  idle(() => viewer.finish_late());
   $("hint").hidden = false;
   startWorker();
   input();

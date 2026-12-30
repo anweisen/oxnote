@@ -48,8 +48,8 @@ const NONE: Work = Work {
 /// A frame that draws the page: what is in view at 100 %.
 const PAGE: Work = Work {
   redraws: 1,
-  instances: 38_000,
-  draws: 50,
+  instances: 30_000,
+  draws: 60,
   ..NOTHING
 };
 /// A block changed: laid out alone and shown in the same frame. The page is not prepared, nor its ink sent.
@@ -95,7 +95,8 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       strokes: 1,
       appends: 1,
-      log_bytes: 520,
+      // with `"fit_to_curve":true`, 20 bytes (M18-8); real ink saves ~7 bytes in points (net +13)
+      log_bytes: 545,
       added: 1,
       ui_kib: 384,
       ..PAGE
@@ -132,7 +133,8 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       strokes: 1,
       appends: 1,
-      log_bytes: 520,
+      // with `"fit_to_curve":true`, 20 bytes (M18-8); real ink saves ~7 bytes in points (net +13)
+      log_bytes: 545,
       added: 1,
       ui_kib: 384,
       ..PAGE
@@ -343,6 +345,15 @@ const BUDGETS: &[(&str, Work)] = &[
     },
   ),
   (
+    "deep zoom",
+    Work {
+      frames: 30,
+      redraws: 30,
+      ui_kib: 320,
+      ..PAGE
+    },
+  ),
+  (
     "jump",
     Work {
       frames: 1,
@@ -408,10 +419,10 @@ fn budget(kind: Kind, phase: &str) -> Work {
     b.page_kib = b.page_kib.min(page);
     b.ui_kib = b.ui_kib.min(ui);
   }
-  if matches!(kind, Kind::Ink | Kind::Pictures) {
+  if matches!(kind, Kind::Ink | Kind::Written | Kind::Pictures) {
     b.pdf_bytes = 0;
   }
-  if matches!(kind, Kind::Ink | Kind::Pdf) {
+  if matches!(kind, Kind::Ink | Kind::Written | Kind::Pdf) {
     // the user's one small picture
     b.image_bytes = b.image_bytes.min(1024 * 1024);
   }
@@ -431,10 +442,11 @@ fn growth(kind: Kind, phase: &str) -> Work {
     g.page_kib = budget.page_kib;
     g.ui_kib = 896;
   }
-  if matches!(kind, Kind::Ink | Kind::Mixed) {
-    // A small page keeps all of its ink on the GPU, a large one the tiles in view (`ink_tiles.rs`): it draws whole tiles
-    // and loads some as it moves, within the budget of a frame.
-    g.instances = 12_000;
+  if matches!(kind, Kind::Ink | Kind::Written | Kind::Mixed) {
+    // A small page keeps all of its ink on the GPU, a large one the tiles in view (`ink_tiles.rs`): it loads some as it
+    // moves, within the budget of a frame. Written in another order, its runs of strokes reach farther over the view
+    // (measured 5,106).
+    g.instances = 5_400;
     g.draws = 45;
     g.ink_bytes = budget.ink_bytes;
     if budget.ink_bytes == INK_FRAME {
@@ -515,6 +527,7 @@ fn measure(adapter: &wgpu::Adapter, kind: Kind, large: bool) -> Phases {
   let mut amount = Amount::of(kind, large);
   // more only takes longer: from here on not all ink of a page stays on the GPU (with 70 it still does)
   amount.ink_bands = amount.ink_bands.min(90);
+  amount.written_lines = amount.written_lines.min(180);
   let page = MatrixPage::build(kind, amount);
   let mut app = App::new(device, queue, page, (640, 400), 1.0, || ALLOCATED.with(Cell::get));
   let mut phases = Vec::new();
@@ -569,6 +582,11 @@ fn check(kind: Kind) {
 #[test]
 fn a_page_of_ink() {
   check(Kind::Ink);
+}
+
+#[test]
+fn a_page_written_here() {
+  check(Kind::Written);
 }
 
 #[test]

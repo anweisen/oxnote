@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod background;
 pub mod block;
+pub mod curve;
 pub mod geom;
 pub mod hash;
 pub mod id;

@@ -210,11 +210,13 @@ impl App {
     let mut editor = Editor::new(store);
     editor.open_page(page.page).expect("page");
     let options = CanvasOptions {
+      force_curves: true,
       system_fonts: false,
       async_images: true,
       ..Default::default()
     };
-    let canvas = Canvas::with_options(device, queue, FORMAT, options);
+    let mut canvas = Canvas::with_options(device, queue, FORMAT, options);
+    canvas.finish_late(device);
     let target = device.create_texture(&wgpu::TextureDescriptor {
       label: None,
       size: wgpu::Extent3d {

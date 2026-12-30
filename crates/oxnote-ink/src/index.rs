@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use oxnote_core::{Point, Rect, Stroke};
 
+use crate::hit::span_hits_curved;
 use crate::hit::{segment_hits, stroke_bounds};
 use crate::style::radius_at;
 
@@ -87,6 +88,8 @@ struct Entry<K> {
   bounds: Rect,
   reach: f32,
   flat_ends: bool,
+  /// Drawn as a curve through its points.
+  curved: bool,
 }
 
 impl<K> Entry<K> {
@@ -162,6 +165,15 @@ fn fill_points(
   let (mut min_x, mut min_y, mut max_x, mut max_y) =
     (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
   let mut reach: f32 = 0.0;
+  let (mut ex0, mut ey0, mut ex1, mut ey1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+  // A nonzero offset can change the curve through rounding in page coordinates.
+  let measured = if stroke.is_curved() && origin == Point::ZERO {
+    stroke.points.measured_curve_bounds()
+  } else {
+    None
+  };
+  let curved = stroke.is_curved() && measured.is_none();
+  let mut prev: Option<[f32; 2]> = None;
   if variable {
     for (i, (&[x, y], out)) in xy.iter().zip(dst.iter_mut()).enumerate() {
       let px = x + origin.x;
@@ -173,6 +185,16 @@ fn fill_points(
       min_y = min_y.min(py);
       max_x = max_x.max(px);
       max_y = max_y.max(py);
+      if curved {
+        if let Some([ax, ay]) = prev {
+          let far = oxnote_core::curve::chord_reach(px - ax, py - ay);
+          ex0 = ex0.min(ax.min(px) - far);
+          ey0 = ey0.min(ay.min(py) - far);
+          ex1 = ex1.max(ax.max(px) + far);
+          ey1 = ey1.max(ay.max(py) + far);
+        }
+        prev = Some([px, py]);
+      }
     }
   } else {
     reach = const_r;
@@ -184,6 +206,16 @@ fn fill_points(
       min_y = min_y.min(py);
       max_x = max_x.max(px);
       max_y = max_y.max(py);
+      if curved {
+        if let Some([ax, ay]) = prev {
+          let far = oxnote_core::curve::chord_reach(px - ax, py - ay);
+          ex0 = ex0.min(ax.min(px) - far);
+          ey0 = ey0.min(ay.min(py) - far);
+          ex1 = ex1.max(ax.max(px) + far);
+          ey1 = ey1.max(ay.max(py) + far);
+        }
+        prev = Some([px, py]);
+      }
     }
   }
   let bounds = if stroke.flat_ends {
@@ -194,6 +226,16 @@ fn fill_points(
   } else {
     Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
   };
+  if let Some(b) = measured {
+    (ex0, ey0, ex1, ey1) = (b.origin.x, b.origin.y, b.right(), b.bottom());
+  }
+  if stroke.is_curved() && xy.len() >= 3 {
+    reach += (min_x - ex0)
+      .max(min_y - ey0)
+      .max(ex1 - max_x)
+      .max(ey1 - max_y)
+      .max(0.0);
+  }
   (bounds, reach)
 }
 
@@ -262,6 +304,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         bounds,
         reach,
         flat_ends: stroke.flat_ends,
+        curved: stroke.is_curved(),
       };
       if covered(old_area) != covered(new_area) {
         self.refile(slot, old_area, new_area);
@@ -288,6 +331,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         bounds,
         reach,
         flat_ends: stroke.flat_ends,
+        curved: stroke.is_curved(),
       };
       self.file(slot, &entry);
       self.entries[slot as usize] = Some(entry);
@@ -308,6 +352,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       bounds,
       reach,
       flat_ends: stroke.flat_ends,
+      curved: stroke.is_curved(),
     };
     self.file(slot, &entry);
     self.entries.push(Some(entry));
@@ -463,26 +508,68 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   /// Every stroke whose ink may touch `area` (`x0, y0, x1, y1`), once.
   fn candidates(&self, area: [f32; 4], mut f: impl FnMut(&Entry<K>)) {
     let ((x0, y0, x1, y1), n) = covered(area);
-    let mut look = |e: &Entry<K>| {
-      if e.near(area) {
-        f(e);
-      }
-    };
     if n > self.entries.len() as i64 {
-      self.entries.iter().flatten().for_each(look);
+      for e in self.entries.iter().flatten() {
+        if e.near(area) {
+          f(e);
+        }
+      }
       return;
     }
-    let mut seen = FastSet::default();
-    let filed = (y0..=y1)
-      .flat_map(|cy| (x0..=x1).map(move |cx| (cx, cy)))
-      .filter_map(|cell| self.cells.get(&cell))
-      .flatten();
-    for &slot in filed.chain(&self.large) {
-      if let Some(e) = &self.entries[slot as usize]
-        && seen.insert(slot)
-      {
-        look(e);
+    if n == 1 && self.large.is_empty() {
+      if let Some(list) = self.cells.get(&(x0, y0)) {
+        for &slot in list {
+          if let Some(e) = &self.entries[slot as usize]
+            && e.near(area)
+          {
+            f(e);
+          }
+        }
       }
+      return;
+    }
+    // Most eraser queries match only a handful of strokes across 1 to 4 cells; deduplicate on the stack first.
+    let mut small = [0u32; 32];
+    let mut small_len = 0usize;
+    let mut overflow: Option<FastSet<u32>> = None;
+    let mut visit = |slot: u32| {
+      let Some(e) = &self.entries[slot as usize] else {
+        return;
+      };
+      if !e.near(area) {
+        return;
+      }
+      if let Some(set) = overflow.as_mut() {
+        if set.insert(slot) {
+          f(e);
+        }
+        return;
+      }
+      if small[..small_len].contains(&slot) {
+        return;
+      }
+      if small_len < small.len() {
+        small[small_len] = slot;
+        small_len += 1;
+      } else {
+        let mut set = FastSet::with_capacity_and_hasher(64, FastBuildHasher);
+        set.extend(small);
+        set.insert(slot);
+        overflow = Some(set);
+      }
+      f(e);
+    };
+    for cy in y0..=y1 {
+      for cx in x0..=x1 {
+        if let Some(list) = self.cells.get(&(cx, cy)) {
+          for &slot in list {
+            visit(slot);
+          }
+        }
+      }
+    }
+    for &slot in &self.large {
+      visit(slot);
     }
   }
 
@@ -490,33 +577,118 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   pub fn hit_segment(&self, a: Point, b: Point, radius_pt: f32) -> Vec<K> {
     let r = radius_pt.max(0.0);
     let area = [a.x.min(b.x) - r, a.y.min(b.y) - r, a.x.max(b.x) + r, a.y.max(b.y) + r];
+    let (pa, pb) = ((a.x, a.y), (b.x, b.y));
+    let is_point = pa == pb;
     let mut out = Vec::new();
+    let mut grey_overflow = Vec::new();
     self.candidates(area, |e| {
       let pts = &self.pts[e.range.start as usize..e.range.end as usize];
-      let n = segs(pts.len());
-      let hit = (0..n).any(|i| {
-        let j = (i + 1).min(pts.len() - 1);
-        let (p, q) = (pts[i], pts[j]);
-        let w = p[2].max(q[2]);
+      let n = pts.len();
+      let count = segs(n);
+      if !e.curved {
+        let hit = (0..count).any(|i| {
+          let (p, q) = (pts[i], pts[(i + 1).min(n - 1)]);
+          let w = p[2].max(q[2]);
+          if p[0].min(q[0]) - w > area[2]
+            || p[0].max(q[0]) + w < area[0]
+            || p[1].min(q[1]) - w > area[3]
+            || p[1].max(q[1]) + w < area[1]
+          {
+            return false;
+          }
+          segment_hits(
+            [p[0], p[1]],
+            [q[0], q[1]],
+            p[2],
+            q[2],
+            e.flat_ends && i == 0,
+            e.flat_ends && i + 1 == count,
+            pa,
+            pb,
+            r,
+          )
+        });
+        if hit {
+          out.push(e.key);
+        }
+        return;
+      }
+      // Pass 1: check every span with squared chord distance (no `sqrt`, no `curve::span`). Only strokes that neither
+      // hit a guaranteed interior span nor miss every span enter pass 2 on the few grazing spans.
+      let mut grey = [(0u32, 0.0f32, 0.0f32); 8];
+      let mut grey_len = 0usize;
+      grey_overflow.clear();
+      let mut hit = false;
+      for i in 0..count {
+        let (p, q) = (pts[i], pts[(i + 1).min(n - 1)]);
+        let far = oxnote_core::curve::chord_reach(q[0] - p[0], q[1] - p[1]);
+        let wide = p[2].max(q[2]);
+        let w = wide + far;
         if p[0].min(q[0]) - w > area[2]
           || p[0].max(q[0]) + w < area[0]
           || p[1].min(q[1]) - w > area[3]
           || p[1].max(q[1]) + w < area[1]
         {
-          return false;
+          continue;
         }
-        segment_hits(
-          [p[0], p[1]],
-          [q[0], q[1]],
-          p[2],
-          q[2],
-          e.flat_ends && i == 0,
-          e.flat_ends && j == pts.len() - 1,
-          (a.x, a.y),
-          (b.x, b.y),
-          r,
-        )
-      });
+        if (p[0] == q[0] && p[1] == q[1])
+          || !p[0].is_finite()
+          || !p[1].is_finite()
+          || !q[0].is_finite()
+          || !q[1].is_finite()
+        {
+          if crate::hit::capsule_hits([p[0], p[1]], [q[0], q[1]], p[2], q[2], pa, pb, r) {
+            hit = true;
+            break;
+          }
+          continue;
+        }
+        let (d2, chord_s) = if is_point {
+          (
+            crate::hit::point_segment_distance_sq(pa, (p[0], p[1]), (q[0], q[1])),
+            -1.0,
+          )
+        } else {
+          let (d2, s, _) = crate::hit::segment_segment_sq((p[0], p[1]), (q[0], q[1]), pa, pb);
+          (d2, s)
+        };
+        let hi = wide + r + far;
+        if d2 > hi * hi {
+          continue;
+        }
+        // The spline passes through every knot (`chord_s == 0.0` at `p`, `1.0` at `q`), so a hit at either endpoint is
+        // exact without subtracting `far`.
+        if (chord_s == 0.0 && d2 <= (p[2] + r) * (p[2] + r)) || (chord_s == 1.0 && d2 <= (q[2] + r) * (q[2] + r)) {
+          hit = true;
+          break;
+        }
+        let lo = p[2].min(q[2]) + r - far;
+        if lo >= 0.0 && d2 <= lo * lo {
+          hit = true;
+          break;
+        }
+        if grey_len < grey.len() {
+          grey[grey_len] = (i as u32, d2, chord_s);
+          grey_len += 1;
+        } else {
+          grey_overflow.push((i as u32, d2, chord_s));
+        }
+      }
+      if !hit {
+        hit = grey[..grey_len].iter().chain(&grey_overflow).any(|&(i, d2, chord_s)| {
+          let i = i as usize;
+          let (p, q) = (pts[i], pts[(i + 1).min(n - 1)]);
+          span_hits_curved(
+            |k| pts[k],
+            [i, n],
+            [[p[0], p[1]], [q[0], q[1]]],
+            [p[2], q[2]],
+            [pa, pb],
+            r,
+            [d2, chord_s],
+          )
+        });
+      }
       if hit {
         out.push(e.key);
       }
@@ -607,6 +779,27 @@ mod tests {
       flat_ends: false,
       points,
     }
+  }
+
+  #[test]
+  fn cached_curve_bounds_keep_hits_outside_the_knots() {
+    let mut stroke = make_stroke(0, 0);
+    stroke.fit_to_curve = true;
+    stroke.width = 0.1;
+    stroke.points = [(0., 40.), (20., 0.), (60., 0.), (80., 40.)]
+      .map(|(x, y)| InkPoint::new(x, y))
+      .into_iter()
+      .collect();
+    let mut index = StrokeIndex::new();
+    index.insert(0, &stroke, Point::ZERO);
+    let bounds = stroke.bounds().unwrap();
+    assert!(bounds.origin.y < -1.0);
+    stroke.canonicalize();
+    assert_eq!(stroke.points.measured_curve_bounds(), Some(bounds));
+    index.insert(1, &stroke, Point::ZERO);
+    let mut hits = index.hit_point(Point::new(40.0, bounds.origin.y), 0.1);
+    hits.sort_unstable();
+    assert_eq!(hits, [0, 1]);
   }
 
   #[test]

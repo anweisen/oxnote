@@ -134,7 +134,8 @@ One JSON object per line:
 
 Ink dominates real notebooks (an ink-heavy 540 MB OneNote section is 180k strokes), so a stroke's points are not a
 JSON object per point but one string per stroke. Everything else in a block or stroke (`id`, `tool`, `color`,
-`width`, `fit_to_curve` (M15) and `flat_ends` (M18-10, folder format 9), both written only when true and read as
+`width`, `fit_to_curve` (M15, set for our own strokes too since M18-8) and `flat_ends` (M18-10, folder format 9), both
+written only when true and read as
 false when absent) is the core model's JSON;
 inline ink in text and table cells uses the same form, in log lines and snapshots.
 

@@ -78,6 +78,8 @@ pub struct CanvasOptions {
   /// Use installed fonts for families a page names. Without, all text uses the bundled Noto Sans, which makes
   /// rendering identical on every machine (golden tests). Always off on the web.
   pub system_fonts: bool,
+  /// Exercise the curved ink shaders on software adapters in rendering tests.
+  pub force_curves: bool,
   /// Formats the page header's created date. Hosts that know the user's locale and time zone set it; the default is
   /// [`format_header_date`] (English, UTC).
   pub header_date: HeaderDateFormat,
@@ -92,6 +94,7 @@ pub struct CanvasOptions {
 impl Default for CanvasOptions {
   fn default() -> Self {
     Self {
+      force_curves: false,
       system_fonts: !cfg!(target_arch = "wasm32"),
       header_date: format_header_date,
       prefer_pdf_tiles: true,
@@ -283,14 +286,16 @@ impl CanvasBuilder {
       Some(c) => c.fonts.fork(),
       None => Fonts::new(options.system_fonts),
     };
+    let straight = !options.force_curves && device.adapter_info().device_type == wgpu::DeviceType::Cpu;
     Self {
-      renderer: RendererBuilder::new(device, format),
+      renderer: RendererBuilder::new(device, format, !straight),
       fonts,
       prep: Prep {
         max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
         srgb: format.has_srgb_suffix(),
         header_date: options.header_date,
         ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+        straight,
         prefer_pdf_tiles: options.prefer_pdf_tiles,
         async_images: options.async_images,
       },
@@ -359,6 +364,12 @@ impl Canvas {
     }
   }
 
+  /// Makes what a new canvas can draw without but draws faster with: some ms of work for an idle moment after the first
+  /// frame. Where pipelines can be made on another thread it is done there already, and this waits for it.
+  pub fn finish_late(&mut self, device: &wgpu::Device) {
+    self.renderer.finish_late(device);
+  }
+
   /// The target format this canvas renders to.
   pub fn format(&self) -> wgpu::TextureFormat {
     self.renderer.format()
@@ -398,7 +409,7 @@ impl Canvas {
       ..
     } = self.prep;
     PageWork {
-      layout: Layout::new(&page, &resources, header_date, ink_tile_threshold),
+      layout: Layout::new(&page, &resources, header_date, ink_tile_threshold).straight(self.prep.straight),
       page,
       resources,
       gathered,
@@ -661,7 +672,7 @@ impl Canvas {
       }
       new.push(key);
       let mut shapes = Vec::with_capacity(stroke.points.len());
-      shape::expand_stroke(stroke, origin, &mut shapes);
+      shape::expand_stroke(&shape::for_device(stroke, scene.straight), origin, &mut shapes);
       let bounds = scene::shapes_bounds(&shapes);
       if let Some(b) = bounds {
         scene.edges.add(b);
@@ -708,6 +719,7 @@ impl Canvas {
     }
     let Some(scene) = &self.scene else { return };
     let mut levels = StrokeLevels::default();
+    levels.straight = scene.straight;
     levels.motion_tolerance = scene.motion_tolerance;
     let restored = restored
       .into_iter()
@@ -753,7 +765,7 @@ impl Canvas {
       } else {
         &mut ink
       };
-      shape::expand_stroke(stroke, *origin, out);
+      shape::expand_stroke(&shape::for_device(stroke, self.prep.straight), *origin, out);
     }
     self.hide_lifted(device, queue);
     self.renderer.set_lifted(device, queue, &mut ink, &highlighter);
@@ -793,6 +805,7 @@ impl Canvas {
           continue;
         }
         let origin = scene.ink_origins.get(block).copied().unwrap_or(*origin);
+        levels.straight = scene.straight;
         levels.motion_tolerance = scene.motion_tolerance;
         levels.expand(stroke, origin, true);
         writes.push((shapes.clone(), levels.out.clone()));
@@ -1022,7 +1035,7 @@ impl Canvas {
       } else {
         &mut ink
       };
-      shape::expand_stroke(stroke, Point::ZERO, out);
+      shape::expand_stroke(&shape::for_device(stroke, self.prep.straight), Point::ZERO, out);
     }
     self.renderer.set_wet(device, queue, &mut ink, &highlighter);
     self.wet = !strokes.is_empty();
@@ -1553,6 +1566,7 @@ impl PagePreparer {
         srgb: false,
         header_date: options.header_date,
         ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+        straight: false,
         prefer_pdf_tiles: options.prefer_pdf_tiles,
         async_images: options.async_images,
       },
@@ -1613,6 +1627,7 @@ struct Prep {
   srgb: bool,
   header_date: HeaderDateFormat,
   ink_tile_threshold: usize,
+  straight: bool,
   prefer_pdf_tiles: bool,
   async_images: bool,
 }
@@ -1678,6 +1693,7 @@ fn prepare(
     &gathered.infos,
     prep.header_date,
     prep.ink_tile_threshold,
+    prep.straight,
   );
   gathered.page(scene, fonts.key)
 }
@@ -2143,6 +2159,7 @@ mod tests {
       srgb: true,
       header_date: format_header_date,
       ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+      straight: false,
       prefer_pdf_tiles: true,
       async_images: false,
     };

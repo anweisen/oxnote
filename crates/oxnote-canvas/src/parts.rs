@@ -316,7 +316,7 @@ impl Scene {
       for ci in cmd..cmd + part.counts.cmds {
         if let Cmd::Flat(r) = &mut self.cmds[ci] {
           moved(r);
-          self.runs[0][ci].iter_mut().for_each(|(r, _)| moved(r));
+          self.runs[0][ci].iter_mut().for_each(|r| moved(&mut r.range));
         }
       }
       for i in &mut self.images[image..image + part.counts.images] {

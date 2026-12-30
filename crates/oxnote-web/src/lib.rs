@@ -25,6 +25,7 @@ use oxnote_canvas::{CanvasOptions, HeaderDateFormat};
 pub fn canvas_options(header_date: HeaderDateFormat) -> CanvasOptions {
   CanvasOptions {
     system_fonts: false,
+    force_curves: false,
     header_date,
     prefer_pdf_tiles: true,
     async_images: true,

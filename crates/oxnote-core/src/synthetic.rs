@@ -10,9 +10,13 @@ const PAGE_SIZE: (f32, f32) = (1500.0, 20000.0);
 const BAND_HEIGHT: f32 = 100.0;
 
 /// SplitMix64: a fixed, dependency-free generator, so the synthetic page is identical on every machine.
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
+  pub fn new(seed: u64) -> Self {
+    Self(seed)
+  }
+
   fn next_u64(&mut self) -> u64 {
     self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = self.0;
@@ -26,7 +30,7 @@ impl Rng {
     (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
   }
 
-  fn range(&mut self, lo: f32, hi: f32) -> f32 {
+  pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
     lo + (hi - lo) * self.unit()
   }
 }
@@ -34,7 +38,7 @@ impl Rng {
 /// `strokes` strokes of 50-200 points over a 1500 x 20000 pt page: pens of 0.5-3 pt (half with pressure), a few
 /// highlighters, smooth curvy paths like handwriting.
 pub fn ink_page(strokes: usize) -> Page {
-  let mut rng = Rng(SEED);
+  let mut rng = Rng::new(SEED);
   let colors = [
     Color::BLACK,
     Color::rgb(20, 40, 160),

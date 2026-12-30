@@ -355,9 +355,9 @@ ink and editor agree after each command, the browser test.
 
 ### M18-8 Ink gets angular when the pen lifts
 
-Status: open (user, 2026-12-25, real pen on Windows). Also seen on an iPhone 12 mini (screenshot 2026-12-29): fast
-finger strokes in the web app have visible corners in their curves. There the samples are far apart, so check raw
-samples and thinning apart.
+Status: built (2026-12-29), to be tried with the real pen on Windows and with a finger on the iPhone (user, 2026-12-25,
+real pen on Windows). Also seen on an iPhone 12 mini (screenshot 2026-12-29): fast finger strokes in the web app have
+visible corners in their curves. There the samples are far apart, so check raw samples and thinning apart.
 
 Problem: wet ink has every sample and looks smooth. At the lift the stroke is thinned to 0.1 pt and drawn as straight pieces
 between fewer points, which is visible.
@@ -367,6 +367,73 @@ gets slower.
 
 Verify: the largest distance and the largest angle between the raw samples and what is drawn, for real handwriting sizes;
 golden tests; instances and frame time before and after on a page full of ink.
+
+Built (2026-12-29, revised 2026-12-30): the stored points are chosen for a curve through them (`oxnote-ink/src/fit.rs`),
+and `oxnote_core::curve` is the one definition of that curve for canvas, bounds, hits, eraser and SVG. A bent piece is
+one instance. No format number changed: `fit_to_curve` and the points are what they were, only our own strokes use the
+flag now, and strokes stored before stay lines. Flat ends win over the flag: such a stroke is never bent. Design:
+`specs/2026-12-04-m4-editor-design.md` (stored points, shape of a stroke).
+
+| | before | now |
+|---|---:|---:|
+| 3,897 real strokes: points / instances | 69,096 / 65,199 | 56,527 / 58,259 |
+| 3,200 synthetic letters: instances | 48,362 | 47,921 |
+| 400 synthetic letters: points / curved | 6,314 / 0 | 5,395 / 355 |
+| real strokes: farthest sample from the ink | 0.100 pt | 0.100 pt |
+| fit alone, 400 synthetic letters (p50 / p95 / mean) | 2.91 / 4.37 / 2.92 us | 2.51 / 4.06 / 2.65 us |
+| whole lift, 400 synthetic letters (p50 / p95 / p99, 45 rds) | 7.17 / 8.88 / 9.36 us (ctrl 7.09 / 8.88 / 9.27) | 6.52 / 8.36 / 9.32 us (paired 0.936, ctrl 0.994) |
+| software renderer, letters 100 to 800 %, wide ink 1600 % | 1 | 0.96 to 1.00, 0.60 to 0.75 |
+| Intel GPU, wide ink 1600 % | 1 | 0.89 to 0.95 |
+| Intel GPU, 3,200 letters at 100 / 200 / 800 %, Vulkan (one / 80 blocks) | 1 | 0.88 / 0.94 / 0.96 (0.88 / 0.93 / 0.95) |
+| the same, OpenGL (one / 80 blocks) | 1 | 0.84 / 0.97 / 0.98 (0.86 / 1.00 / 1.00) |
+| four pages of real strokes at 100 / 200 / 800 %, Vulkan | 1 | 0.81 to 0.87 / 0.86 to 0.97 / 0.65 to 0.99 |
+| the same, OpenGL | 1 | 0.80 to 0.88 / 0.93 to 1.00 / 0.62 to 1.00 |
+| two pages of imported ink, 48,000 and 58,000 points (VK / GL) | 1 | 0.47 to 0.97 / 0.46 to 0.98 |
+| canvas start (`Canvas::new`), Vulkan cold / warm | 91.3 / 8.4 ms (ctrl 90.5 / 8.4) | 67.8 / 5.9 ms |
+| canvas start (`Canvas::new`), OpenGL cold / warm | 155.8 / 19.0 ms (ctrl 156.1 / 18.9) | 123.1 / 16.4 ms |
+| browser start (WebGL2 SwiftShader, `ready`, 9 rds) | 168.4 ms (ctrl 169.7, -1.8) | 157.6 ms (-7.2 ms median, -9.2 +- 5.8 mean) |
+
+The GPU draw rows compare builds that take turns every few milliseconds; the old build against itself gives 0.98 to 1.01.
+
+- Two-pass fit (`fit.rs`): spans are looked at first (`ReverseSpans::look`) and spans needing more than two pieces split
+  near their middle before any sample is measured, bailing out early once `pieces + unknown > max_pieces`; then failing
+  spans insert their worst sample with hoisted piece geometry. Both fit alone and whole lift are faster than main across
+  p50, p90, p95 and p99. On 400 synthetic letters, 355 are stored as curves (the 8 borderline letters stored as lines
+  since the two-pass rewrite are all synthetic zigzags with sharp corners, max error 0.132 px at 100 % and 0.528 px at
+  400 %, vs 0.078 / 0.313 px on main).
+- Synthetic letters had 6 % more instances at first, real strokes 5 % fewer. They are written like real ones (55 to 59
+  samples, 0.33 to 0.25 pt apart, 18 to 16 pt long), but their pressure moves twice as much (0.95 to 0.51 in all per
+  stroke) and they turn sharply more often (1.3 to 0.9 turns over 60 degrees). Pressure, not shape, asked for the extra
+  points. Widths may now be 0.02 pt off at the edge (0.01 before), and the first guess of the points is finer: fewer
+  instances, and fewer corners that stand out (over 0.035 pt: 0.77 per letter, 0.93 before; real strokes 1.98, 2.34).
+  The largest 1 % of the corners grew by 2 to 6 %.
+- What a curve costs the GPU is won back in three places. Ink whose bends stay within `STRAIGHT_PX` (0.3 px on screen),
+  most pages at 100 % on a plain display and most strokes in progress, is drawn by a straight pipeline without bend code;
+  curved ink fades bends in from 0.3 to 0.4 px (`BEND_LO_PX`), and `owners.wgsl` weights bends the same way (one loop
+  for `BENDS = true` to shrink shader compilation, two loops for `BENDS = false` for 100 % zoom speed, shared by all
+  backends with a rising-pressure pause guard). `delta` and `lifted` overlays choose the pipeline the same way; goldens
+  `curves_without_visible_bends_look_the_same` (every 0.01 px across 0.15 to 0.45 px, max 2/255) and
+  `a_pause_is_drawn_as_wide_as_the_pen_got` cover both. Culling runs have 256 instances instead of 1,024 and end inside
+  a tile too, so a view at 800 % draws less beside itself. A curved stroke counts for a quarter more in the threshold
+  for tiles, or a page just over it lost its quick level.
+- Startup is faster than main on Vulkan, OpenGL and WebGL2: on multi-threaded GPU backends (Vulkan, Metal, DX12),
+  `shapes` and `highlighter` compile on a scoped worker thread beside the rest of `Canvas::new`, while `straight` and
+  the lifted-highlighter pipelines (`lift`, `through_*`, used only while dragging selected highlighter ink) build on a
+  background thread. On OpenGL and the web, `highlighter` stays eager (opening a highlighted page or drawing the first
+  highlighter stroke before idle has 0 ms stall: 0.89 to 1.35 ms cold / 0.96 to 1.03 ms warm on OpenGL vs 0.99 to 1.26 /
+  0.94 to 1.09 ms on main), while `straight` and `lifted` build in `Canvas::finish_late` (`requestIdleCallback` /
+  `setTimeout` on Safari after the first picture) with on-demand fallback if dragged before idle; GPU switches
+  (`CanvasBuilder::step(..., warm_up = true)`) still compile and warm up every pipeline.
+- A stroke that grows by a factor with every sample (20,000 of them) keeps 10 % more points: accepted, no handwriting.
+- Software renderers draw straight lines at most 0.15 pt beside the curve (collapsing pauses consistently in
+  `flattened`). The decision checks quadratic extrema. Drawing and ranking agree on the bend of tapered hairlines
+  before widening them to a pixel. Both paths use the same polyline builder and hits share the core chord bound.
+- Fast finger strokes, 16 ms between samples: the raw samples themselves turn by 11 degrees (median, half circle of
+  80 pt in 0.25 s), thinning drops none of them. The stored stroke has no corners.
+- Platforms: shared Rust core, fitter, curve, hit tests, SVG export and shaders cover Windows desktop (DX12 child HWND,
+  threaded late pipelines; real-pen check open), Linux and macOS desktop (GPUI readback, Vulkan/Metal/software; done),
+  and web (WebGPU storage buffer and WebGL2 data texture, bit-exact, `finish_late` in idle callback; real-finger check
+  on iPhone open). Native iPad SwiftUI shell (M7, planned) will share the same Rust crates on Metal.
 
 ### M18-9 The pen tip trails the pen while hovering
 

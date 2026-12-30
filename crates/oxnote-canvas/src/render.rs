@@ -4,6 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use oxnote_core::{ContentHash, Point, Rect, Stroke};
 use wgpu::util::DeviceExt;
@@ -21,7 +24,7 @@ use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::places::{Insert, Places};
 use crate::preview::{Mark, Preview};
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeLevels, StrokeShapes, visible_runs};
-use crate::shape::Shape;
+use crate::shape::{self, Shape};
 use crate::stage::{Pixels, Spare, StagedTile, write_rows};
 use crate::view::View;
 
@@ -125,6 +128,9 @@ pub struct Renderer {
   last_uniforms: Option<Uniforms>,
   background: wgpu::RenderPipeline,
   shapes: wgpu::RenderPipeline,
+  /// `shapes` without the code for bent pieces, which takes the GPU less time where no bend shows; `None` where
+  /// `shapes` has none either.
+  straight: Late<wgpu::RenderPipeline>,
   highlighter: wgpu::RenderPipeline,
   images: wgpu::RenderPipeline,
   /// Images and PDF tiles with the highlighter layer multiplied into them.
@@ -142,11 +148,11 @@ pub struct Renderer {
   /// Copies the page cache to the target: `composite.wgsl` without blending.
   blit: wgpu::RenderPipeline,
   /// The lifted highlighter ink over the page cache, as if the page had been drawn with it.
-  lift: wgpu::RenderPipeline,
+  lifted: Late<LiftedPipelines>,
   /// Where it is drawn, with what lies below the highlighter layer there.
   lift_areas: Dynamic,
-  /// The same on see-through pictures (`lift_through.wgsl`).
-  through: Through,
+  /// Bind group layout for lifted highlighter ink on see-through pictures (`lift_through.wgsl`).
+  through_inputs: wgpu::BindGroupLayout,
   lift_through: Dynamic,
   /// Makes the target opaque again.
   opaque: wgpu::RenderPipeline,
@@ -247,14 +253,109 @@ struct Picture {
   opaque: bool,
 }
 
-/// Pipelines for lifted highlighter ink on see-through pictures.
-struct Through {
-  inputs: wgpu::BindGroupLayout,
+/// Pipelines for lifted highlighter ink over the page cache and see-through pictures.
+struct LiftedPipelines {
+  lift: wgpu::RenderPipeline,
   /// On one picture over the bare page.
   single: wgpu::RenderPipeline,
   /// Where several overlap: what darkens, then what lightens the target.
   pictures: [wgpu::RenderPipeline; 2],
   paper: [wgpu::RenderPipeline; 2],
+}
+
+/// Inputs to build [`LiftedPipelines`] on demand or in the background.
+struct LiftedSpec {
+  format: wgpu::TextureFormat,
+  uniform_layout: wgpu::BindGroupLayout,
+  composite_layout: wgpu::BindGroupLayout,
+  through_inputs: wgpu::BindGroupLayout,
+  image_layout: wgpu::BindGroupLayout,
+}
+
+impl LiftedSpec {
+  fn build_lift(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let rect_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: std::mem::size_of::<LineRect>() as u64,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+    })];
+    pipeline(
+      device,
+      "oxnote lifted highlighter",
+      &[
+        &self.uniform_layout,
+        &self.composite_layout,
+        &self.composite_layout,
+        &self.composite_layout,
+      ],
+      &shader(
+        device,
+        "oxnote lift",
+        &format!("{COMMON}\n{}", include_str!("shaders/lift.wgsl")),
+      ),
+      &rect_buffers,
+      self.format,
+      None,
+    )
+  }
+
+  fn through_module(device: &wgpu::Device) -> wgpu::ShaderModule {
+    shader(
+      device,
+      "oxnote lift through pictures",
+      &format!("{COMMON}\n{}", include_str!("shaders/lift_through.wgsl")),
+    )
+  }
+
+  fn build_through(
+    &self,
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    blend: Option<wgpu::BlendState>,
+  ) -> wgpu::RenderPipeline {
+    let glass_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+    let glass_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: std::mem::size_of::<Glass>() as u64,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &glass_attrs,
+    })];
+    pipeline_with(
+      device,
+      "oxnote lifted highlighter on a picture",
+      &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+      module,
+      entry,
+      &glass_buffers,
+      self.format,
+      blend,
+    )
+  }
+
+  fn build(self, device: &wgpu::Device) -> LiftedPipelines {
+    let lift = self.build_lift(device);
+    let module = Self::through_module(device);
+    let less = through_blend(
+      wgpu::BlendOperation::ReverseSubtract,
+      add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+    );
+    let more = through_blend(
+      wgpu::BlendOperation::Add,
+      add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
+    );
+    LiftedPipelines {
+      lift,
+      single: self.build_through(device, &module, "fs", None),
+      pictures: [
+        self.build_through(device, &module, "fs_picture_less", less),
+        self.build_through(device, &module, "fs_picture", more),
+      ],
+      paper: [
+        self.build_through(device, &module, "fs_paper_less", less),
+        self.build_through(device, &module, "fs_paper", more),
+      ],
+    }
+  }
 }
 
 /// Part of a see-through picture over one colour of the bare page.
@@ -682,12 +783,15 @@ struct Strokes {
   room: Option<Instances>,
   len: u32,
   windows: Option<Windows>,
+  /// The farthest any of them goes from its chord, in points.
+  off_chord: f32,
 }
 
 impl Strokes {
   fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &mut [Shape]) {
     owners::link_strokes(ink);
     self.len = ink.len() as u32;
+    self.off_chord = shape::off_chord(ink);
     if ink.is_empty() {
       return;
     }
@@ -873,8 +977,12 @@ pub enum BuildPhase {
   Done,
 }
 
-const PIPELINE_STEPS: usize = 21;
-const WARMUP_STEPS: usize = 19;
+/// Ink that goes no farther from its chords than this, in pixels, is drawn straight: [`Renderer::straight`] draws it as
+/// [`Renderer::shapes`] does, where bends begin to fade in from here (`BEND_LO_PX` in shapes.wgsl). A page at 100 % seldom
+/// has more.
+const STRAIGHT_PX: f32 = 0.3;
+const PIPELINE_STEPS: usize = 22;
+const WARMUP_STEPS: usize = 20;
 
 struct WarmupResources {
   target_view: wgpu::TextureView,
@@ -905,11 +1013,16 @@ pub struct RendererBuilder {
   through_inputs: wgpu::BindGroupLayout,
   sampler: wgpu::Sampler,
   no_layer: Layer,
+  curves: bool,
   shapes_module: Option<wgpu::ShaderModule>,
+  /// Pipelines can be made on several threads at once.
+  #[cfg(not(target_arch = "wasm32"))]
+  threads: bool,
   image_module: Option<wgpu::ShaderModule>,
   composite_module: Option<wgpu::ShaderModule>,
   through_module: Option<wgpu::ShaderModule>,
   shapes: Option<wgpu::RenderPipeline>,
+  straight: Option<wgpu::RenderPipeline>,
   highlighter: Option<wgpu::RenderPipeline>,
   images: Option<wgpu::RenderPipeline>,
   images_tinted: Option<wgpu::RenderPipeline>,
@@ -935,19 +1048,194 @@ pub struct RendererBuilder {
   step: usize,
 }
 
-fn shape_vertex_attrs() -> [wgpu::VertexAttribute; 5] {
-  let a = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32x4];
-  [
-    a[0],
-    a[1],
-    a[2],
-    a[3],
-    wgpu::VertexAttribute {
-      format: wgpu::VertexFormat::Float32x4,
-      offset: 32,
-      shader_location: 4,
-    },
-  ]
+/// What an ink pipeline is made of, also on another thread.
+struct Ink {
+  source: String,
+  uniforms: wgpu::BindGroupLayout,
+  /// The layout of [`Owners`], and whether they are in a storage buffer.
+  owners: Option<(wgpu::BindGroupLayout, bool)>,
+  format: wgpu::TextureFormat,
+}
+
+impl Ink {
+  fn build(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+    self.pipeline(device, &self.module(device))
+  }
+
+  fn module(&self, device: &wgpu::Device) -> wgpu::ShaderModule {
+    shader(device, "oxnote shapes", &self.source)
+  }
+
+  fn pipeline(&self, device: &wgpu::Device, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
+    let attributes = shape_vertex_attrs();
+    let buffers = [Some(shape_buffer(&attributes))];
+    let (layouts, entries, buffers) = match &self.owners {
+      Some((owners, true)) => (vec![&self.uniforms, owners], ("vs", "fs"), &buffers[..]),
+      Some((owners, false)) => (vec![&self.uniforms, owners], ("vs_tex", "fs"), &[][..]),
+      None => (vec![&self.uniforms], ("vs", "fs_plain"), &buffers[..]),
+    };
+    let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+    pipeline_entries(
+      device,
+      "oxnote shapes",
+      &layouts,
+      module,
+      entries,
+      buffers,
+      self.format,
+      blend,
+    )
+  }
+
+  fn highlighter(&self, device: &wgpu::Device, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
+    let max = wgpu::BlendComponent {
+      src_factor: wgpu::BlendFactor::One,
+      dst_factor: wgpu::BlendFactor::One,
+      operation: wgpu::BlendOperation::Max,
+    };
+    // max blending already covers overlapping highlighter segments once
+    pipeline_entries(
+      device,
+      "oxnote highlighter",
+      &[&self.uniforms],
+      module,
+      ("vs", "fs_plain"),
+      &[Some(shape_buffer(&shape_vertex_attrs()))],
+      HIGHLIGHTER_FORMAT,
+      Some(wgpu::BlendState { color: max, alpha: max }),
+    )
+  }
+}
+
+type BuildLate<T> = Box<dyn FnOnce(&wgpu::Device) -> T>;
+
+/// A pipeline set that first frames can do without, made after the others so that the canvas starts sooner.
+struct Late<T> {
+  #[cfg(not(target_arch = "wasm32"))]
+  value: Arc<OnceLock<T>>,
+  #[cfg(target_arch = "wasm32")]
+  value: OnceLock<T>,
+  /// Not begun yet.
+  make: Option<BuildLate<T>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  thread: Option<Maker>,
+}
+
+impl<T> Default for Late<T> {
+  fn default() -> Self {
+    Self {
+      value: Default::default(),
+      make: None,
+      #[cfg(not(target_arch = "wasm32"))]
+      thread: None,
+    }
+  }
+}
+
+/// Is waited for when dropped: no driver may work on when the process ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct Maker(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Maker {
+  fn drop(&mut self) {
+    let _ = self.0.take().map(std::thread::JoinHandle::join);
+  }
+}
+
+impl<T> Late<T> {
+  fn ready(value: T) -> Self {
+    Self {
+      #[cfg(not(target_arch = "wasm32"))]
+      value: Arc::new(value.into()),
+      #[cfg(target_arch = "wasm32")]
+      value: value.into(),
+      make: None,
+      #[cfg(not(target_arch = "wasm32"))]
+      thread: None,
+    }
+  }
+
+  fn deferred(make: impl FnOnce(&wgpu::Device) -> T + 'static) -> Self {
+    Self {
+      make: Some(Box::new(make)),
+      ..Default::default()
+    }
+  }
+
+  fn finish(&mut self, device: &wgpu::Device) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.thread = None;
+    }
+    if let Some(make) = self.make.take() {
+      let _ = self.value.set(make(device));
+    }
+  }
+
+  fn get(&self) -> Option<&T> {
+    self.value.get()
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn late_on_thread(
+  straight: Option<Ink>,
+  lifted: LiftedSpec,
+  device: &wgpu::Device,
+) -> (Late<wgpu::RenderPipeline>, Late<LiftedPipelines>) {
+  let straight_slot = Arc::new(OnceLock::new());
+  let lifted_slot = Arc::new(OnceLock::new());
+  let (s_into, l_into, dev) = (straight_slot.clone(), lifted_slot.clone(), device.clone());
+  let s_fallback = straight.as_ref().map(|ink| Ink {
+    source: ink.source.clone(),
+    uniforms: ink.uniforms.clone(),
+    owners: ink.owners.clone(),
+    format: ink.format,
+  });
+  let l_fallback = LiftedSpec {
+    format: lifted.format,
+    uniform_layout: lifted.uniform_layout.clone(),
+    composite_layout: lifted.composite_layout.clone(),
+    through_inputs: lifted.through_inputs.clone(),
+    image_layout: lifted.image_layout.clone(),
+  };
+  let thread = std::thread::Builder::new().name("oxnote pipelines".into());
+  match thread.spawn(move || {
+    if let Some(ink) = straight {
+      let _ = s_into.set(ink.build(&dev));
+    }
+    let _ = l_into.set(lifted.build(&dev));
+  }) {
+    Ok(handle) => (
+      Late {
+        value: straight_slot,
+        make: None,
+        thread: None,
+      },
+      Late {
+        value: lifted_slot,
+        make: None,
+        thread: Some(Maker(Some(handle))),
+      },
+    ),
+    Err(_) => (
+      s_fallback.map_or_else(Late::default, |ink| Late::deferred(move |d| ink.build(d))),
+      Late::deferred(move |d| l_fallback.build(d)),
+    ),
+  }
+}
+
+fn shape_buffer(attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+  wgpu::VertexBufferLayout {
+    array_stride: SHAPE_BYTES,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes,
+  }
+}
+
+fn shape_vertex_attrs() -> [wgpu::VertexAttribute; 6] {
+  wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Snorm16x2, 5 => Float32x4]
 }
 
 fn add_blend(src_factor: wgpu::BlendFactor, dst_factor: wgpu::BlendFactor) -> wgpu::BlendComponent {
@@ -970,7 +1258,7 @@ fn through_blend(operation: wgpu::BlendOperation, alpha: wgpu::BlendComponent) -
 }
 
 impl RendererBuilder {
-  pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+  pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, curves: bool) -> Self {
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
       label: Some("oxnote uniforms"),
       size: std::mem::size_of::<Uniforms>() as u64,
@@ -1041,6 +1329,12 @@ impl RendererBuilder {
       ..Default::default()
     });
     let no_layer = layer(device, &composite_layout, (1, 1));
+    // OpenGL does one thing at a time, and software makes its code when it draws
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = {
+      let info = device.adapter_info();
+      info.backend != wgpu::Backend::Gl && info.device_type != wgpu::DeviceType::Cpu
+    };
     Self {
       format,
       uniforms,
@@ -1054,11 +1348,15 @@ impl RendererBuilder {
       through_inputs,
       sampler,
       no_layer,
+      curves,
       shapes_module: None,
+      #[cfg(not(target_arch = "wasm32"))]
+      threads,
       image_module: None,
       composite_module: None,
       through_module: None,
       shapes: None,
+      straight: None,
       highlighter: None,
       images: None,
       images_tinted: None,
@@ -1102,23 +1400,40 @@ impl RendererBuilder {
   }
 
   fn ensure_through_module(&mut self, device: &wgpu::Device) -> &wgpu::ShaderModule {
-    self.through_module.get_or_insert_with(|| {
-      shader(
-        device,
-        "oxnote lift through pictures",
-        &format!("{COMMON}\n{}", include_str!("shaders/lift_through.wgsl")),
-      )
-    })
+    self
+      .through_module
+      .get_or_insert_with(|| LiftedSpec::through_module(device))
+  }
+
+  fn lifted_spec(&self) -> LiftedSpec {
+    LiftedSpec {
+      format: self.format,
+      uniform_layout: self.uniform_layout.clone(),
+      composite_layout: self.composite_layout.clone(),
+      through_inputs: self.through_inputs.clone(),
+      image_layout: self.image_layout.clone(),
+    }
+  }
+
+  fn ink(&self, curves: bool) -> Ink {
+    let owners = self.owners.as_ref();
+    let coverage = owners.map_or_else(String::new, Owners::shader);
+    let consts = format!("const BENDS: bool = {curves};\nconst BEND_LO_PX: f32 = {STRAIGHT_PX};");
+    let shapes = match curves {
+      true => include_str!("shaders/shapes.wgsl"),
+      false => include_str!("shaders/shapes_cpu.wgsl"),
+    };
+    let common = include_str!("shaders/shape_common.wgsl");
+    Ink {
+      source: format!("{COMMON}\n{consts}\n{common}\n{shapes}\n{coverage}"),
+      uniforms: self.uniform_layout.clone(),
+      owners: owners.map(|o| (o.layout.clone(), o.uses_storage())),
+      format: self.format,
+    }
   }
 
   fn build_pipeline_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, step: usize, warm_up: bool) {
     let format = self.format;
-    let shape_attrs = shape_vertex_attrs();
-    let shape_buffers = [Some(wgpu::VertexBufferLayout {
-      array_stride: std::mem::size_of::<Shape>() as u64,
-      step_mode: wgpu::VertexStepMode::Instance,
-      attributes: &shape_attrs,
-    })];
     let image_buffers = [Some(wgpu::VertexBufferLayout {
       array_stride: 16,
       step_mode: wgpu::VertexStepMode::Instance,
@@ -1128,12 +1443,6 @@ impl RendererBuilder {
       array_stride: std::mem::size_of::<LineRect>() as u64,
       step_mode: wgpu::VertexStepMode::Instance,
       attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-    })];
-    let glass_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
-    let glass_buffers = [Some(wgpu::VertexBufferLayout {
-      array_stride: std::mem::size_of::<Glass>() as u64,
-      step_mode: wgpu::VertexStepMode::Instance,
-      attributes: &glass_attrs,
     })];
     // The page's alpha counts what covers the highlighter layer's ink (lift.wgsl): ink and text add to it, a picture
     // takes the ink again, all else leaves none.
@@ -1156,54 +1465,14 @@ impl RendererBuilder {
       add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
     );
     match step {
-      0 => {
-        let coverage = self.owners.as_ref().map_or(String::new(), Owners::shader);
-        let src = format!("{COMMON}\n{}\n{coverage}", include_str!("shaders/shapes.wgsl"));
-        self.shapes_module = Some(shader(device, "oxnote shapes", &src));
-      }
+      0 => self.shapes_module = Some(self.ink(self.curves).module(device)),
       1 => {
         let module = self.shapes_module.as_ref().expect("shapes module");
-        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
-        self.shapes = Some(match &self.owners {
-          Some(o) => pipeline_entries(
-            device,
-            "oxnote shapes",
-            &[&self.uniform_layout, &o.layout],
-            module,
-            (if o.uses_storage() { "vs" } else { "vs_tex" }, "fs"),
-            if o.uses_storage() { &shape_buffers } else { &[] },
-            format,
-            blend,
-          ),
-          None => pipeline_with(
-            device,
-            "oxnote shapes",
-            &[&self.uniform_layout],
-            module,
-            "fs_plain",
-            &shape_buffers,
-            format,
-            blend,
-          ),
-        });
+        self.shapes = Some(self.ink(self.curves).pipeline(device, module));
       }
       2 => {
-        let max = wgpu::BlendComponent {
-          src_factor: wgpu::BlendFactor::One,
-          dst_factor: wgpu::BlendFactor::One,
-          operation: wgpu::BlendOperation::Max,
-        };
-        // max blending already covers overlapping highlighter segments once
-        self.highlighter = Some(pipeline_with(
-          device,
-          "oxnote highlighter",
-          &[&self.uniform_layout],
-          self.shapes_module.as_ref().expect("shapes module"),
-          "fs_plain",
-          &shape_buffers,
-          HIGHLIGHTER_FORMAT,
-          Some(wgpu::BlendState { color: max, alpha: max }),
-        ));
+        let module = self.shapes_module.as_ref().expect("shapes module");
+        self.highlighter = Some(self.ink(self.curves).highlighter(device, module));
       }
       3 => {
         let _ = self.ensure_image_module(device);
@@ -1296,90 +1565,33 @@ impl RendererBuilder {
           None,
         ));
       }
-      10 => {
-        self.lift = Some(pipeline(
-          device,
-          "oxnote lifted highlighter",
-          &[
-            &self.uniform_layout,
-            &self.composite_layout,
-            &self.composite_layout,
-            &self.composite_layout,
-          ],
-          &shader(
-            device,
-            "oxnote lift",
-            &format!("{COMMON}\n{}", include_str!("shaders/lift.wgsl")),
-          ),
-          &rect_buffers,
-          format,
-          None,
-        ));
+      10 if warm_up => {
+        self.lift = Some(self.lifted_spec().build_lift(device));
       }
-      11 => {
-        let _ = self.ensure_through_module(device);
-        self.through_single = Some(pipeline_with(
-          device,
-          "oxnote lifted highlighter on a picture",
-          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
-          self.through_module.as_ref().expect("through module"),
-          "fs",
-          &glass_buffers,
-          format,
-          None,
-        ));
+      11 if warm_up => {
+        let spec = self.lifted_spec();
+        let module = self.ensure_through_module(device);
+        self.through_single = Some(spec.build_through(device, module, "fs", None));
       }
-      12 => {
-        let _ = self.ensure_through_module(device);
-        self.through_pic_less = Some(pipeline_with(
-          device,
-          "oxnote lifted highlighter on a picture",
-          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
-          self.through_module.as_ref().expect("through module"),
-          "fs_picture_less",
-          &glass_buffers,
-          format,
-          less,
-        ));
+      12 if warm_up => {
+        let spec = self.lifted_spec();
+        let module = self.ensure_through_module(device);
+        self.through_pic_less = Some(spec.build_through(device, module, "fs_picture_less", less));
       }
-      13 => {
-        let _ = self.ensure_through_module(device);
-        self.through_pic_more = Some(pipeline_with(
-          device,
-          "oxnote lifted highlighter on a picture",
-          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
-          self.through_module.as_ref().expect("through module"),
-          "fs_picture",
-          &glass_buffers,
-          format,
-          more,
-        ));
+      13 if warm_up => {
+        let spec = self.lifted_spec();
+        let module = self.ensure_through_module(device);
+        self.through_pic_more = Some(spec.build_through(device, module, "fs_picture", more));
       }
-      14 => {
-        let _ = self.ensure_through_module(device);
-        self.through_paper_less = Some(pipeline_with(
-          device,
-          "oxnote lifted highlighter on a picture",
-          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
-          self.through_module.as_ref().expect("through module"),
-          "fs_paper_less",
-          &glass_buffers,
-          format,
-          less,
-        ));
+      14 if warm_up => {
+        let spec = self.lifted_spec();
+        let module = self.ensure_through_module(device);
+        self.through_paper_less = Some(spec.build_through(device, module, "fs_paper_less", less));
       }
-      15 => {
-        let _ = self.ensure_through_module(device);
-        self.through_paper_more = Some(pipeline_with(
-          device,
-          "oxnote lifted highlighter on a picture",
-          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
-          self.through_module.as_ref().expect("through module"),
-          "fs_paper",
-          &glass_buffers,
-          format,
-          more,
-        ));
+      15 if warm_up => {
+        let spec = self.lifted_spec();
+        let module = self.ensure_through_module(device);
+        self.through_paper_more = Some(spec.build_through(device, module, "fs_paper", more));
       }
       16 => {
         let _ = self.ensure_composite_module(device);
@@ -1457,6 +1669,7 @@ impl RendererBuilder {
           ));
         }
       }
+      21 if warm_up && self.curves && self.owners.is_some() => self.straight = Some(self.ink(false).build(device)),
       _ => {}
     }
   }
@@ -1735,6 +1948,13 @@ impl RendererBuilder {
           pass.set_bind_group(0, &self.no_layer.group, &[]);
           pass.draw(0..3, 0..1);
         }
+        19 => {
+          if let Some(straight) = &self.straight {
+            pass.set_pipeline(straight);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            w.ink.draw(&mut pass);
+          }
+        }
         _ => {}
       }
     }
@@ -1775,21 +1995,78 @@ impl RendererBuilder {
 
   /// Finishes any remaining pipeline steps (without warm-up draws) and returns the built [`Renderer`].
   pub fn finish(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer {
-    while self.step < PIPELINE_STEPS {
-      self.build_pipeline_step(device, queue, self.step, false);
-      self.step += 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    if self.threads && self.step == 0 {
+      // those that take longest beside all others
+      let ink = self.ink(self.curves);
+      let made = std::thread::scope(|scope| {
+        let made = scope.spawn(|| {
+          let module = ink.module(device);
+          (ink.pipeline(device, &module), ink.highlighter(device, &module))
+        });
+        (3..PIPELINE_STEPS).for_each(|step| self.build_pipeline_step(device, queue, step, false));
+        made.join()
+      });
+      let (shapes, highlighter) = made.expect("ink pipelines");
+      (self.shapes, self.highlighter) = (Some(shapes), Some(highlighter));
+    } else {
+      while self.step < PIPELINE_STEPS {
+        self.build_pipeline_step(device, queue, self.step, false);
+        self.step += 1;
+      }
     }
-    let through = Through {
-      single: self.through_single.expect("through single"),
+    #[cfg(target_arch = "wasm32")]
+    {
+      while self.step < PIPELINE_STEPS {
+        self.build_pipeline_step(device, queue, self.step, false);
+        self.step += 1;
+      }
+    }
+    let want_straight = self.straight.is_none() && self.curves && self.owners.is_some();
+    let ready_lifted = self.lift.take().map(|lift| LiftedPipelines {
+      lift,
+      single: self.through_single.take().expect("through single"),
       pictures: [
-        self.through_pic_less.expect("through pic less"),
-        self.through_pic_more.expect("through pic more"),
+        self.through_pic_less.take().expect("through pic less"),
+        self.through_pic_more.take().expect("through pic more"),
       ],
       paper: [
-        self.through_paper_less.expect("through paper less"),
-        self.through_paper_more.expect("through paper more"),
+        self.through_paper_less.take().expect("through paper less"),
+        self.through_paper_more.take().expect("through paper more"),
       ],
-      inputs: self.through_inputs,
+    });
+    let (straight, lifted) = match (self.straight.take(), ready_lifted) {
+      (Some(s), Some(l)) => (Late::ready(s), Late::ready(l)),
+      (None, Some(l)) if !want_straight => (Late::default(), Late::ready(l)),
+      (straight_ready, None) => {
+        let lifted_spec = self.lifted_spec();
+        let straight_ink = want_straight.then(|| self.ink(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.threads {
+          let (s, l) = late_on_thread(straight_ink, lifted_spec, device);
+          (straight_ready.map_or(s, Late::ready), l)
+        } else {
+          let s = match (straight_ready, straight_ink) {
+            (Some(p), _) => Late::ready(p),
+            (None, Some(ink)) => Late::deferred(move |d| ink.build(d)),
+            (None, None) => Late::default(),
+          };
+          (s, Late::deferred(move |d| lifted_spec.build(d)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          let s = match (straight_ready, straight_ink) {
+            (Some(p), _) => Late::ready(p),
+            (None, Some(ink)) => Late::deferred(move |d| ink.build(d)),
+            (None, None) => Late::default(),
+          };
+          (s, Late::deferred(move |d| lifted_spec.build(d)))
+        }
+      }
+      (None, Some(l)) => {
+        let straight_ink = self.ink(false);
+        (Late::deferred(move |d| straight_ink.build(d)), Late::ready(l))
+      }
     };
     Renderer {
       format: self.format,
@@ -1801,6 +2078,7 @@ impl RendererBuilder {
       last_uniforms: None,
       background: self.background.expect("background"),
       shapes: self.shapes.expect("shapes"),
+      straight,
       highlighter: self.highlighter.expect("highlighter"),
       images: self.images.expect("images"),
       images_tinted: self.images_tinted.expect("images_tinted"),
@@ -1812,9 +2090,9 @@ impl RendererBuilder {
       clear: self.clear.expect("clear"),
       composite_layout: self.composite_layout,
       blit: self.blit.expect("blit"),
-      lift: self.lift.expect("lift"),
+      lifted,
       lift_areas: Dynamic::default(),
-      through,
+      through_inputs: self.through_inputs,
       lift_through: Dynamic::default(),
       opaque: self.opaque.expect("opaque"),
       no_layer: self.no_layer,
@@ -2610,6 +2888,19 @@ impl Renderer {
     self.clear_lifted();
   }
 
+  pub fn finish_late(&mut self, device: &wgpu::Device) {
+    self.straight.finish(device);
+    self.lifted.finish(device);
+  }
+
+  /// To draw ink that goes up to `off_chord` points from its chords.
+  fn ink(&self, off_chord: f32, px_per_pt: f32) -> &wgpu::RenderPipeline {
+    match self.straight.get() {
+      Some(straight) if off_chord * px_per_pt <= STRAIGHT_PX => straight,
+      _ => &self.shapes,
+    }
+  }
+
   /// Moves the lifted strokes by `offset` points: one uniform write.
   pub fn set_lift_offset(&mut self, queue: &wgpu::Queue, offset: Point) {
     self.lift_offset = offset;
@@ -2663,6 +2954,7 @@ impl Renderer {
     let (b, by) = (self.lifted_bounds?, self.lift_offset);
     let at = Rect::new(b.origin.x + by.x, b.origin.y + by.y, b.size.width, b.size.height);
     let clip = touched_pixels(view, at).and_then(|px| overlap(px, part))?;
+    self.lifted.finish(device);
     let slot = if self.layer_drawn {
       &mut self.lift_layer
     } else {
@@ -2709,7 +3001,7 @@ impl Renderer {
       });
       device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("oxnote lifted highlighter on a picture"),
-        layout: &self.through.inputs,
+        layout: &self.through_inputs,
         entries: &entries,
       })
     });
@@ -3140,15 +3432,18 @@ impl Renderer {
           self.composite_lifted(&mut pass, lifted);
           scissor(&mut pass, [0, 0, size.0, size.1]);
         }
-        pass.set_pipeline(&self.shapes);
-        pass.set_bind_group(0, &self.uniform_group, &[]);
-        self.overlay.delta.draw_from(&mut pass, self.places.ink_top);
-        if self.overlay.lifted.len > 0 {
-          pass.set_bind_group(0, &self.lift_group, &[]);
-          self.overlay.lifted.draw(&mut pass);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
+        let Overlay { delta, lifted, wet, .. } = &self.overlay;
+        for (ink, group, from) in [
+          (delta, &self.uniform_group, self.places.ink_top),
+          (lifted, &self.lift_group, 0),
+          (wet, &self.uniform_group, 0),
+        ] {
+          if ink.len > from {
+            pass.set_pipeline(self.ink(ink.off_chord, view.px_per_pt()));
+            pass.set_bind_group(0, group, &[]);
+            ink.draw_from(&mut pass, from);
+          }
         }
-        self.overlay.wet.draw(&mut pass);
       }
       if self.mark.len > 0 {
         pass.set_pipeline(&self.marks);
@@ -3182,9 +3477,10 @@ impl Renderer {
       true => (layer, self.lift_layer.as_ref().map(|l| &l.group)),
       false => (Some(&self.no_layer.group), layer),
     };
+    let lifted_pipes = self.lifted.get().expect("lifted pipelines");
     let areas = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>| {
       if let Some(buffer) = self.lift_areas.buffer.as_ref().filter(|_| !range.is_empty()) {
-        pass.set_pipeline(&self.lift);
+        pass.set_pipeline(&lifted_pipes.lift);
         pass.set_bind_group(1, cache, &[]);
         pass.set_bind_group(2, before.expect("layer"), &[]);
         pass.set_bind_group(3, ink.expect("lifted layer"), &[]);
@@ -3205,7 +3501,7 @@ impl Renderer {
       };
       pass.set_bind_group(1, inputs, &[]);
       pass.set_vertex_buffer(0, glass.slice(..));
-      pass.set_pipeline(&self.through.single);
+      pass.set_pipeline(&lifted_pipes.single);
       for (picture, part) in parts() {
         pass.set_bind_group(2, &picture.group, &[]);
         pass.draw(0..6, part);
@@ -3228,6 +3524,7 @@ impl Renderer {
     glass: &wgpu::Buffer,
     parts: &[(&Picture, std::ops::Range<u32>)],
   ) {
+    let lifted_pipes = self.lifted.get().expect("lifted pipelines");
     scissor(pass, px);
     let copy = |pass: &mut wgpu::RenderPass<'_>, pipeline| {
       pass.set_pipeline(pipeline);
@@ -3241,7 +3538,7 @@ impl Renderer {
     // the first part of each has the page colour and covers all of it
     for (picture, part) in parts.iter().rev() {
       pass.set_bind_group(2, &picture.group, &[]);
-      for pipeline in &self.through.pictures {
+      for pipeline in &lifted_pipes.pictures {
         pass.set_pipeline(pipeline);
         pass.draw(0..6, part.start..part.start + 1);
       }
@@ -3249,7 +3546,7 @@ impl Renderer {
     // then lines and page; each hides what comes after it, so both draws of one before the next
     let bare = parts.last().map_or(0, |(_, part)| part.end)..self.lift_through.len;
     for i in bare.rev() {
-      for pipeline in &self.through.paper {
+      for pipeline in &lifted_pipes.paper {
         pass.set_pipeline(pipeline);
         pass.draw(0..6, i..i + 1);
       }
@@ -3418,7 +3715,7 @@ impl Renderer {
     let page = self.page.as_ref().filter(|_| scene.is_some());
     let cull = cull_rect(view, area);
     let runs = scene.map_or(&[][..], |s| &s.highlighter_runs);
-    let inked_runs: Vec<Run> = runs.iter().filter(|(_, b)| intersects(*b, cull)).cloned().collect();
+    let inked_runs: Vec<Run> = runs.iter().filter(|r| intersects(r.bounds, cull)).cloned().collect();
     let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
     if !has_highlighter {
       self.layer_drawn = false;
@@ -3462,7 +3759,7 @@ impl Renderer {
           pass.set_vertex_buffer(0, buffer.slice(..));
           let parts = inked_runs
             .iter()
-            .map(|(r, _)| r.start.max(part.start)..r.end.min(part.end));
+            .map(|r| r.range.start.max(part.start)..r.range.end.min(part.end));
           for r in merged(parts.filter(|r| !r.is_empty())) {
             sent += shapes.need(queue, &r);
             pass.draw(0..6, r);
@@ -3481,7 +3778,9 @@ impl Renderer {
           };
           let near = cull_rect(view, rect);
           let covers = |b: &Option<Rect>| b.is_some_and(|b| intersects(b, near));
-          if !inked_runs.iter().any(|(r, b)| r.start < below && intersects(*b, near))
+          if !inked_runs
+            .iter()
+            .any(|r| r.range.start < below && intersects(r.bounds, near))
             && !self.places.highlighter.iter().any(|(at, _, b)| *at <= ci && covers(b))
           {
             continue;
@@ -3566,7 +3865,7 @@ impl Renderer {
       return;
     };
     // the layer is empty elsewhere
-    let inked = inked_runs.iter().fold(None, |a, (_, b)| union(a, Some(*b)));
+    let inked = inked_runs.iter().fold(None, |a, r| union(a, Some(r.bounds)));
     let inked = union(inked, union(self.delta_bounds, self.wet_bounds)).filter(|_| has_highlighter);
     let inked = inked
       .and_then(|r| touched_pixels(view, r))
@@ -3587,7 +3886,7 @@ impl Renderer {
       let (own, later) = added.split_at(added.iter().take_while(|i| i.cmd <= ci).count());
       added = later;
       if !own.is_empty() {
-        pass.set_pipeline(&self.shapes);
+        pass.set_pipeline(self.ink(self.overlay.delta.off_chord, view.px_per_pt()));
         pass.set_bind_group(0, &self.uniform_group, &[]);
       }
       let (before, own) = own.split_at(own.iter().take_while(|i| i.at.is_none()).count());
@@ -3599,9 +3898,12 @@ impl Renderer {
       }
       match cmd {
         Cmd::Shapes(_) | Cmd::InkTiles(_) => {
-          pass.set_pipeline(&self.shapes);
+          let mut off_chord = ink_pieces(&mut pieces, page, scene, (ci, level), own, cull);
+          if !own.is_empty() {
+            off_chord = off_chord.max(self.overlay.delta.off_chord);
+          }
+          pass.set_pipeline(self.ink(off_chord, view.px_per_pt()));
           pass.set_bind_group(0, &self.uniform_group, &[]);
-          ink_pieces(&mut pieces, page, scene, (ci, level), own, cull);
           let delta = &self.overlay.delta;
           draw_pieces(
             &mut pass,
@@ -3693,6 +3995,7 @@ enum Source {
 
 /// What ink command `ci` draws at `level`, in page order: full detail from a resident tile, else the same strokes at
 /// level 1, with the added strokes between its own. Runs of one source with nothing drawn between them are one draw.
+/// Returns the largest [`Shape::off_chord`] of its own.
 fn ink_pieces<'a>(
   out: &mut Vec<Piece<'a>>,
   page: &PageGpu,
@@ -3700,8 +4003,9 @@ fn ink_pieces<'a>(
   (ci, level): (usize, usize),
   mut added: &'a [Insert],
   visible: Rect,
-) {
+) -> f32 {
   out.clear();
+  let mut off_chord = 0.0f32;
   let own = |out: &mut Vec<Piece<'a>>, source, range: std::ops::Range<u32>| match out.last_mut() {
     _ if range.is_empty() => {}
     Some(Piece::Own(s, r)) if *s == source && r.end == range.start => r.end = range.end,
@@ -3716,6 +4020,7 @@ fn ink_pieces<'a>(
     Cmd::InkTiles(layer) if level == 0 => {
       let runs = scene.ink.layers[*layer].runs.iter().enumerate();
       for (ri, run) in runs.filter(|(_, r)| intersects(r.bounds, visible)) {
+        off_chord = off_chord.max(run.off_chord);
         let (source, whole) = match page.tiles.get(run.tile) {
           Some(_) => (Source::Tile(run.tile), run.range.clone()),
           None => (Source::Level(1), run.coarse.clone()),
@@ -3739,8 +4044,15 @@ fn ink_pieces<'a>(
     }
     cmd => {
       let runs = match (scene.runs[level].get(ci).filter(|r| !r.is_empty()), cmd) {
-        (Some(runs), _) => visible_runs(runs, visible),
-        (None, Cmd::Shapes(ranges)) => vec![ranges[level].clone()],
+        (Some(runs), _) => {
+          let seen = runs.iter().filter(|r| intersects(r.bounds, visible));
+          off_chord = seen.map(|r| r.off_chord).fold(0.0, f32::max);
+          visible_runs(runs, visible)
+        }
+        (None, Cmd::Shapes(ranges)) => {
+          off_chord = f32::INFINITY;
+          vec![ranges[level].clone()]
+        }
         _ => Vec::new(),
       };
       for run in runs {
@@ -3762,6 +4074,7 @@ fn ink_pieces<'a>(
     }
   }
   added.iter().for_each(|i| put(out, i));
+  off_chord
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3898,6 +4211,40 @@ mod tests {
       "OXNOTE_REQUIRE_GPU=1 but no llvmpipe adapter"
     );
     pollster::block_on(adapter?.request_device(&wgpu::DeviceDescriptor::default())).ok()
+  }
+
+  #[test]
+  fn tapered_hairlines_rank_the_bend_that_is_drawn() {
+    let Some((d, q)) = gpu() else { return };
+    let options = CanvasOptions {
+      force_curves: true,
+      system_fonts: false,
+      ..Default::default()
+    };
+    let mut canvas = Canvas::with_options(&d, &q, wgpu::TextureFormat::Rgba8Unorm, options);
+    canvas.finish_late(&d);
+    canvas.set_page(&d, &q, &Page::new(""), &Notebook::new("t"), &MemoryAssetStore::new());
+    let mut view = View::new((32, 64), 1.);
+    view.zoom = 0.75;
+    let mut ink = Vec::new();
+    for i in 0..16 {
+      let a = Point::new(4., 2. + i as f32 * 3.0625);
+      let b = Point::new(14., a.y);
+      let black = [0., 0., 0., 1.];
+      let mut up = Shape::tapered(a, b, 0.02, 0.14, black);
+      up.bend = shape::pack_bend([10., 0.], [2.9, 0.55]);
+      assert!(up.off_chord() < STRAIGHT_PX);
+      let mut back = Shape::tapered(b, a, 0.14, 0.04, black);
+      back.kind |= shape::CONTINUES;
+      ink.extend([up, back]);
+    }
+    let wet = &mut canvas.renderer.overlay.wet;
+    wet.write(&d, &q, canvas.renderer.owners.as_ref(), &mut ink);
+    let straight = render_to_rgba(&d, &q, &mut canvas, &view);
+    canvas.renderer.overlay.wet.off_chord = f32::INFINITY;
+    let curved = render_to_rgba(&d, &q, &mut canvas, &view);
+    let most = straight.iter().zip(curved).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(most <= 2, "{most}");
   }
 
   #[test]

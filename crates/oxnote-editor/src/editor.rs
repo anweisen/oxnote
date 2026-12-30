@@ -1743,6 +1743,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Whether a picture or PDF page above block `layer` would hide some of `stroke` (page coordinates) there, as drawn
   /// or as what replaces it.
   fn hidden_in(&mut self, layer: BlockId, stroke: &Finished) -> Result<bool, EditorError> {
+    if self.cache()?.order.last() == Some(&layer) {
+      return Ok(false);
+    }
     let ink = stroke.clean.iter().chain([&stroke.drawn]);
     let Some(painted) = ink.filter_map(geom::painted).reduce(|a, b| a.union(&b)) else {
       return Ok(false);

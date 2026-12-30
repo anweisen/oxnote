@@ -153,6 +153,7 @@ pub struct ImagePlaceholder {
 
 #[derive(Default)]
 pub struct Scene {
+  pub straight: bool,
   pub motion_tolerance: Option<f32>,
   /// The page this was built from.
   pub page: Option<PageId>,
@@ -205,12 +206,19 @@ pub struct Scene {
   pub prints: Prints,
 }
 
-/// A range of consecutive shapes and the union of their bounds.
-pub type Run = (Range<u32>, Rect);
+/// A range of consecutive shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+  pub range: Range<u32>,
+  /// The union of their bounds.
+  pub bounds: Rect,
+  /// The largest [`Shape::off_chord`] of them.
+  pub off_chord: f32,
+}
 
 /// Consecutive shapes per culling run: small enough that a view of part of a huge page skips most of its ink, large
 /// enough that a whole-page view stays a few thousand draw calls.
-pub const RUN_SHAPES: u32 = 1024;
+pub const RUN_SHAPES: u32 = 256;
 
 /// `range` of `shapes` cut into runs of [`RUN_SHAPES`], each with the union of its shapes' bounds.
 pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<Run> {
@@ -226,10 +234,13 @@ pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<Run> {
     .step_by(RUN_SHAPES as usize)
     .map(|start| {
       let end = (start + RUN_SHAPES).min(range.end);
-      let bounds = shapes[start as usize..end as usize]
-        .iter()
-        .fold(None, |acc, s| union(acc, s.bounds()));
-      (start..end, bounds.unwrap_or(EVERYWHERE))
+      let shapes = &shapes[start as usize..end as usize];
+      let bounds = shapes.iter().fold(None, |acc, s| union(acc, s.bounds()));
+      Run {
+        range: start..end,
+        bounds: bounds.unwrap_or(EVERYWHERE),
+        off_chord: shape::off_chord(shapes),
+      }
     })
     .collect()
 }
@@ -237,10 +248,7 @@ pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<Run> {
 /// Instance ranges of the runs that intersect `visible`, in order, adjacent ones merged into one draw.
 pub fn visible_runs(runs: &[Run], visible: Rect) -> Vec<Range<u32>> {
   let mut out: Vec<Range<u32>> = Vec::new();
-  for (range, bounds) in runs {
-    if !crate::render::intersects(*bounds, visible) {
-      continue;
-    }
+  for Run { range, .. } in runs.iter().filter(|r| crate::render::intersects(r.bounds, visible)) {
     match out.last_mut() {
       Some(last) if last.end == range.start => last.end = range.end,
       _ => out.push(range.clone()),
@@ -276,8 +284,9 @@ impl StrokeShapes {
 /// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
 #[derive(Default)]
 pub struct StrokeLevels {
+  pub straight: bool,
   pub motion_tolerance: Option<f32>,
-  curve: Vec<oxnote_core::InkPoint>,
+  curve: shape::CurveLine,
   simple: [Vec<oxnote_core::InkPoint>; LEVELS],
   /// Instances per level from the last [`Self::expand`], each linked as one stroke; highlighters only at level 0 and
   /// unlinked.
@@ -287,17 +296,18 @@ pub struct StrokeLevels {
 impl StrokeLevels {
   /// `stroke` moved by `offset` into `out`: full detail, and with `coarse` the simplified levels.
   pub fn expand(&mut self, stroke: &oxnote_core::Stroke, offset: Point, coarse: bool) {
+    let stroke = &shape::for_device(stroke, self.straight);
     let Self { curve, simple, out, .. } = self;
     out.iter_mut().for_each(Vec::clear);
-    let points = shape::stroke_polyline(stroke, curve);
-    shape::expand_polyline(stroke, points, offset, &mut out[0]);
-    if stroke.tool == InkTool::Highlighter {
+    if stroke.tool == InkTool::Highlighter || !coarse {
+      shape::expand_stroke(stroke, offset, &mut out[0]);
+      if stroke.tool != InkTool::Highlighter {
+        crate::owners::link_strokes(&mut out[0]);
+      }
       return;
     }
+    let points = shape::expand_stroke_and_polyline(stroke, offset, &mut out[0], curve);
     crate::owners::link_strokes(&mut out[0]);
-    if !coarse {
-      return;
-    }
     if let Some(tolerance) = self.motion_tolerance {
       let level = detail::MOTION_LEVEL;
       detail::motion(&points, stroke.has_variable_width(), tolerance, &mut simple[level]);
@@ -628,7 +638,7 @@ pub struct Builder<'a> {
   last_paragraph: Option<usize>,
   /// Full-detail ink goes into `Scene::ink` tiles instead of `Scene::shapes[0]`.
   tiled: bool,
-  levels: StrokeLevels,
+  pub(crate) levels: StrokeLevels,
   /// The part being laid out, and what the parts before it have.
   part: Part,
   start: Counts,
@@ -656,8 +666,9 @@ impl Scene {
     images: &HashMap<AssetId, ImageInfo>,
     header_date: HeaderDateFormat,
     ink_tile_threshold: usize,
+    straight: bool,
   ) -> Scene {
-    let mut layout = Layout::new(page, context, header_date, ink_tile_threshold);
+    let mut layout = Layout::new(page, context, header_date, ink_tile_threshold).straight(straight);
     let mut sources = Sources { context, fonts, images };
     layout.go_on(page, &mut sources, None).expect("nothing pauses it")
   }
@@ -1004,12 +1015,10 @@ impl<'a> Builder<'a> {
         }
         if let Some(b) = bounds {
           let key = block.map(|b| (b, stroke.id));
-          let source = TileStroke::new(key, offset, stroke);
+          let mut source = TileStroke::new(key, offset, stroke);
+          source.straight = lv.straight;
           let of = *print.insert(source.print());
-          let (t, range) = self
-            .scene
-            .ink
-            .add(layer, source, of, lv.out[0].len() as u32, ranges[1].clone(), b);
+          let (t, range) = self.scene.ink.add(layer, source, of, &lv.out, ranges[1].clone(), b);
           tile = Some(t);
           ranges[0] = range;
         }
@@ -1037,9 +1046,9 @@ impl<'a> Builder<'a> {
   }
 
   /// The rect of an ink block whose strokes are laid out.
-  pub fn ink_rect(&mut self, ink: &oxnote_core::InkContent, block: BlockId, origin: Point) -> Rect {
+  pub fn ink_rect(&mut self, bounds: Option<Rect>, block: BlockId, origin: Point) -> Rect {
     self.scene.ink_origins.insert(block, origin);
-    let b = ink.bounds().unwrap_or_default();
+    let b = bounds.unwrap_or_default();
     Rect::new(
       origin.x + b.origin.x,
       origin.y + b.origin.y,
@@ -1065,7 +1074,7 @@ impl<'a> Builder<'a> {
       }
       BlockContent::Ink(ink) => {
         self.ink(&ink.strokes, origin, Some(block.id));
-        self.ink_rect(ink, block.id, origin)
+        self.ink_rect(ink.bounds(), block.id, origin)
       }
       BlockContent::File(f) => self.file(f, origin),
       BlockContent::PdfPage(p) => {
@@ -1906,6 +1915,7 @@ mod tests {
       &HashMap::new(),
       crate::format_header_date,
       crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES,
+      false,
     )
   }
 
@@ -1929,6 +1939,7 @@ mod tests {
       &HashMap::new(),
       crate::format_header_date,
       usize::MAX,
+      false,
     );
     let run = scene.texts[0].buffer.layout_runs().next().unwrap();
     assert!(run.glyphs.iter().all(|g| g.font_id == light));
@@ -1982,6 +1993,7 @@ mod tests {
         time: "10:50".into(),
       },
       usize::MAX,
+      false,
     );
     assert_eq!(local.texts[1].buffer.lines[0].text(), "Dienstag, 16. September 2025");
     assert_eq!(local.texts[2].buffer.lines[0].text(), "10:50");
@@ -2624,7 +2636,7 @@ mod tests {
         };
         shape_cmds += 1;
         let mut next = range.start;
-        for (r, bounds) in runs {
+        for Run { range: r, bounds, .. } in runs {
           assert_eq!(r.start, next, "runs tile the range in order");
           assert!(r.end > r.start && r.end - r.start <= RUN_SHAPES);
           for s in &shapes[r.start as usize..r.end as usize] {
@@ -2637,17 +2649,22 @@ mod tests {
     }
     assert!(shape_cmds >= LEVELS);
     let longest = scene.runs[0].iter().map(Vec::len).max().unwrap();
-    assert_eq!(longest, 3, "2 599 segments make three runs");
+    assert_eq!(longest, 11, "2 599 segments make eleven runs");
   }
 
   #[test]
   fn visible_runs_merge_adjacent() {
-    let runs = vec![
-      (0..1024, Rect::new(0.0, 0.0, 10.0, 10.0)),
-      (1024..2048, Rect::new(100.0, 0.0, 10.0, 10.0)),
-      (2048..3072, Rect::new(200.0, 0.0, 10.0, 10.0)),
-      (3072..3100, Rect::new(20.0, 0.0, 10.0, 10.0)),
-    ];
+    let runs = [
+      (0..1024, 0.0),
+      (1024..2048, 100.0),
+      (2048..3072, 200.0),
+      (3072..3100, 20.0),
+    ]
+    .map(|(range, x)| Run {
+      range,
+      bounds: Rect::new(x, 0.0, 10.0, 10.0),
+      off_chord: 0.0,
+    });
     assert_eq!(
       visible_runs(&runs, Rect::new(0.0, 0.0, 120.0, 10.0)),
       vec![0..2048, 3072..3100]

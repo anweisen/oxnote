@@ -1,7 +1,8 @@
 use std::fmt::Write;
 
+use oxnote_core::curve::Piece;
 use oxnote_core::{InkContent, InkTool, Point, Rect, Stroke};
-use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius, radius_at, stroke_bounds};
+use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius, radius, stroke_bounds};
 
 /// Painted bounding box of all strokes in `ink`, matching the canvas (flat-ended strokes have no cap overhang).
 pub(crate) fn ink_painted_bounds(ink: &InkContent) -> Rect {
@@ -68,16 +69,19 @@ pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
   } else {
     ""
   };
-  let pts = &stroke.points;
-  if !stroke.has_variable_width() || pts.len() < 2 {
+  if !stroke.has_variable_width() || stroke.points.len() < 2 {
     let mut d = String::new();
-    for (i, p) in pts.iter().enumerate() {
-      let _ = write!(d, "{}{} {}", if i == 0 { "M" } else { " L" }, num(p.x), num(p.y));
-    }
-    if pts.len() == 1 {
-      // a dot: zero-length segment so the round cap is drawn
-      let _ = write!(d, " l0 0");
-    }
+    stroke.pieces(|p| {
+      if d.is_empty() {
+        let _ = write!(d, "M{} {}", num(p.a[0]), num(p.a[1]));
+      }
+      if stroke.points.len() == 1 {
+        // a dot: zero-length segment so the round cap is drawn
+        d.push_str(" l0 0");
+      } else {
+        line_to(p, &mut d);
+      }
+    });
     let _ = write!(
       out,
       r#"<path d="{d}" stroke="{color}" stroke-width="{}"{opacity_attr}{cap}/>"#,
@@ -86,13 +90,17 @@ pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
     return;
   }
   let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
-  let xy = pts.xy();
-  for i in 0..xy.len() - 1 {
-    let (p, q) = (xy[i], xy[i + 1]);
-    let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, i + 1));
-    let (p, q, width) = match oxnote_ink::hit::containing_disc(p, q, rp, rq) {
+  stroke.pieces(|piece| {
+    let [rp, rq] = piece.factors.map(|f| radius(stroke.width, f));
+    if !piece.is_straight() {
+      let _ = write!(out, r#"<path d="M{} {}"#, num(piece.a[0]), num(piece.a[1]));
+      line_to(piece, out);
+      let _ = write!(out, r#"" stroke-width="{}"/>"#, num((rp + rq).max(0.1)));
+      return;
+    }
+    let (p, q, width) = match oxnote_ink::hit::containing_disc(piece.a, piece.b, rp, rq) {
       Some((center, r)) => (center, center, 2. * r),
-      None => (p, q, rp + rq),
+      None => (piece.a, piece.b, rp + rq),
     };
     let _ = write!(
       out,
@@ -103,8 +111,19 @@ pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
       num(q[1]),
       num(width.max(0.1))
     );
-  }
+  });
   out.push_str("</g>");
+}
+
+/// Goes on with a path along `piece`.
+fn line_to(piece: &Piece, d: &mut String) {
+  if piece.is_straight() {
+    d.push_str(" L");
+  } else {
+    let [x, y] = piece.control();
+    let _ = write!(d, " Q{} {} ", num(x), num(y));
+  }
+  let _ = write!(d, "{} {}", num(piece.b[0]), num(piece.b[1]));
 }
 
 /// Short decimal: at most two fractional digits, no trailing zeros.
@@ -259,5 +278,56 @@ mod tests {
     assert!(!svg.contains(r#"stroke-linecap="square""#), "{svg}");
     assert!(!svg.contains(r#"stroke-linecap="butt""#), "{svg}");
     assert!(svg.contains(r#"viewBox="3 20 54 14""#), "round cap bounds: {svg}");
+  }
+
+  #[test]
+  fn curves_are_curves() {
+    let points = |pressure: Option<f32>| {
+      [(0.0, 0.0), (8.0, 6.0), (16.0, 0.0), (24.0, 6.0)]
+        .map(|(x, y)| InkPoint {
+          pressure,
+          ..InkPoint::new(x, y)
+        })
+        .to_vec()
+    };
+    for (pressure, starts) in [(None, 1), (Some(0.4), 3)] {
+      let mut s = stroke(points(pressure), InkTool::Pen);
+      s.fit_to_curve = true;
+      let mut pieces = Vec::new();
+      s.pieces(|p| pieces.push(*p));
+      let mut out = String::new();
+      stroke_svg(&s, &mut out);
+      assert!(out.matches('M').count() >= starts, "{out}");
+      let bent = pieces.iter().filter(|p| !p.is_straight()).count();
+      assert_eq!(out.matches('Q').count(), bent, "{out}");
+      let [x, y] = pieces[0].control();
+      let (b, first) = (pieces[0].b, format!("M0 0 Q{} {} ", num(x), num(y)));
+      assert!(out.contains(&format!("{first}{} {}", num(b[0]), num(b[1]))), "{out}");
+    }
+  }
+
+  /// A bent piece whose chord is shorter than `|rp - rq|` still bulges past the end disc: do not collapse it.
+  #[test]
+  fn tapered_bent_piece_is_not_collapsed_to_a_disc() {
+    let mut s = stroke(
+      vec![
+        InkPoint::with_pressure(0.0, 0.0, 0.0),
+        InkPoint::with_pressure(1.0, 3.0, 1.0),
+        InkPoint::with_pressure(4.0, 0.0, 0.0),
+      ],
+      InkTool::Pen,
+    );
+    s.width = 20.0;
+    s.fit_to_curve = true;
+    let mut bent = 0;
+    s.pieces(|p| {
+      if !p.is_straight() {
+        bent += 1;
+      }
+    });
+    assert!(bent > 0);
+    let mut out = String::new();
+    stroke_svg(&s, &mut out);
+    assert_eq!(out.matches('Q').count(), bent, "{out}");
   }
 }

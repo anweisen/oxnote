@@ -339,7 +339,7 @@ fn measure(o: &Options) -> Cells {
       let mut nb = import.notebook;
       let page = nb.pages().nth(number - 1).expect("page").clone();
       nb.entries.clear();
-      MatrixPage::with_own(nb, import.assets, page, pages::paragraphs(3))
+      MatrixPage::with_own(nb, import.assets, page, pages::paragraphs(3), false)
     };
     time("imported", &build);
     return cells;

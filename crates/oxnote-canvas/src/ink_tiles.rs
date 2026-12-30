@@ -11,8 +11,8 @@ use oxnote_core::{BlockId, Point, Rect, Stroke, StrokeId, StrokePoints};
 use oxnote_ink::index::FastSet;
 
 use crate::print::print;
-use crate::scene::StrokeLevels;
-use crate::shape::Shape;
+use crate::scene::{RUN_SHAPES, StrokeLevels};
+use crate::shape::{self, Shape};
 
 /// Side of a tile in page points.
 pub const INK_TILE_PT: f32 = 1024.0;
@@ -25,6 +25,7 @@ pub const DEFAULT_INK_UPLOAD_BUDGET: u64 = 4 * 1024 * 1024;
 
 /// A stroke of a tile, with its points packed where that is lossless (always for strokes read from a notebook folder).
 pub struct TileStroke {
+  pub(crate) straight: bool,
   pub key: Option<(BlockId, StrokeId)>,
   pub offset: Point,
   /// Without points while `packed` holds them.
@@ -45,6 +46,7 @@ impl TileStroke {
     };
     Self {
       key,
+      straight: false,
       offset,
       stroke: Stroke {
         points,
@@ -57,6 +59,7 @@ impl TileStroke {
 
   /// Appends the full-detail instances, as `Scene::build` makes them.
   fn expand(&self, levels: &mut StrokeLevels, out: &mut Vec<Shape>) {
+    levels.straight = self.straight;
     match self.packed.as_deref().map(packed::decode_raw) {
       Some(Ok(points)) => {
         let stroke = Stroke {
@@ -202,7 +205,8 @@ impl InkTile {
 }
 
 /// Consecutive strokes of a layer (in page order) that lie in one tile: a layer draws its runs in order, so strokes
-/// overlap exactly as with one buffer.
+/// overlap exactly as with one buffer. Of about [`RUN_SHAPES`] at most, so that a view of a part of the tile skips most
+/// of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileRun {
   pub tile: u32,
@@ -210,6 +214,8 @@ pub struct TileRun {
   /// The same strokes at level 1 in `Scene::shapes[1]`, drawn while the tile is not uploaded.
   pub coarse: Range<u32>,
   pub bounds: Rect,
+  /// The largest [`Shape::off_chord`] in either.
+  pub off_chord: f32,
 }
 
 /// The ink of one `Cmd::InkTiles`: a run of ink between other content.
@@ -237,14 +243,14 @@ pub fn cell(b: Rect) -> (i32, i32) {
 }
 
 impl InkTiles {
-  /// Adds `stroke` (`shapes` instances within `bounds`, `coarse` its level 1 instances) at the end of `layer`;
+  /// Adds `stroke` (`shapes` per level within `bounds`, `coarse` where those of level 1 are) at the end of `layer`;
   /// returns its tile and instance range.
   pub fn add(
     &mut self,
     layer: usize,
     mut stroke: TileStroke,
     stroke_print: u64,
-    shapes: u32,
+    shapes: &[Vec<Shape>; crate::detail::LEVELS],
     coarse: Range<u32>,
     bounds: Rect,
   ) -> (u32, Range<u32>) {
@@ -261,24 +267,32 @@ impl InkTiles {
       self.layers[layer].tiles.push(tile);
     }
     let t = &mut self.tiles[tile as usize];
-    let range = t.shapes..t.shapes + shapes;
-    t.shapes += shapes;
+    let range = t.shapes..t.shapes + shapes[0].len() as u32;
+    t.shapes = range.end;
+    let off_chord = shape::off_chord(&shapes[0]).max(shape::off_chord(&shapes[1]));
     t.bounds = t.bounds.union(&bounds);
     stroke.range = range.clone();
     t.print = print(t.print, &stroke_print.to_le_bytes());
     t.strokes.push(stroke);
     let runs = &mut self.layers[layer].runs;
     match runs.last_mut() {
-      Some(r) if r.tile == tile && r.range.end == range.start && r.coarse.end == coarse.start => {
+      Some(r)
+        if r.tile == tile
+          && r.range.end == range.start
+          && r.coarse.end == coarse.start
+          && r.range.len() < RUN_SHAPES as usize =>
+      {
         r.range.end = range.end;
         r.coarse.end = coarse.end;
         r.bounds = r.bounds.union(&bounds);
+        r.off_chord = r.off_chord.max(off_chord);
       }
       _ => runs.push(TileRun {
         tile,
         range: range.clone(),
         coarse,
         bounds,
+        off_chord,
       }),
     }
     (tile, range)
@@ -447,7 +461,15 @@ mod tests {
     page.blocks[0].id = block;
     let mut fonts = crate::fonts::Fonts::new(false);
     let nb = oxnote_core::Notebook::new("t");
-    let scene = crate::scene::Scene::build(&page, &nb, &mut fonts, &HashMap::new(), crate::format_header_date, 1);
+    let scene = crate::scene::Scene::build(
+      &page,
+      &nb,
+      &mut fonts,
+      &HashMap::new(),
+      crate::format_header_date,
+      1,
+      false,
+    );
     let ink = &scene.ink;
     assert!(ink.tiles.len() > 4, "{} tiles", ink.tiles.len());
     assert!(ink.tiles.iter().any(|t| t.strokes.iter().any(|s| s.packed.is_some())));
@@ -519,6 +541,30 @@ mod tests {
       }
     }
     assert_eq!(order, strokes.iter().map(|s| s.id).collect::<Vec<_>>());
+  }
+
+  /// Zoomed in, a page drew every tile in view whole, which took 1.7 times as long as without tiles.
+  #[test]
+  fn a_view_of_a_part_of_a_tile_skips_most_of_it() {
+    let strokes: Vec<_> = (0..200)
+      .map(|i| stroke((i % 10) as f32 * 90.0, (i / 10) as f32 * 45.0, 60.0, Color::BLACK))
+      .collect();
+    let shapes: usize = strokes.iter().map(|s| s.points.len() - 1).sum();
+    let mut page = oxnote_core::Page::new("");
+    let ink = oxnote_core::BlockContent::Ink(InkContent { strokes });
+    page.blocks.push(oxnote_core::Block::new(Point::ZERO, ink));
+    let mut fonts = crate::fonts::Fonts::new(false);
+    let nb = oxnote_core::Notebook::new("t");
+    let date = crate::format_header_date;
+    let scene = crate::scene::Scene::build(&page, &nb, &mut fonts, &HashMap::new(), date, 1, false);
+    assert_eq!(scene.ink.tiles.len(), 1);
+    let runs = &scene.ink.layers[0].runs;
+    assert!(runs.iter().all(|r| r.range.len() < RUN_SHAPES as usize + 39));
+    assert!(runs.windows(2).all(|w| w[0].range.end == w[1].range.start));
+    let view = Rect::new(0.0, 0.0, 480.0, 90.0);
+    let seen = runs.iter().filter(|r| crate::render::intersects(r.bounds, view));
+    let drawn: usize = seen.map(|r| r.range.len()).sum();
+    assert!(drawn * 3 < shapes, "{drawn} of {shapes}");
   }
 
   #[test]

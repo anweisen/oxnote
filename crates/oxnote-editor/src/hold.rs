@@ -154,6 +154,7 @@ impl InkGesture {
     let clean = match self.hold {
       Hold::Snapped(shape) => vec![Stroke {
         width: shape.style.width,
+        fit_to_curve: false,
         points: shape.points.into(),
         ..drawn.clone()
       }],

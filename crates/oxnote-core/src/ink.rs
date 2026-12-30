@@ -1,7 +1,8 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::curve::{self, Piece};
 use crate::geom::{Color, Point, Rect};
 use crate::id::StrokeId;
 
@@ -12,11 +13,28 @@ pub struct InkContent {
 
 impl InkContent {
   pub fn bounds(&self) -> Option<Rect> {
-    self
-      .strokes
-      .iter()
-      .filter_map(Stroke::bounds)
-      .reduce(|a, b| a.union(&b))
+    Self::extend_bounds(None, &self.strokes)
+  }
+
+  /// Extends a partially laid out ink block by the next batch of strokes.
+  pub fn extend_bounds(mut all: Option<Rect>, strokes: &[Stroke]) -> Option<Rect> {
+    for s in strokes {
+      let inside = |all: &Rect| {
+        let within = |[x0, y0, x1, y1]: [f32; 4]| {
+          x0 >= all.origin.x && y0 >= all.origin.y && x1 <= all.right() && y1 <= all.bottom()
+        };
+        curve::area(&s.points).is_some_and(within)
+      };
+      // where a curve lies exactly takes long to find out
+      if s.is_curved() && all.as_ref().is_some_and(inside) {
+        continue;
+      }
+      all = match (all, s.bounds()) {
+        (Some(a), Some(b)) => Some(a.union(&b)),
+        (a, b) => a.or(b),
+      };
+    }
+    all
   }
 
   /// Snaps every point onto the stored grid, see [`InkPoint::canonical`].
@@ -49,7 +67,7 @@ pub struct Stroke {
   pub color: Color,
   /// Nominal width in points: drawn without pressure and at pressure 0.5.
   pub width: f32,
-  /// OneNote's fit-to-curve: drawn as a smooth curve through the points.
+  /// Drawn as a smooth curve through the points ([`crate::curve`]): OneNote's fit-to-curve, and strokes written here.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub fit_to_curve: bool,
   /// Straight ends at the first and last point instead of round caps (M18-10). Made only for marks of two points: in a
@@ -60,8 +78,29 @@ pub struct Stroke {
 }
 
 impl Stroke {
+  /// Flat ends belong to straight marks, even when both flags were set.
+  pub fn is_curved(&self) -> bool {
+    self.fit_to_curve && !self.flat_ends
+  }
+
+  /// Around the drawn line, without its width.
   pub fn bounds(&self) -> Option<Rect> {
+    if self.is_curved() {
+      return *self
+        .points
+        .inner
+        .curve_bounds
+        .get_or_init(|| curve::bounds(&self.points).map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1 - x0, y1 - y0)));
+    }
     Rect::bounding(self.points.xy().iter().map(|&[x, y]| Point::new(x, y)))
+  }
+
+  /// Calls `f` with the drawn line, piece by piece.
+  pub fn pieces(&self, f: impl FnMut(&Piece)) {
+    match self.is_curved() {
+      true => curve::pieces(&self.points, f),
+      false => curve::lines(&self.points, f),
+    }
   }
 
   /// Whether any channel can change the nominal width, including unresolved legacy pressure.
@@ -110,6 +149,7 @@ impl StrokeExtras {
 #[derive(Clone, Debug, Default)]
 struct StrokePointsInner {
   xy: Vec<[f32; 2]>,
+  curve_bounds: OnceLock<Option<Rect>>,
   pressure: Option<Vec<u16>>,
   extras: Option<Box<StrokeExtras>>,
   /// True once `canonicalize()` has run and no mutation has occurred since.
@@ -122,6 +162,7 @@ static EMPTY_POINTS: LazyLock<Arc<StrokePointsInner>> = LazyLock::new(|| {
     pressure: None,
     extras: None,
     canonical: true,
+    curve_bounds: Default::default(),
   })
 });
 
@@ -167,6 +208,20 @@ fn exact_quant_pressure(p: f32) -> Option<u16> {
 }
 
 impl StrokePoints {
+  /// Exact curve bounds if the curve has already been measured.
+  pub fn measured_curve_bounds(&self) -> Option<Rect> {
+    self.inner.curve_bounds.get().copied().flatten()
+  }
+
+  /// Use the measurements from the fitter while the points are still unique.
+  pub fn remember_curve_bounds(&mut self, bounds: [f32; 4]) {
+    debug_assert_eq!(curve::bounds(self), Some(bounds));
+    let [x0, y0, x1, y1] = bounds;
+    if let Some(inner) = Arc::get_mut(&mut self.inner) {
+      let _ = inner.curve_bounds.set(Some(Rect::new(x0, y0, x1 - x0, y1 - y0)));
+    }
+  }
+
   pub fn new() -> Self {
     Self::default()
   }
@@ -181,12 +236,30 @@ impl StrokePoints {
         pressure: None,
         extras: None,
         canonical: false,
+        curve_bounds: Default::default(),
       }),
     }
   }
 
+  /// `points`, `n` of them, which are all on the stored grid ([`InkPoint::canonical`]).
+  pub fn of_canonical(n: usize, points: impl Iterator<Item = InkPoint>) -> Self {
+    let mut out = Self::with_capacity(n);
+    out.extend(points);
+    #[cfg(debug_assertions)]
+    {
+      let mut snapped = out.clone();
+      snapped.canonicalize();
+      debug_assert_eq!(out, snapped);
+    }
+    if let Some(inner) = Arc::get_mut(&mut out.inner) {
+      inner.canonical = true;
+    }
+    out
+  }
+
   fn make_mut(&mut self) -> &mut StrokePointsInner {
     let inner = Arc::make_mut(&mut self.inner);
+    inner.curve_bounds.take();
     inner.canonical = false;
     inner
   }
@@ -212,6 +285,21 @@ impl StrokePoints {
       .and_then(|e| e.width_factor.as_ref())
       .and_then(|v| v.get(i).copied().flatten())
       .unwrap_or_else(|| legacy_factor(self.pressure_at(i)))
+  }
+
+  /// [`Self::factor_at`] from `from` on into `out`.
+  pub fn factors(&self, from: usize, out: &mut [f32]) {
+    match (&self.inner.extras, &self.inner.pressure) {
+      (Some(e), _) if e.width_factor.is_some() || e.exact_pressure.is_some() => {
+        out.iter_mut().zip(from..).for_each(|(f, i)| *f = self.factor_at(i));
+      }
+      (_, Some(pressure)) => {
+        for (f, p) in out.iter_mut().zip(&pressure[from..]) {
+          *f = legacy_factor((*p != PRESSURE_NONE).then(|| quant::pressure_value(i64::from(*p))));
+        }
+      }
+      _ => out.fill(legacy_factor(None)),
+    }
   }
 
   /// No [`Self::factor_at`] is larger; found without looking at each pressure.
@@ -400,7 +488,7 @@ impl StrokePoints {
       return;
     }
     if Arc::strong_count(&self.inner) == 1 {
-      let inner = Arc::make_mut(&mut self.inner);
+      let inner = self.make_mut();
       inner.xy.clear();
       inner.pressure = None;
       inner.extras = None;
@@ -427,8 +515,11 @@ impl StrokePoints {
     }
     let inner = Arc::make_mut(&mut self.inner);
     for xy in &mut inner.xy {
-      xy[0] = quant::coord_value(quant::coord(xy[0]));
-      xy[1] = quant::coord_value(quant::coord(xy[1]));
+      let snapped = xy.map(|v| quant::coord_value(quant::coord(v)));
+      if *xy != snapped {
+        inner.curve_bounds.take();
+      }
+      *xy = snapped;
     }
     if let Some(ex) = &mut inner.extras {
       if let Some(ep) = ex.exact_pressure.take() {
@@ -807,6 +898,7 @@ fn legacy_factor(pressure: Option<f32>) -> f32 {
 }
 
 impl InkPoint {
+  #[inline]
   pub fn factor(&self) -> f32 {
     self.width_factor.unwrap_or_else(|| legacy_factor(self.pressure))
   }
@@ -832,13 +924,21 @@ impl InkPoint {
     }
   }
 
+  /// Position shared by wet ink and the stored curve.
+  #[inline]
+  pub fn grid_position(&self) -> [f32; 2] {
+    [self.x, self.y].map(|v| quant::coord_value(quant::coord(v)))
+  }
+
   /// This point on the fixed-point grid of [`quant`]: coordinates in steps of 1/256 pt, pressure in 1/16384,
   /// factors in 1/32768, angles in 1/4096 rad, each clamped to its range, NaN as 0. Idempotent.
   /// Ink entering the model (importers, the store) is canonical, so it survives the store's compact encoding exactly.
+  #[inline]
   pub fn canonical(self) -> Self {
+    let [x, y] = self.grid_position();
     Self {
-      x: quant::coord_value(quant::coord(self.x)),
-      y: quant::coord_value(quant::coord(self.y)),
+      x,
+      y,
       pressure: self.pressure.map(|v| quant::pressure_value(quant::pressure(v))),
       width_factor: self.width_factor.map(|v| quant::factor_value(quant::factor(v))),
       tilt: self.tilt.map(|v| quant::angle_value(quant::tilt(v))),
@@ -873,7 +973,9 @@ pub mod quant {
     if v.is_nan() {
       return 0;
     }
-    (f64::from(v.clamp(lo, hi)) * per_unit).round() as i64
+    // A scaled f32 has enough spare bits in f64 for the half step at every rounding boundary.
+    let scaled = f64::from(v.clamp(lo, hi)) * per_unit;
+    (scaled + 0.5_f64.copysign(scaled)) as i64
   }
 
   fn value(q: i64, per_unit: f64) -> f32 {
@@ -1025,8 +1127,16 @@ pub mod packed {
 
     out.push(flags);
     put_varint(&mut out, n as u64);
-    put_deltas(&mut out, inner.xy.iter().map(|xy| quant::coord(xy[0])));
-    put_deltas(&mut out, inner.xy.iter().map(|xy| quant::coord(xy[1])));
+    for axis in 0..2 {
+      if inner.canonical {
+        put_deltas(
+          &mut out,
+          inner.xy.iter().map(|xy| (xy[axis] * quant::COORD_STEPS as f32) as i64),
+        );
+      } else {
+        put_deltas(&mut out, inner.xy.iter().map(|xy| quant::coord(xy[axis])));
+      }
+    }
 
     // Channel 0: pressure
     if modes[0] != NONE {
@@ -1183,6 +1293,7 @@ pub mod packed {
           pressure,
           extras,
           canonical: false,
+          curve_bounds: Default::default(),
         }),
       }
     };
@@ -1358,6 +1469,35 @@ mod tests {
   use super::*;
 
   #[test]
+  fn curve_bounds_follow_copy_on_write_edits() {
+    let mut stroke = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 1.0,
+      fit_to_curve: true,
+      flat_ends: false,
+      points: [InkPoint::new(0., 0.), InkPoint::new(1., 1.), InkPoint::new(2., 0.)]
+        .into_iter()
+        .collect(),
+    };
+    let original = stroke.bounds().unwrap();
+    let copy = stroke.clone();
+    stroke.points.translate(4., 2.);
+    assert_eq!(stroke.bounds().unwrap().origin, Point::new(4., 2.));
+    assert_eq!(copy.bounds(), Some(original));
+    stroke.points.set(0, InkPoint::new(0.0001, 0.0001));
+    let before = stroke.bounds();
+    assert!(stroke.points.measured_curve_bounds().is_some());
+    stroke.canonicalize();
+    assert_ne!(stroke.bounds(), before);
+    stroke.points.clear();
+    assert_eq!(stroke.bounds(), None);
+    stroke.points.push(InkPoint::new(1., 1.));
+    assert_eq!(stroke.bounds().unwrap().origin, Point::new(1., 1.));
+  }
+
+  #[test]
   fn bounds_and_translate() {
     let stroke = |pts: &[(f32, f32)]| Stroke {
       id: StrokeId::new(),
@@ -1447,6 +1587,25 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn half_steps_and_packed_coordinates_match_rounding() {
+    let mut points = StrokePoints::new();
+    for n in [-2147483648., -8388608., -200., -1., 0., 1., 200., 8388608., 2147483648.] {
+      let x = ((n + 0.5) / quant::COORD_STEPS) as f32;
+      for v in [x.next_down(), x, x.next_up()] {
+        let clamped = v.clamp(-quant::COORD_MAX, quant::COORD_MAX);
+        assert_eq!(
+          quant::coord(v),
+          (f64::from(clamped) * quant::COORD_STEPS).round() as i64
+        );
+        points.push(InkPoint::new(v, -v));
+      }
+    }
+    let bytes = packed::encode_base(&points);
+    points.canonicalize();
+    assert_eq!(packed::encode_base(&points), bytes);
   }
 
   #[test]

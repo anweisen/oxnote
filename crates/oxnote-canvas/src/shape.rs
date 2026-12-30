@@ -1,10 +1,9 @@
 //! Shape instances: line segments with round caps (ink, rules, dots) and filled rectangles, in page points.
 
 use bytemuck::{Pod, Zeroable};
+use oxnote_core::curve::{MAX_PIECES, Piece};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokePoints};
-use oxnote_ink::{
-  CURVE_TOLERANCE_PT, HIGHLIGHTER_OPACITY, catmull_rom, point_factor, radius, radius_at, segment_bounds,
-};
+use oxnote_ink::{HIGHLIGHTER_OPACITY, point_factor, radius, radius_at, segment_bounds};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
@@ -14,14 +13,11 @@ pub const KIND_FLAT_BOX: u32 = 2;
 pub const KIND_FLAT_A: u32 = 3;
 /// Multi-segment flat-ended stroke: round at `a`, flat at `b`.
 pub const KIND_FLAT_B: u32 = 4;
+/// In `Shape::kind` beside the kind, of a segment that continues the previous instance's stroke.
+pub const CONTINUES: u32 = 128;
 
-/// `Shape::group` of a segment that continues the previous instance's stroke.
-pub const SAME_GROUP: u32 = 0;
-/// `Shape::group` of an instance that starts a stroke or stands alone.
-pub const NEW_GROUP: u32 = 1;
-
-/// One GPU instance. A capsule runs from `a` (radius `ra`) to `b` (radius `rb`) with round ends; a box is the
-/// rectangle around the segment `a`..`b` with half-height `ra` and flat ends.
+/// One GPU instance. A capsule runs from `a` (radius `ra`) to `b` (radius `rb`) with round ends, along a line or a bent
+/// one ([`oxnote_core::curve::Piece`]); a box is the rectangle around the segment `a`..`b` with half-height `ra` and flat ends.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub struct Shape {
@@ -33,9 +29,9 @@ pub struct Shape {
   /// low byte ([`crate::owners::link_strokes`]), stored by `Scene::build` while the page is prepared and by the
   /// renderer when it uploads an overlay.
   pub kind: u32,
-  /// [`NEW_GROUP`] or [`SAME_GROUP`]: the instances of one stroke are drawn as one coverage, so pixels where its
-  /// segments overlap are not blended twice.
-  pub group: u32,
+  /// [`oxnote_core::curve::Piece::bend`] of a capsule in its chord frame (`dot(bend, d)/|d|^2`, `cross(d, bend)/|d|^2`),
+  /// as two normalized `i16` values (matching `Snorm16x2` / `unpack2x16snorm`); 0 for a straight one.
+  pub bend: u32,
   /// Straight-alpha sRGB, 0..1.
   pub color: [f32; 4],
 }
@@ -56,7 +52,7 @@ impl Shape {
       ra,
       rb,
       kind: KIND_CAPSULE,
-      group: NEW_GROUP,
+      bend: 0,
       color,
     }
   }
@@ -74,7 +70,7 @@ impl Shape {
       ra: h,
       rb: h,
       kind: KIND_BOX,
-      group: NEW_GROUP,
+      bend: 0,
       color,
     }
   }
@@ -89,14 +85,133 @@ impl Shape {
     out.push(Shape::rect(Rect::new(x1 - h, y0 + h, width, y1 - y0 - width), color));
   }
 
-  /// Bounding box in points.
+  /// Whether it goes on with the stroke of the instance before it, so that both are one coverage.
+  pub fn continues(&self) -> bool {
+    self.kind & CONTINUES != 0
+  }
+
+  /// Farthest it goes from its chord, in points, as shapes.wgsl reckons it (`bend_err`).
+  pub fn off_chord(&self) -> f32 {
+    if self.bend == 0 {
+      return 0.0;
+    }
+    let len = (self.b[0] - self.a[0]).hypot(self.b[1] - self.a[1]);
+    let [along, across] = unpack_bend([1.0, 0.0], self.bend).map(f32::abs);
+    0.5 * (across * len + along * (self.ra - self.rb).abs())
+  }
+
+  /// Bounding box in points, for a bent capsule up to half its bend too large.
   pub fn bounds(&self) -> Rect {
-    let kind = self.kind & 0xff;
-    let flat_a = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_A);
-    let flat_b = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_B);
-    let [x0, y0, x1, y1] = segment_bounds(self.a, self.b, self.ra, self.rb, flat_a, flat_b);
+    if self.bend == 0 {
+      let kind = self.kind & 0x7f;
+      let flat_a = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_A);
+      let flat_b = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_B);
+      let [x0, y0, x1, y1] = segment_bounds(self.a, self.b, self.ra, self.rb, flat_a, flat_b);
+      return Rect::new(x0, y0, x1 - x0, y1 - y0);
+    }
+    let r = self.ra.max(self.rb);
+    let d = [self.b[0] - self.a[0], self.b[1] - self.a[1]];
+    let bend = unpack_bend(d, self.bend);
+    let (mut lo, mut hi) = ([0.0; 2], [0.0; 2]);
+    for k in 0..2 {
+      // no place of the line is farther than half the bend from the chord
+      lo[k] = self.a[k].min(self.b[k]) + (0.5 * bend[k]).min(0.0) - r;
+      hi[k] = self.a[k].max(self.b[k]) + (0.5 * bend[k]).max(0.0) + r;
+    }
+    let ([x0, y0], [x1, y1]) = (lo, hi);
     Rect::new(x0, y0, x1 - x0, y1 - y0)
   }
+}
+
+/// The largest [`Shape::off_chord`] of `shapes`.
+pub(crate) fn off_chord(shapes: &[Shape]) -> f32 {
+  shapes.iter().map(Shape::off_chord).fold(0.0, f32::max)
+}
+
+/// Farthest the straight line for a span of a curve may lie from it on a software rasterizer, in points. The points of
+/// written ink are chosen for the curve, so nearly all of its spans stay one line: fewer than before M18-8.
+const CHORD_TOLERANCE_PT: f32 = 0.15;
+
+/// `stroke` as the device draws it: software rasterizers get straight lines only, which take them much less time than
+/// the curve shader.
+pub(crate) fn for_device(stroke: &Stroke, straight: bool) -> std::borrow::Cow<'_, Stroke> {
+  if straight && stroke.is_curved() && drawable(stroke) {
+    std::borrow::Cow::Owned(Stroke {
+      fit_to_curve: false,
+      points: flattened(stroke),
+      ..*stroke
+    })
+  } else {
+    std::borrow::Cow::Borrowed(stroke)
+  }
+}
+
+/// The curve of `stroke` as points with straight lines between them. A pause is always its widest place, also where no span
+/// is cut, so that the ink in progress ([`crate::wet`]) and the whole stroke have the same lines.
+fn flattened(stroke: &Stroke) -> StrokePoints {
+  let places = stroke.points.xy();
+  let mut out: Vec<InkPoint> = Vec::new();
+  let mut span = [Piece::default(); MAX_PIECES];
+  let (mut n, mut next) = (0, 0);
+  let point = |[x, y]: [f32; 2], factor| InkPoint {
+    width_factor: Some(factor),
+    ..InkPoint::new(x, y)
+  };
+  stroke.pieces(|p| {
+    if out.is_empty() {
+      out.push(point(p.a, p.factors[0]));
+    }
+    if p.a == p.b {
+      out.push(point(p.b, p.factors[1]));
+      return;
+    }
+    if n == 0 {
+      while next < places.len() && places[next] == p.a {
+        next += 1;
+      }
+    }
+    span[n] = *p;
+    n += 1;
+    if places.get(next) != Some(&p.b) && n < MAX_PIECES {
+      return;
+    }
+    let line = &span[..n];
+    if beside(line) > CHORD_TOLERANCE_PT {
+      for p in line {
+        let steps = p.steps(POLYLINE_TOLERANCE_PT);
+        out.extend((1..steps).map(|i| {
+          let t = i as f32 / steps as f32;
+          point(p.at(t), p.factor_at(t))
+        }));
+        out.push(point(p.b, p.factors[1]));
+      }
+    } else {
+      out.push(point(p.b, p.factors[1]));
+    }
+    n = 0;
+  });
+  out.into()
+}
+
+/// How far the pieces of a span leave the straight line between its ends.
+fn beside(span: &[Piece]) -> f32 {
+  let (from, to) = (span[0].a, span[span.len() - 1].b);
+  let d = [to[0] - from[0], to[1] - from[1]];
+  let cross = |v: [f32; 2]| v[0] * d[1] - v[1] * d[0];
+  let height = |p: [f32; 2]| cross([p[0] - from[0], p[1] - from[1]]);
+  let mut far = 0.0f32;
+  let mut a = 0.;
+  for p in span {
+    let b = height(p.b);
+    far = far.max(b.abs());
+    let bend = cross(p.bend);
+    if (b - a).abs() < 2. * bend.abs() {
+      let t = 0.5 + (b - a) / (4. * bend);
+      far = far.max((a + 2. * bend * t * t).abs());
+    }
+    a = b;
+  }
+  far / d[0].hypot(d[1])
 }
 
 /// Stroke colour as drawn: highlighters keep their colour but get translucent in the highlighter layer.
@@ -108,40 +223,150 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
   c
 }
 
+/// Packs `bend` in the chord frame of `d = b - a` as two normalized `i16` values (`ka`, `kp`), matching
+/// `wgpu::VertexFormat::Snorm16x2` and `unpack2x16snorm`. Since `|bend| <= 0.64 * |d|`, this never overflows at any
+/// coordinate scale or zoom.
+pub(crate) fn pack_bend(d: [f32; 2], bend: [f32; 2]) -> u32 {
+  if bend == [0.0; 2] {
+    return 0;
+  }
+  let len2 = d[0] * d[0] + d[1] * d[1];
+  if len2 <= 0.0 || !len2.is_finite() {
+    return 0;
+  }
+  let inv = 1.0 / len2;
+  let ka = (bend[0] * d[0] + bend[1] * d[1]) * inv;
+  let kp = (d[0] * bend[1] - d[1] * bend[0]) * inv;
+  snorm16(ka) | (snorm16(kp) << 16)
+}
+
+fn snorm16(v: f32) -> u32 {
+  (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32
+}
+
+fn unpack_bend(d: [f32; 2], packed: u32) -> [f32; 2] {
+  let ka = (packed as i16) as f32 / 32767.0;
+  let kp = ((packed >> 16) as i16) as f32 / 32767.0;
+  [ka * d[0] - kp * d[1], ka * d[1] + kp * d[0]]
+}
+
 /// A stroke's drawn polyline without copying plain strokes into `Vec<InkPoint>`.
 #[derive(Clone, Copy)]
 pub(crate) enum StrokePolyline<'a> {
   Stored(&'a StrokePoints),
-  Slice(&'a [InkPoint]),
+  Curve(&'a CurveLine),
 }
 
-/// The polyline `stroke` draws: its stored points directly, or for fit-to-curve strokes the curve through them
-/// (built in `buf`); empty when a coordinate is not finite.
-pub(crate) fn stroke_polyline<'a>(stroke: &'a Stroke, buf: &'a mut Vec<InkPoint>) -> StrokePolyline<'a> {
-  buf.clear();
-  if !stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
-    return StrokePolyline::Slice(&[]);
-  }
-  if stroke.fit_to_curve {
-    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, buf);
-    StrokePolyline::Slice(buf)
-  } else {
-    StrokePolyline::Stored(&stroke.points)
+/// Places on the curve of a stroke.
+#[derive(Default)]
+pub(crate) struct CurveLine {
+  pub points: Vec<InkPoint>,
+  /// Whether the place is at a stored point. Between those, widths go evenly from one to the next.
+  pub stored: Vec<bool>,
+}
+
+impl CurveLine {
+  fn push(&mut self, [x, y]: [f32; 2], factor: f32, stored: bool) {
+    self.points.push(InkPoint {
+      width_factor: Some(factor),
+      ..InkPoint::new(x, y)
+    });
+    self.stored.push(stored);
   }
 }
 
-/// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
+/// Farthest the coarse levels start from the curve of a stroke, in points.
+const POLYLINE_TOLERANCE_PT: f32 = 0.05;
+
+/// The polyline that the coarse levels of `stroke` are made from: its stored points directly, or for fit-to-curve
+/// strokes places on their curve (put in `buf`); empty when a coordinate is not finite.
+pub(crate) fn stroke_polyline<'a>(stroke: &'a Stroke, buf: &'a mut CurveLine) -> StrokePolyline<'a> {
+  buf.points.clear();
+  buf.stored.clear();
+  if !drawable(stroke) {
+    return StrokePolyline::Curve(buf);
+  }
+  if !stroke.is_curved() {
+    return StrokePolyline::Stored(&stroke.points);
+  }
+  polyline(stroke, buf, |_| {});
+  StrokePolyline::Curve(buf)
+}
+
+fn polyline(stroke: &Stroke, buf: &mut CurveLine, mut emit: impl FnMut(&Piece)) {
+  let places = stroke.points.xy();
+  let mut next = 0;
+  stroke.pieces(|p| {
+    emit(p);
+    if buf.points.is_empty() {
+      buf.push(p.a, p.factors[0], true);
+    }
+    let steps = p.steps(POLYLINE_TOLERANCE_PT);
+    for i in 1..steps {
+      let t = i as f32 / steps as f32;
+      buf.push(p.at(t), p.factor_at(t), false);
+    }
+    if p.a != p.b || p.factors[0] != p.factors[1] {
+      while next < places.len() && places[next] == p.a {
+        next += 1;
+      }
+      buf.push(p.b, p.factors[1], p.a == p.b || places.get(next) == Some(&p.b));
+    }
+  });
+}
+
+pub(crate) fn drawable(stroke: &Stroke) -> bool {
+  stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite())
+}
+
+/// Appends the capsules of `stroke` moved by `offset` and, when `stroke` is a curve, fills `buf` with its coarse-level
+/// polyline in one `stroke.pieces()` pass instead of evaluating the spline twice.
+pub(crate) fn expand_stroke_and_polyline<'a>(
+  stroke: &'a Stroke,
+  offset: Point,
+  out: &mut Vec<Shape>,
+  buf: &'a mut CurveLine,
+) -> StrokePolyline<'a> {
+  buf.points.clear();
+  buf.stored.clear();
+  if !drawable(stroke) {
+    return StrokePolyline::Curve(buf);
+  }
+  if !stroke.is_curved() {
+    expand_stored(stroke, &stroke.points, offset, out);
+    return StrokePolyline::Stored(&stroke.points);
+  }
+  polyline(stroke, buf, emit_piece(stroke, offset, out));
+  StrokePolyline::Curve(buf)
+}
+
+/// Appends the capsules of `stroke` moved by `offset`: one dot for a single point.
 pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
-  let mut curve = Vec::new();
-  let poly = stroke_polyline(stroke, &mut curve);
-  expand_polyline(stroke, poly, offset, out);
+  if !drawable(stroke) {
+    return;
+  }
+  if stroke.is_curved() {
+    stroke.pieces(emit_piece(stroke, offset, out));
+  } else {
+    expand_stored(stroke, &stroke.points, offset, out);
+  }
 }
 
-/// Appends the capsules along `points` moved by `offset`: one dot for a single point.
-pub(crate) fn expand_polyline(stroke: &Stroke, points: StrokePolyline<'_>, offset: Point, out: &mut Vec<Shape>) {
-  match points {
-    StrokePolyline::Stored(pts) => expand_stored(stroke, pts, offset, out),
-    StrokePolyline::Slice(pts) => expand_points(stroke, pts, offset, out),
+pub(crate) fn emit_piece<'a>(stroke: &'a Stroke, offset: Point, out: &'a mut Vec<Shape>) -> impl FnMut(&Piece) + 'a {
+  let color = stroke_color(stroke);
+  let first = out.len();
+  let at = move |p: [f32; 2]| [p[0] + offset.x, p[1] + offset.y];
+  move |p| {
+    let [ra, rb] = p.factors.map(|f| radius(stroke.width, f));
+    out.push(Shape {
+      a: at(p.a),
+      b: at(p.b),
+      ra,
+      rb,
+      kind: KIND_CAPSULE | if out.len() > first { CONTINUES } else { 0 },
+      bend: pack_bend([p.b[0] - p.a[0], p.b[1] - p.a[1]], p.bend),
+      color,
+    });
   }
 }
 
@@ -183,7 +408,7 @@ fn expand_stored(stroke: &Stroke, points: &StrokePoints, offset: Point, out: &mu
         );
         s.kind = segment_kind(stroke.flat_ends, i, n);
         if i > 1 {
-          s.group = SAME_GROUP;
+          s.kind |= CONTINUES;
         }
         out.push(s);
       }
@@ -218,7 +443,7 @@ pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &
         );
         s.kind = segment_kind(stroke.flat_ends, i, n);
         if i > 1 {
-          s.group = SAME_GROUP;
+          s.kind |= CONTINUES;
         }
         out.push(s);
       }
@@ -399,7 +624,7 @@ mod tests {
     assert!(curved.len() > 3, "{} segments", curved.len());
     assert_eq!(curved[0].a, [1.0, 2.0]);
     assert_eq!(curved.last().unwrap().b, [31.0, 12.0]);
-    assert!(curved[1..].iter().all(|s| s.group == SAME_GROUP));
+    assert!(curved[1..].iter().all(|s| s.continues()));
     for w in curved.windows(2) {
       assert_eq!(w[0].b, w[1].a, "segments join");
     }
@@ -410,12 +635,110 @@ mod tests {
   }
 
   #[test]
+  fn software_checks_between_quarter_points() {
+    let mut buf = [Piece::default(); MAX_PIECES];
+    let pieces = oxnote_core::curve::span(
+      [Some([-3.9, -1.1]), Some([2.5, 3.2])],
+      [[0., 0.], [2.3, 0.]],
+      [1.; 2],
+      &mut buf,
+    );
+    assert!(beside(pieces) > CHORD_TOLERANCE_PT);
+  }
+
+  #[test]
+  fn software_rasterizers_get_lines_along_the_curve() {
+    let imported = [(0.0, 0.0), (10.0, 10.0), (20.0, 0.0), (20.0, 0.0), (30.0, 10.0)].map(|(x, y)| InkPoint::new(x, y));
+    let mut strokes = vec![stroke(InkTool::Pen, imported.to_vec())];
+    strokes[0].fit_to_curve = true;
+    strokes.extend((0..200).map(|n| {
+      let mut pen = oxnote_ink::StrokeBuilder::new(oxnote_ink::InkStyle::pen(), oxnote_ink::PointerKind::Pen);
+      pen.push(&oxnote_ink::synthetic::handwriting(n, (20.0, 20.0), 8.0, 1.0));
+      pen.finish(StrokeId::new()).unwrap()
+    }));
+    let (mut lines, mut knots) = (0, 0);
+    for (i, s) in strokes.iter().enumerate() {
+      let flat = for_device(s, true);
+      assert!(!flat.is_curved());
+      let xy = flat.points.xy();
+      s.pieces(|p| {
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+          let [x, y] = p.at(t);
+          let near =
+            |w: &[[f32; 2]]| oxnote_ink::hit::point_segment_distance((x, y), (w[0][0], w[0][1]), (w[1][0], w[1][1]));
+          let d = xy.windows(2).map(near).fold(f32::INFINITY, f32::min);
+          assert!(d <= CHORD_TOLERANCE_PT + 1e-3, "stroke {i}: {d} pt beside the curve");
+        }
+      });
+      if i > 0 {
+        lines += xy.len();
+        knots += s.points.len();
+      }
+    }
+    assert!(for_device(&strokes[0], true).points.len() > 8);
+    assert!(lines * 100 <= knots * 102, "{lines} points of {knots}");
+  }
+
+  #[test]
   fn highlighter_is_translucent() {
     let points = vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)];
     let hl = stroke(InkTool::Highlighter, points.clone());
     let pen = stroke(InkTool::Pen, points);
     assert!((stroke_color(&hl)[3] - HIGHLIGHTER_OPACITY).abs() < 1e-6);
     assert_eq!(stroke_color(&pen)[3], 1.0);
+  }
+
+  #[test]
+  fn snorm_bend_round_trip() {
+    assert_eq!(pack_bend([10.0, 0.0], [0.0, 0.0]), 0);
+    for (d, bend) in [
+      ([10.0f32, 0.0], [1.5f32, -2.5]),
+      ([3.0, 4.0], [-1.2, 0.9]),
+      ([200_000.0, -150_000.0], [30_000.0, 45_000.0]),
+    ] {
+      let len = d[0].hypot(d[1]);
+      let packed = pack_bend(d, bend);
+      let got = unpack_bend(d, packed);
+      assert!(
+        (got[0] - bend[0]).abs() <= len / 16384.0 && (got[1] - bend[1]).abs() <= len / 16384.0,
+        "d={d:?} bend={bend:?} got={got:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn bounds_hold_the_bent_ink() {
+    let mut s = stroke(
+      InkTool::Pen,
+      [(0.0, 0.0), (10.0, 14.0), (22.0, 1.0), (15.0, -9.0), (3.0, 2.0)]
+        .map(|(x, y)| InkPoint::new(x, y))
+        .into(),
+    );
+    s.fit_to_curve = true;
+    let mut out = Vec::new();
+    expand_stroke(&s, Point::new(5.0, 7.0), &mut out);
+    let mut pieces = Vec::new();
+    s.pieces(|p| pieces.push(*p));
+    assert_eq!(out.len(), pieces.len());
+    assert!(out.iter().any(|s| s.bend != 0));
+    for (shape, piece) in out.iter().zip(&pieces) {
+      let b = shape.bounds();
+      let [x0, y0, x1, y1] = piece.bounds();
+      let of = Rect::new(x0 + 5.0 - 2.0, y0 + 7.0 - 2.0, x1 - x0 + 4.0, y1 - y0 + 4.0);
+      let slack = |v: f32| (-1e-2..=0.5 * length(piece.bend) + 1e-2).contains(&v);
+      assert!(
+        slack(of.origin.x - b.origin.x) && slack(of.origin.y - b.origin.y),
+        "{b:?} {of:?}"
+      );
+      assert!(
+        slack(b.right() - of.right()) && slack(b.bottom() - of.bottom()),
+        "{b:?} {of:?}"
+      );
+    }
+  }
+
+  fn length(v: [f32; 2]) -> f32 {
+    v[0].hypot(v[1])
   }
 
   #[test]

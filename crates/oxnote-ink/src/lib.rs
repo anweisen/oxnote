@@ -3,15 +3,16 @@
 //! All coordinates are page points. Design and measurements: `docs/superpowers/specs/2026-12-04-m4-editor-design.md`.
 
 pub mod builder;
-pub mod curve;
+pub mod fit;
 pub mod hit;
 pub mod index;
 pub mod sample;
 pub mod shape;
 pub mod style;
+pub mod synthetic;
 
-pub use builder::{Smoothing, StrokeBuilder, THIN_TOLERANCE, WetStroke, thin};
-pub use curve::{CURVE_TOLERANCE_PT, MAX_SUBDIVISIONS, catmull_rom};
+pub use builder::{Smoothing, StrokeBuilder, WetStroke};
+pub use fit::{FIT_TOLERANCE, fit};
 pub use hit::{lasso_selects, point_in_polygon, segment_bounds, stroke_bounds, stroke_hits_point, stroke_hits_segment};
 pub use index::{FastMap, FastSet, StrokeIndex};
 pub use sample::{PointerKind, Sample};

@@ -7,15 +7,19 @@ use oxnote_core::{
   Notebook, Page, PageBackground, PageId, Paragraph, PdfDocument, PdfPageContent, Point, Section, SectionEntry,
   SectionId, Size, Stroke, StrokeId, TextContent, TextItem, TextRun,
 };
+use oxnote_ink::synthetic::handwriting;
+use oxnote_ink::{InkStyle, PointerKind, Sample, StrokeBuilder};
 use oxnote_pdf::testpdf;
 
 #[allow(dead_code, reason = "used by bench --matrix")]
-pub const KINDS: [Kind; 4] = [Kind::Ink, Kind::Pdf, Kind::Pictures, Kind::Mixed];
+pub const KINDS: [Kind; 5] = [Kind::Ink, Kind::Written, Kind::Pdf, Kind::Pictures, Kind::Mixed];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
   /// Handwriting from top to bottom.
   Ink,
+  /// The same written here: what `StrokeBuilder` makes of the samples of a pen.
+  Written,
   /// A lecture as one long PDF.
   Pdf,
   /// Scans and photos.
@@ -28,6 +32,7 @@ impl Kind {
   pub fn name(self) -> &'static str {
     match self {
       Kind::Ink => "ink",
+      Kind::Written => "written",
       Kind::Pdf => "pdf",
       Kind::Pictures => "pictures",
       Kind::Mixed => "mixed",
@@ -40,6 +45,8 @@ impl Kind {
 pub struct Amount {
   /// Of the [`LARGE_STROKES`] of the synthetic page, those in its first bands of 100 pt.
   pub ink_bands: usize,
+  /// Lines of [`LINE_STROKES`] strokes.
+  pub written_lines: usize,
   pub pdf_pages: usize,
   pub pictures: usize,
   pub paragraphs: usize,
@@ -50,6 +57,7 @@ impl Amount {
     let pick = |l, s| if large { l } else { s };
     let none = Self {
       ink_bands: 0,
+      written_lines: 0,
       pdf_pages: 0,
       pictures: 0,
       paragraphs: 0,
@@ -57,6 +65,10 @@ impl Amount {
     match kind {
       Kind::Ink => Self {
         ink_bands: pick(200, 20),
+        ..none
+      },
+      Kind::Written => Self {
+        written_lines: pick(600, 80),
         ..none
       },
       Kind::Pdf => Self {
@@ -69,6 +81,7 @@ impl Amount {
       },
       Kind::Mixed => Self {
         ink_bands: pick(100, 20),
+        written_lines: 0,
         pdf_pages: pick(200, 12),
         pictures: pick(60, 8),
         paragraphs: pick(300, 30),
@@ -153,18 +166,29 @@ impl MatrixPage {
         .extend(ink_page(LARGE_STROKES).blocks.into_iter().take(amount.ink_bands));
     }
 
+    page.blocks.extend((0..amount.written_lines).map(written_line));
+
     let stacked = amount.pdf_pages.max(amount.pictures) as f32 * PITCH;
-    let height = stacked.max(amount.ink_bands as f32 * 100.0) + TOP;
+    let height = stacked
+      .max(amount.ink_bands as f32 * 100.0)
+      .max(amount.written_lines as f32 * LINE_PT)
+      + TOP;
     let text = paragraphs(amount.paragraphs.max(3));
     Self {
       height,
       glass: kind == Kind::Pictures,
-      ..Self::with_own(notebook, assets, page, text)
+      ..Self::with_own(notebook, assets, page, text, kind == Kind::Written)
     }
   }
 
-  /// `page` with what the actions work on: ink of the user's own, a picture and a text box.
-  pub fn with_own(mut notebook: Notebook, mut assets: MemoryAssetStore, mut page: Page, text: TextContent) -> Self {
+  /// `page` with what the actions work on: ink of the user's own, imported or `written` here, a picture and a text box.
+  pub fn with_own(
+    mut notebook: Notebook,
+    mut assets: MemoryAssetStore,
+    mut page: Page,
+    text: TextContent,
+    written: bool,
+  ) -> Self {
     let own = picture(&mut notebook, &mut assets, &picture_png(), 0, Size::new(100.0, 60.0));
     let own = Block::new(Point::new(PICTURE_AT.0, PICTURE_AT.1), own);
     let picture = own.id;
@@ -175,7 +199,8 @@ impl MatrixPage {
     page.blocks.push(text);
 
     let mut own_ink = |tool, y: f32, n| {
-      let strokes: Vec<_> = (0..n).map(|i| line(tool, OWN_INK.0, y + i as f32 * 8.0)).collect();
+      let own = if written { written_wave } else { line };
+      let strokes: Vec<_> = (0..n).map(|i| own(tool, OWN_INK.0, y + i as f32 * 8.0)).collect();
       let ids = strokes.iter().map(|s| s.id).collect();
       let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
       let id = block.id;
@@ -225,6 +250,39 @@ fn line(tool: InkTool, x: f32, y: f32) -> Stroke {
       .collect::<Vec<_>>()
       .into(),
   }
+}
+
+/// [`line`] as a pen writes it, every half point a sample.
+fn written_wave(tool: InkTool, x: f32, y: f32) -> Stroke {
+  let style = match tool {
+    InkTool::Highlighter => InkStyle::highlighter(),
+    _ => InkStyle::pen(),
+  };
+  let samples: Vec<_> = (0..=240)
+    .map(|i| {
+      let t = i as f32 * 0.25;
+      Sample::with_pressure(x + t * 2.0, y + (t * 0.4).sin() * 2.0, 0.5, i * 5)
+    })
+    .collect();
+  let mut pen = StrokeBuilder::new(style, PointerKind::Pen);
+  pen.push(&samples);
+  pen.finish(StrokeId::new()).expect("a stroke")
+}
+
+/// Between two written lines.
+const LINE_PT: f32 = 25.0;
+const LINE_STROKES: usize = 40;
+
+/// Line `n` of handwriting, 8 pt high, to the right of the user's own ink.
+fn written_line(n: usize) -> Block {
+  let strokes = (0..LINE_STROKES).filter_map(|i| {
+    let at = (170.0 + i as f32 * 20.0, TOP + n as f32 * LINE_PT);
+    let mut pen = StrokeBuilder::new(InkStyle::pen(), PointerKind::Pen);
+    pen.push(&handwriting((n * LINE_STROKES + i) as u64, at, 8.0, 1.0));
+    pen.finish(StrokeId::new())
+  });
+  let strokes = strokes.collect();
+  Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))
 }
 
 /// Picture `i`: one of its own without encoding each, since data after the end of a PNG is ignored.

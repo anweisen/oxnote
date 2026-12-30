@@ -21,7 +21,8 @@ use oxnote_core::ink::quant::COORD_MAX;
 use oxnote_core::{InkPoint, StrokePoints};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use crate::curve::CURVE_TOLERANCE_PT;
+/// Most a snapped curve may be off its lines, in points.
+const MAX_FLATNESS_PT: f64 = 0.05;
 
 /// Samples at the end within this many px of their mean are the hold: 1.5 times the proposed 3 px trigger radius,
 /// since the mean itself is off by up to half of it.
@@ -260,7 +261,7 @@ impl Segment {
 impl Shape {
   /// The points of the new stroke, to be stored with [`Shape::width`] and `fit_to_curve: false`: the curve fit would
   /// round the corners, so curves are flattened here instead, within 0.25 px at the zoom of the fit and never coarser
-  /// than the renderer flattens fitted ink. The points carry no pressure, so the width is constant.
+  /// than [`MAX_FLATNESS_PT`]. The points carry no pressure, so the width is constant.
   pub fn points(&self) -> StrokePoints {
     let mut points = StrokePoints::new();
     for segment in &self.segments {
@@ -305,7 +306,7 @@ pub fn fit(raw: &[InkPoint], width: f32, points_per_pixel: f32) -> Option<Shape>
     width,
     closed,
     segments,
-    flatness: (FLATNESS_PX * pixel).min(CURVE_TOLERANCE_PT as f64),
+    flatness: (FLATNESS_PX * pixel).min(MAX_FLATNESS_PT),
   })
 }
 

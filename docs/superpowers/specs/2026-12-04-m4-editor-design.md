@@ -37,9 +37,34 @@ path.
   duplicate samples are skipped, non-finite values become 0 or `None`, coordinates are clamped to the grid range.
 - Lag bound: every smoothed point lies at most as far from its raw sample as that sample is from the previous one,
   and `finish` moves the last point onto the last raw sample, so a stroke ends where the pen lifted.
-- Thinning (`thin`): Douglas-Peucker over position (0.1 pt = 0.035 mm), pressure (0.01) and tilt/azimuth
-  (0.02 rad); a straight run with constant pressure keeps its two ends. Then `InkPoint::canonical` and dropping of
-  points that became equal on the grid.
+- Stored points (`fit`, M18-8). The centre line must come within 0.1 pt (0.035 mm) of each smoothed sample.
+  The fit checks the stored grid positions of the knots, even for straight lines. Pressure tolerance is 0.02,
+  width factor 0.03, tilt and azimuth 0.02 rad. At a pause on one grid position only the incoming, widest and outgoing
+  widths matter. A pressure dip there can disappear. Changes of angle still count.
+- A guess at the knots starts the fit. First `ReverseSpans::look` splits spans that would need more than two pieces
+  near their middle. Then the fitter restores samples where the curve misses a sample or the line shown across a
+  gap over 0.8 pt. It checks the quarter points of the quadratic pieces across the gap, targeting 0.085 pt there,
+  with a 0.2 pt allowance for straight hatching. These are sampled checks. The regression test measures both
+  directions between the curves, including gaps below 0.8 pt, with a 0.2 pt limit. This excludes the last sample
+  catching up to the pen and the removal of predictions.
+- On short strokes without pressure the fitter also tries removing knots again. If a curve costs too many pieces
+  (budget based on 1.5 times the initial span count), straight lines are tried. When those miss the shown line,
+  the fit can keep as many knots as needed. Only bent strokes get `fit_to_curve`. Snapped shapes stay straight.
+- Shape of a stroke (`oxnote_core::curve`, one definition for canvas, bounds, hits, eraser and SVG): a centripetal
+  Catmull-Rom spline through the points whose velocity is damped at sharp corners (`CORNER = 0.5 pt` from 90 degrees on,
+  unchanged up to 60 degrees, graded in between). Where two sharp turns pull a span the same way, their combined
+  displacement is at most 0.45 pt on the spline, leaving 0.05 pt for its approximation. It is cut into pieces
+  that are quadratic Bezier curves, usually one per span and at most 8. Pieces keep the spline's directions at their
+  ends where a parabola can, else a corner stands out at most 0.05 pt; they are within 0.05 pt of the spline. The canvas
+  draws a piece as one instance: `Shape::bend` is the control point relative to the middle of the chord, bends fade in
+  from 0.3 to 0.4 px (`STRAIGHT_PX = BEND_LO_PX`), and the fragment shader finds the nearest place on it (a guess that
+  is exact on the line, then two Newton steps on the CPU and one in the shader, with a second for pronounced tapers).
+  Both the curved (`shapes.wgsl`) and straight (`shapes_cpu.wgsl`) shaders share one `owners.wgsl`
+  per-stroke ranking parameterized by `const BENDS`. Both rank and draw with the bend weight based on the original
+  radii before the widening of hairlines. Renderers without a graphics card (`DeviceType::Cpu`) use the
+  straight shader and cut spans whose quadratic extrema are over 0.15 pt off their chord (collapsing pauses
+  consistently); `CanvasOptions::force_curves` draws the curves there for tests. Coarse levels are lines; a width
+  between stored points never adds to them, or the motion level of a page full of ink no longer fits and is dropped.
 - Hit testing uses the canvas's radius rule (`radius(width, pressure)`, 0.25 to 1.75 of half the nominal width, OneNote's curve since M15-3),
   interpolated along the segment at the closest point; an eraser sample is a capsule from the previous sample to the
   current one, so fast swipes do not skip strokes.
@@ -174,7 +199,9 @@ reports.
 - Wet layer (done 2026-12-04): `Canvas::set_wet(device, queue, &[Stroke])`, strokes in page coordinates (hosts map
   `WetStroke` points into a core `Stroke`), drawn above everything and replaced on every call; only these instances are
   written (one growable buffer, doubled on growth), the uploaded page is untouched. Highlighter wet strokes go into
-  the highlighter layer like dry ones.
+  the highlighter layer like dry ones. Since M18-8 (2026-12-29) wet ink is the curve through its samples (`WetCurve` in
+  `wet.rs`): it ends at the last sample as the lines did, a new sample bends the two spans before it, and only those are
+  worked out and sent again, however long the stroke is.
 - Incremental dry updates (done 2026-12-04), fed from `PageDelta`:
   - `remove_strokes(device, queue, &[(BlockId, StrokeId)])` overwrites the stroke's instances in the page buffer with
     empty ones (the scene records each stroke's instance range per top-level ink block).

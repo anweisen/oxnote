@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::shape::{SAME_GROUP, Shape};
+use crate::shape::Shape;
 
 pub const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
 /// Neighbours the shader reads on each side (`NEIGHBOURS` in owners.wgsl).
@@ -20,16 +20,19 @@ const ROWS: u32 = 8;
 const LAYER: u32 = ROW * ROWS;
 
 /// Stores in `Shape::kind`, above the kind's own byte, how many segments of the same stroke come before (bits 8-15)
-/// and after (bits 16-23), each at most 255, for the shader's check against neighbouring segments.
+/// and after (bits 16-23), each at most [`NEIGHBOURS`], for the shader's check against neighbouring segments.
 pub fn link_strokes(shapes: &mut [Shape]) {
   let mut start = 0;
   while start < shapes.len() {
     let mut end = start + 1;
-    while end < shapes.len() && shapes[end].group == SAME_GROUP {
+    while end < shapes.len() && shapes[end].continues() {
       end += 1;
     }
     for (i, s) in shapes[start..end].iter_mut().enumerate() {
-      let (back, ahead) = (i.min(255) as u32, (end - start - 1 - i).min(255) as u32);
+      let (back, ahead) = (
+        (i as u32).min(NEIGHBOURS),
+        ((end - start - 1 - i) as u32).min(NEIGHBOURS),
+      );
       s.kind = (s.kind & 0xff) | (back | ahead << 8) << 8;
     }
     start = end;
@@ -402,6 +405,7 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::shape::CONTINUES;
 
   #[test]
   fn windows_tile_the_buffer_and_hold_every_neighbour() {
@@ -472,11 +476,11 @@ mod tests {
   fn links_count_segments_of_the_same_stroke() {
     let mut shapes = vec![Shape::dot(oxnote_core::Point::ZERO, 1.0, [0.0; 4]); 5];
     for s in &mut shapes[1..3] {
-      s.group = SAME_GROUP;
+      s.kind |= CONTINUES;
     }
     link_strokes(&mut shapes);
     let links: Vec<u32> = shapes.iter().map(|s| s.kind >> 8).collect();
     assert_eq!(links, vec![2 << 8, 1 | 1 << 8, 2, 0, 0]);
-    assert!(shapes.iter().all(|s| s.kind & 0xff == crate::shape::KIND_CAPSULE));
+    assert!(shapes.iter().all(|s| s.kind & 1 == crate::shape::KIND_CAPSULE));
   }
 }

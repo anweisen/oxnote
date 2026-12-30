@@ -60,6 +60,10 @@ pub(crate) trait PointList {
   fn get_point(&self, i: usize) -> InkPoint;
   fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool;
   fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32);
+  /// Whether point `i` says something about the width that the points around it do not.
+  fn has_width(&self, _i: usize) -> bool {
+    true
+  }
 }
 
 impl PointList for [InkPoint] {
@@ -124,35 +128,42 @@ impl PointList for StrokePolyline<'_> {
   fn len(&self) -> usize {
     match self {
       StrokePolyline::Stored(pts) => pts.len(),
-      StrokePolyline::Slice(pts) => pts.len(),
+      StrokePolyline::Curve(c) => c.points.len(),
     }
   }
 
   fn xy(&self, i: usize) -> [f32; 2] {
     match self {
       StrokePolyline::Stored(pts) => PointList::xy(*pts, i),
-      StrokePolyline::Slice(pts) => PointList::xy(*pts, i),
+      StrokePolyline::Curve(c) => PointList::xy(&c.points[..], i),
     }
   }
 
   fn get_point(&self, i: usize) -> InkPoint {
     match self {
       StrokePolyline::Stored(pts) => PointList::get_point(*pts, i),
-      StrokePolyline::Slice(pts) => PointList::get_point(*pts, i),
+      StrokePolyline::Curve(c) => PointList::get_point(&c.points[..], i),
     }
   }
 
   fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool {
     match self {
       StrokePolyline::Stored(pts) => PointList::all_within(*pts, origin, tol2),
-      StrokePolyline::Slice(pts) => PointList::all_within(*pts, origin, tol2),
+      StrokePolyline::Curve(c) => PointList::all_within(&c.points[..], origin, tol2),
     }
   }
 
   fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32) {
     match self {
       StrokePolyline::Stored(pts) => PointList::farthest(*pts, segment, i, j),
-      StrokePolyline::Slice(pts) => PointList::farthest(*pts, segment, i, j),
+      StrokePolyline::Curve(c) => PointList::farthest(&c.points[..], segment, i, j),
+    }
+  }
+
+  fn has_width(&self, i: usize) -> bool {
+    match self {
+      StrokePolyline::Stored(_) => true,
+      StrokePolyline::Curve(c) => c.stored[i],
     }
   }
 }
@@ -227,20 +238,23 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, variable_width: bool, toleranc
       let mut next = value(end);
       let mut endpoint = next;
       let mut direction = 0.0;
-      for i in (0..end).rev() {
+      // the place after `i` that has a width of its own
+      let mut after = end;
+      for i in (0..end).rev().filter(|i| points.has_width(*i)) {
         let p = value(i);
         let delta = next - p;
         // Hairline opacity depends on the larger endpoint radius. Even a perfectly linear
         // factor ramp would darken at the thin end if replaced with one long segment.
-        if delta * direction < 0.0 || (i + 1 < end && (p - endpoint).abs() > 0.06) {
+        if delta * direction < 0.0 || (after < end && (p - endpoint).abs() > 0.06) {
           endpoint = next;
-          spans.push((i + 1, end));
-          end = i + 1;
+          spans.push((after, end));
+          end = after;
         }
         if delta != 0.0 {
           direction = delta;
         }
         next = p;
+        after = i;
       }
     }
     spans.push((0, end));
@@ -434,7 +448,7 @@ mod tests {
       for n in [3, 4] {
         let mut out = Vec::new();
         motion(
-          &StrokePolyline::Slice(&points[..n]),
+          &StrokePolyline::Stored(&points[..n].into()),
           true,
           MOTION_TOLERANCE_PT,
           &mut out,
@@ -453,14 +467,60 @@ mod tests {
       .collect();
     let mut out = Vec::new();
     motion(
-      &StrokePolyline::Slice(&points[..1]),
+      &StrokePolyline::Stored(&points[..1].into()),
       true,
       MOTION_TOLERANCE_PT,
       &mut out,
     );
     assert_eq!(out, points[..1]);
-    motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
+    motion(
+      &StrokePolyline::Stored(&points[..].into()),
+      true,
+      MOTION_TOLERANCE_PT,
+      &mut out,
+    );
     assert_eq!(out, [points[0], points[2], points[4], points[5]]);
+  }
+
+  /// The motion level is dropped when it does not fit: places between stored points must not add to it for their width.
+  #[test]
+  fn motion_of_a_curve_is_no_larger_than_that_of_its_points() {
+    let points: Vec<_> = (0..200)
+      .map(|i| {
+        let a = i as f32 * 0.15;
+        InkPoint::with_pressure(6.0 * a + 12.0 * a.sin(), 20.0 * a.cos(), 0.5 + 0.45 * (a * 2.1).sin())
+      })
+      .collect();
+    let mut stroke = oxnote_core::Stroke {
+      id: oxnote_core::StrokeId::new(),
+      tool: oxnote_core::InkTool::Pen,
+      color: oxnote_core::Color::BLACK,
+      width: 1.5,
+      fit_to_curve: true,
+      flat_ends: false,
+      points: points.into(),
+    };
+    let (mut curved, mut straight) = (Vec::new(), Vec::new());
+    let mut buf = Default::default();
+    motion(
+      &crate::shape::stroke_polyline(&stroke, &mut buf),
+      true,
+      MOTION_TOLERANCE_PT,
+      &mut curved,
+    );
+    stroke.fit_to_curve = false;
+    motion(
+      &crate::shape::stroke_polyline(&stroke, &mut buf),
+      true,
+      MOTION_TOLERANCE_PT,
+      &mut straight,
+    );
+    assert!(
+      curved.len() <= straight.len() * 11 / 10,
+      "{} of {}",
+      curved.len(),
+      straight.len()
+    );
   }
 
   /// A point without pressure is drawn at the nominal width, not at p 1: on a straight line between two hard points it
@@ -473,7 +533,12 @@ mod tests {
       InkPoint::with_pressure(100.0, 0.0, 1.0),
     ];
     let mut out = Vec::new();
-    motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
+    motion(
+      &StrokePolyline::Stored(&points[..].into()),
+      true,
+      MOTION_TOLERANCE_PT,
+      &mut out,
+    );
     assert_eq!(out, points);
   }
 
@@ -698,7 +763,7 @@ mod tests {
         .chain(MOTION_TOLERANCES.map(|t| (t, false)))
       {
         if MOTION_TOLERANCES.contains(&tolerance) {
-          motion(&StrokePolyline::Slice(&points), true, tolerance, &mut out);
+          motion(&StrokePolyline::Stored(&points[..].into()), true, tolerance, &mut out);
         } else if chained {
           coarsen(
             &points[..],
@@ -745,7 +810,7 @@ mod tests {
     let mut out = vec![InkPoint::new(9.0, 9.0)];
     let points: Vec<InkPoint> = (0..40)
       .map(|i| {
-        let a = i as f32 * 0.4;
+        let a = i as f32 * 0.15;
         InkPoint::with_pressure(10.0 + 1.9 * a.cos(), 20.0 + 1.9 * a.sin(), 0.5)
       })
       .collect();

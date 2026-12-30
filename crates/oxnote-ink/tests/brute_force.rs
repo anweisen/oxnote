@@ -40,7 +40,7 @@ fn random_stroke(rng: &mut Rng) -> Stroke {
     tool: InkTool::Pen,
     color: Color::BLACK,
     width: rng.f(0.5, 8.0),
-    fit_to_curve: false,
+    fit_to_curve: rng.next() & 1 == 0,
     flat_ends: false,
     points,
   }

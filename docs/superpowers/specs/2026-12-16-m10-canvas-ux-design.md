@@ -170,7 +170,7 @@ through the same full render; a whole-page view runs the per-stroke coverage che
   copy) plus the wet overlay. PDF tile bookkeeping (`want`, eviction) runs on cached frames too, so visible tiles are
   not evicted; a frame that needs a missing tile is a cache miss. A wet highlighter stroke (drawn into the
   highlighter layer below ink) bypasses the cache.
-- **Run culling.** At upload each `Cmd::Shapes` range is cut into runs of `RUN_SHAPES = 1024` consecutive shapes with
+- **Run culling.** At upload each `Cmd::Shapes` range is cut into runs of `RUN_SHAPES = 256` consecutive shapes (1,024 until M18-8) with
   their union bounds; render draws only runs intersecting the visible rect, adjacent visible runs merged into one
   draw. Order is kept, so z-order and the coverage windows (`owners.rs`) are unchanged.
 - **Level of detail.** Per stroke, coarse levels of the expanded polyline (after the fit-to-curve curve) by

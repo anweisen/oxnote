@@ -68,11 +68,23 @@ fn golden_dir() -> PathBuf {
 }
 
 fn render(gpu: &Gpu, page: &Page, nb: &Notebook, assets: &MemoryAssetStore, view: View) -> Vec<u8> {
+  render_mode(gpu, page, nb, assets, view, false)
+}
+
+fn render_mode(
+  gpu: &Gpu,
+  page: &Page,
+  nb: &Notebook,
+  assets: &MemoryAssetStore,
+  view: View,
+  force_curves: bool,
+) -> Vec<u8> {
   let mut canvas = Canvas::with_options(
     &gpu.device,
     &gpu.queue,
     FORMAT,
     CanvasOptions {
+      force_curves,
       system_fonts: false,
       ..Default::default()
     },
@@ -2058,16 +2070,70 @@ fn fit_to_curve() {
   let v = view(size, 4.0, Point::ZERO);
   let nb = Notebook::new("t");
   let assets = MemoryAssetStore::new();
-  let rgba = render(&gpu, &draw(true), &nb, &assets, v);
-  let wider = render(&gpu, &scale_strokes(&draw(true), 1.5), &nb, &assets, v);
+  let rgba = render_mode(&gpu, &draw(true), &nb, &assets, v, true);
+  let software = render(&gpu, &draw(true), &nb, &assets, v);
+  assert!(software != rgba, "a software renderer gets straight lines");
+  let lines_beside = Tolerance {
+    max_mismatch: 0.004,
+    ..DEFAULT
+  };
+  check_controls("fit_to_curve", size, &software, lines_beside, None);
+  let wider = render_mode(&gpu, &scale_strokes(&draw(true), 1.5), &nb, &assets, v, true);
   check_controls("fit_to_curve", size, &rgba, DEFAULT, Some(&wider));
   assert_rejected(
     "fit_to_curve",
     "without the flag",
     size,
-    &render(&gpu, &draw(false), &nb, &assets, v),
+    &render_mode(&gpu, &draw(false), &nb, &assets, v, true),
     DEFAULT,
   );
+}
+
+/// Letters as the pen leaves them when it lifts, at 600 %: round where the pen went round, with corners where it turned.
+/// The same points joined by straight lines must not pass, and the ink is where the hit tests find it.
+#[test]
+fn written_ink() {
+  let Some(gpu) = gpu() else { return };
+  let letters = [(0, 6.0), (2, 20.0), (8, 36.0), (7, 56.0)].map(|(n, x)| {
+    let mut pen = oxnote_ink::StrokeBuilder::new(oxnote_ink::InkStyle::pen(), oxnote_ink::PointerKind::Pen);
+    pen.push(&oxnote_ink::synthetic::handwriting(n, (x, 14.0), 12.0, 1.5));
+    pen.finish(StrokeId::new()).unwrap()
+  });
+  assert!(letters.iter().all(|s| s.fit_to_curve));
+  let draw = |strokes: &[Stroke]| {
+    let ink = InkContent {
+      strokes: strokes.to_vec(),
+    };
+    page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))])
+  };
+  let size = (660, 200);
+  let v = view(size, 6.0, Point::ZERO);
+  let px_per_pt = 8.0;
+  let (nb, assets) = (Notebook::new("t"), MemoryAssetStore::new());
+  let rgba = render_mode(&gpu, &draw(&letters), &nb, &assets, v, true);
+  let wider = render_mode(&gpu, &scale_strokes(&draw(&letters), 1.5), &nb, &assets, v, true);
+  check_controls("written_ink", size, &rgba, DEFAULT, Some(&wider));
+  let straight: Vec<_> = letters
+    .iter()
+    .map(|s| Stroke {
+      fit_to_curve: false,
+      ..s.clone()
+    })
+    .collect();
+  let straight = render_mode(&gpu, &draw(&straight), &nb, &assets, v, true);
+  assert_rejected("written_ink", "with straight lines", size, &straight, DEFAULT);
+  let hit = |p, r| {
+    letters
+      .iter()
+      .any(|s| oxnote_ink::stroke_hits_point(s, Point::ZERO, p, r / px_per_pt))
+  };
+  for (i, px) in rgba.chunks(4).enumerate() {
+    let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+    let p = Point::new((x as f32 + 0.5) / px_per_pt, (y as f32 + 0.5) / px_per_pt);
+    let ink = 255 - px[0];
+    assert!(ink < 160 || hit(p, 0.25), "ink at {x}, {y} that no eraser finds");
+    assert!(ink > 96 || !hit(p, -0.25), "no ink at {x}, {y}, but a hit");
+  }
 }
 
 fn spiral(theta: f32) -> Point {
@@ -2092,7 +2158,7 @@ fn fit_to_curve_translucent() {
   let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
   let size = (220, 200);
   let v = view(size, 1.0, Point::ZERO);
-  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
   let samples: Vec<f32> = (0..1000)
     .map(|i| std::f32::consts::PI + i as f32 * 0.015)
     .filter_map(|theta| {
@@ -2138,7 +2204,7 @@ fn wide_dot_at_400_percent() {
   };
   let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
   let v = view((128, 64), 4.0, Point::ZERO);
-  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
   let black = |x: usize, y: usize| rgba[4 * (128 * y + x)] < 128;
   let expected = 9.921 * (0.25 + 1.5 * 0.34375) * 16. / 3.;
   for x in [32, 96] {
@@ -2170,9 +2236,119 @@ fn pressure_ramp() {
   let v = view(size, 4.0, Point::ZERO);
   let nb = Notebook::new("t");
   let assets = MemoryAssetStore::new();
-  let rgba = render(&gpu, &p, &nb, &assets, v);
-  let wider = render(&gpu, &scale_strokes(&p, 1.5), &nb, &assets, v);
+  let rgba = render_mode(&gpu, &p, &nb, &assets, v, true);
+  let wider = render_mode(&gpu, &scale_strokes(&p, 1.5), &nb, &assets, v, true);
   check_controls("pressure_ramp", size, &rgba, DEFAULT, Some(&wider));
+}
+
+/// Wide translucent curved ink at 500 %: every covered pixel matches `stroke_hits_point` with no white edge notches at
+/// segment joints (M18-8).
+#[test]
+fn wide_translucent_curved_ink_matches_hits() {
+  let Some(gpu) = gpu() else { return };
+  let points = [(10.0, 22.0), (16.0, 10.0), (24.0, 10.0), (30.0, 22.0)]
+    .map(|(x, y)| InkPoint::new(x, y))
+    .to_vec();
+  let s = curved(stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 10.0, points));
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![s.clone()],
+    }),
+  )]);
+  let size = (280, 220);
+  let v = view(size, 5.0, Point::ZERO);
+  let px_per_pt = v.px_per_pt();
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
+  let mut holes = 0;
+  let mut ghosts = 0;
+  for (i, px) in rgba.chunks(4).enumerate() {
+    let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+    let pt = Point::new((x as f32 + 0.5) / px_per_pt, (y as f32 + 0.5) / px_per_pt);
+    let ink = 255 - px[0];
+    // 50 % alpha black over white is ~128 ink; interior pixels must never drop to white
+    if oxnote_ink::stroke_hits_point(&s, Point::ZERO, pt, -0.5 / px_per_pt) && ink < 96 {
+      holes += 1;
+    }
+    if !oxnote_ink::stroke_hits_point(&s, Point::ZERO, pt, 0.5 / px_per_pt) && ink > 32 {
+      ghosts += 1;
+    }
+  }
+  assert_eq!((holes, ghosts), (0, 0), "holes={holes}, ghosts={ghosts}");
+}
+
+/// Rapidly tapered curved ink at 400 %: no phantom endpoint artifacts outside `stroke_hits_point` (M18-8).
+#[test]
+fn tapered_curved_ink_matches_hits() {
+  let Some(gpu) = gpu() else { return };
+  let points = [
+    InkPoint::with_pressure(10.0, 26.0, 0.0),
+    InkPoint::with_pressure(14.0, 10.0, 1.0),
+    InkPoint::with_pressure(22.0, 10.0, 0.0),
+    InkPoint::with_pressure(26.0, 26.0, 1.0),
+  ];
+  let s = curved(stroke(InkTool::Pen, Color::BLACK, 6.0, points.to_vec()));
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![s.clone()],
+    }),
+  )]);
+  let size = (200, 200);
+  let v = view(size, 4.0, Point::ZERO);
+  let px_per_pt = v.px_per_pt();
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
+  let mut misses = 0;
+  let mut ghosts = 0;
+  for (i, px) in rgba.chunks(4).enumerate() {
+    let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+    let pt = Point::new((x as f32 + 0.5) / px_per_pt, (y as f32 + 0.5) / px_per_pt);
+    let ink = 255 - px[0];
+    if oxnote_ink::stroke_hits_point(&s, Point::ZERO, pt, -0.5 / px_per_pt) && ink < 160 {
+      misses += 1;
+    }
+    if !oxnote_ink::stroke_hits_point(&s, Point::ZERO, pt, 0.5 / px_per_pt) && ink > 96 {
+      ghosts += 1;
+    }
+  }
+  assert_eq!((misses, ghosts), (0, 0), "misses={misses}, ghosts={ghosts}");
+}
+
+/// Huge curved span at deep zoom (bend > 65504 px): ink must never overflow f16 and vanish (M18-8).
+#[test]
+fn deep_zoom_curved_ink_does_not_overflow() {
+  let Some(gpu) = gpu() else { return };
+  let points = vec![
+    InkPoint::new(0.0, 0.0),
+    InkPoint::new(20_000.0, 20_000.0),
+    InkPoint::new(40_000.0, 0.0),
+  ];
+  let s = curved(stroke(InkTool::Pen, Color::BLACK, 4.0, points));
+  let mut mid = [0.0; 2];
+  let mut max_bend = 0.0f32;
+  s.pieces(|piece| {
+    let b = piece.bend[0].hypot(piece.bend[1]);
+    if b > max_bend {
+      max_bend = b;
+      mid = piece.at(0.5);
+    }
+  });
+  assert!(max_bend > 250.0, "expected huge bend, got {max_bend}");
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent { strokes: vec![s] }),
+  )]);
+  let size = (200, 200);
+  let zoom = 256.0;
+  let k = view((1, 1), zoom, Point::ZERO).px_per_pt();
+  let v = view(
+    size,
+    zoom,
+    Point::new(mid[0] - size.0 as f32 * 0.5 / k, mid[1] - size.1 as f32 * 0.5 / k),
+  );
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
+  let dark = rgba.chunks(4).filter(|px| px[0] < 128).count();
+  assert!(dark > 10_000, "deep-zoom curve vanished: only {dark} dark pixels");
 }
 
 fn plain_canvas(gpu: &Gpu) -> Canvas {
@@ -8655,4 +8831,250 @@ fn touching_flat_highlights_leave_no_seam() {
       }
     }
   }
+}
+
+#[test]
+fn thin_curve_owners_keep_covered_pixels() {
+  let Some(gpu) = gpu() else { return };
+  let size = (128, 128);
+  for (r, alpha, origin, pixel, knots) in [
+    (
+      1.4,
+      128,
+      Point::new(48., 16.),
+      (53, 105),
+      [
+        [48.255875, 16.533318],
+        [50.472427, 16.927773],
+        [49.687523, 19.24601],
+        [51.648956, 19.413544],
+      ],
+    ),
+    (
+      0.95,
+      255,
+      Point::new(0., 8.),
+      (50, 78),
+      [
+        [0.8962631, 9.767738],
+        [1.5983353, 10.423347],
+        [2.2033691, 9.173279],
+        [3.574562, 8.654655],
+      ],
+    ),
+  ] {
+    let v = view(size, 24.0, origin);
+    let points = knots.map(|[x, y]| InkPoint::new(x, y)).to_vec();
+    let s = curved(stroke(
+      InkTool::Pen,
+      Color::rgba(0, 0, 0, alpha),
+      2. * r / v.px_per_pt(),
+      points,
+    ));
+    let p = page(vec![Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent { strokes: vec![s] }),
+    )]);
+    let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
+    let ink = 255 - rgba[(pixel.0 + 128 * pixel.1) * 4];
+    assert!(ink >= alpha / 2, "ink={ink} r={r}");
+  }
+}
+
+#[test]
+fn pause_dot_does_not_hide_the_following_segment() {
+  let Some(gpu) = gpu() else { return };
+  let v = view((240, 64), 1.5, Point::ZERO);
+  let points = [10., 10., 100.].map(|x| InkPoint::new(x, 10.)).to_vec();
+  let s = stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 2., points);
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent { strokes: vec![s] }),
+  )]);
+  let rgba = render_mode(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v, true);
+  assert!(rgba[(20 * 240 + 110) * 4] < 160);
+}
+
+#[test]
+fn flat_marks_beside_curves_match_on_texture_and_buffer() {
+  let Some(gpu) = gpu() else { return };
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let (device, queue) = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  }))
+  .unwrap();
+  let draw = |d: &wgpu::Device, q: &wgpu::Queue, flat_flag, curve_flag| {
+    let line = |x, flat_ends, fit_to_curve| Stroke {
+      flat_ends,
+      fit_to_curve,
+      ..stroke(
+        InkTool::Pen,
+        Color::rgba(30, 50, 100, 145),
+        3.,
+        vec![
+          InkPoint::new(x, 15.),
+          InkPoint::new(x + 10., 4.),
+          InkPoint::new(x + 20., 15.),
+        ],
+      )
+    };
+    let strokes = vec![line(4., true, flat_flag), line(32., false, curve_flag)];
+    let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        force_curves: true,
+        ..Default::default()
+      },
+    );
+    canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+    render_to_rgba(d, q, &mut canvas, &view((460, 160), 6., Point::ZERO))
+  };
+  let reference = draw(&gpu.device, &gpu.queue, false, true);
+  assert!(reference == draw(&device, &queue, true, true));
+  assert!(reference != draw(&device, &queue, true, false));
+}
+
+/// A device whose fragment shaders cannot read storage buffers, as WebGL2 has none.
+fn without_storage(gpu: &Gpu) -> (wgpu::Device, wgpu::Queue) {
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let request = gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  });
+  pollster::block_on(request).expect("device")
+}
+
+/// Bends so far from its chord that no view draws it straight.
+fn wide_curve(top: f32) -> Stroke {
+  let points = [(5.0, top), (25.0, top + 18.0), (45.0, top)];
+  Stroke {
+    fit_to_curve: true,
+    ..stroke(
+      InkTool::Pen,
+      Color::BLACK,
+      1.0,
+      points.map(|(x, y)| InkPoint::new(x, y)).into(),
+    )
+  }
+}
+
+/// Canvases that show `s` as the page, as strokes added to it, lifted, and in progress; then one that draws it with the
+/// code for bends at every zoom, for the wide curve below `top`.
+fn five_ways(d: &wgpu::Device, q: &wgpu::Queue, s: &Stroke, top: f32) -> [Canvas; 5] {
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let canvas = |strokes: Vec<Stroke>| {
+    let options = CanvasOptions {
+      system_fonts: false,
+      force_curves: true,
+      ..Default::default()
+    };
+    let mut c = Canvas::with_options(d, q, FORMAT, options);
+    c.finish_late(d);
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
+    let id = ink.id;
+    c.set_page(d, q, &page(vec![ink]), &nb, &store);
+    (c, id)
+  };
+  let one = || vec![s.clone()];
+  let (page, _) = canvas(one());
+  let (mut added, id) = canvas(vec![]);
+  added.add_strokes(d, q, id, Point::ZERO, &one());
+  let (mut lifted, id) = canvas(one());
+  lifted.lift(d, q, &[(id, Point::ZERO, s.clone())]);
+  let (mut wet, _) = canvas(vec![]);
+  wet.set_wet(d, q, &one());
+  [page, added, lifted, wet, canvas(vec![s.clone(), wide_curve(top)]).0]
+}
+
+/// Ink is drawn without the code for bends where none shows, and nothing jumps where that begins, at any zoom: on the
+/// page, added to it, lifted and in progress.
+#[test]
+fn curves_without_visible_bends_look_the_same() {
+  let Some(gpu) = gpu() else { return };
+  let textures = without_storage(&gpu);
+  let points = |pressure: bool| {
+    let at = |i: u32| {
+      let t = i as f32 * 0.35;
+      InkPoint {
+        pressure: pressure.then_some(0.5 + 0.5 * (t * 2.0).sin()),
+        ..InkPoint::new(20.0 + t * 3.0 + 8.0 * t.cos(), 20.0 + 8.0 * t.sin())
+      }
+    };
+    (0..24).map(at).collect::<Vec<_>>()
+  };
+  let see_through = Color::rgba(0, 0, 0, 128);
+  let strokes = [
+    (Color::BLACK, 1.0, false),
+    (see_through, 1.0, false),
+    (see_through, 0.3, true),
+    (see_through, 5.0, true),
+  ];
+  for (d, q) in [(&gpu.device, &gpu.queue), (&textures.0, &textures.1)] {
+    for (color, width, pressure) in strokes {
+      let s = Stroke {
+        fit_to_curve: true,
+        ..stroke(InkTool::Pen, color, width, points(pressure))
+      };
+      let mut off = 0.0f32;
+      s.pieces(|p| off = off.max(0.5 * p.bend[0].hypot(p.bend[1])));
+      let [ways @ .., full] = &mut five_ways(d, q, &s, 42.0);
+      let near = (15..=45).map(|i| i as f32 * 0.01 / off);
+      for k in near.chain([8.0 * 96.0 / 72.0]) {
+        let v = view((320, 200), k * 72.0 / 96.0, Point::ZERO);
+        // above the wide curve
+        let to = ((38.0 * k) as usize * 320 * 4).min(320 * 200 * 4);
+        let full = render_to_rgba(d, q, full, &v);
+        assert!(full[..to].iter().any(|c| *c < 200));
+        for (way, name) in ways.iter_mut().zip(["page", "added", "lifted", "wet"]) {
+          let drawn = render_to_rgba(d, q, way, &v);
+          let pairs = drawn[..to].iter().zip(&full[..to]);
+          let most = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+          let far = off * k;
+          assert!(
+            most <= 2,
+            "{name}, width {width}, bends {far:.2} px: a channel differs by {most}"
+          );
+        }
+      }
+    }
+  }
+}
+
+/// The pen rests at the end of a line and is pressed harder: its widest place is drawn with and without the code for
+/// bends, and by software.
+#[test]
+fn a_pause_is_drawn_as_wide_as_the_pen_got() {
+  let Some(gpu) = gpu() else { return };
+  let textures = without_storage(&gpu);
+  let points = [(10.0, 0.0), (40.0, 0.0), (40.0, 1.0)].map(|(x, p)| InkPoint {
+    pressure: Some(p),
+    ..InkPoint::new(x, 30.0)
+  });
+  let s = Stroke {
+    fit_to_curve: true,
+    ..stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 8.0, points.into())
+  };
+  let v = view((160, 100), 1.0, Point::ZERO);
+  let k = v.px_per_pt();
+  // 5 pt right of the pause, which is 14 pt wide
+  let at = ((30.0 * k) as usize * 160 + (45.0 * k) as usize) * 4;
+  for (d, q) in [(&gpu.device, &gpu.queue), (&textures.0, &textures.1)] {
+    let shades = five_ways(d, q, &s, 50.0).map(|mut c| render_to_rgba(d, q, &mut c, &v)[at]);
+    assert!(shades.iter().all(|c| c.abs_diff(127) <= 2), "{shades:?}");
+  }
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent { strokes: vec![s] }),
+  )]);
+  assert!(render(&gpu, &p, &nb, &store, v)[at].abs_diff(127) <= 2);
 }

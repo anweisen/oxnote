@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use oxnote_core::{AssetId, BlockContent, BlockId, InkTool, Page, PageContext, Point, Stroke, TextItem};
+use oxnote_core::{
+  AssetId, BlockContent, BlockId, InkContent, InkTool, Page, PageContext, Point, Rect, Stroke, TextItem,
+};
 
 use crate::HeaderDateFormat;
 use crate::detail::{self, LEVELS};
@@ -30,6 +32,7 @@ pub struct Sources<'a> {
 
 /// A page being laid out: [`Self::go_on`] until it returns the scene.
 pub struct Layout {
+  straight: bool,
   origins: HashMap<BlockId, Point>,
   hidden: HashSet<BlockId>,
   header_date: HeaderDateFormat,
@@ -40,6 +43,7 @@ pub struct Layout {
   /// How many of `detail::MOTION_TOLERANCES` were tried.
   tried: usize,
   paused: Paused,
+  ink_bounds: Option<Rect>,
   /// Paragraphs of a long text, shaped before the text is laid out.
   shaped: Vec<TextBox>,
   next: Next,
@@ -58,8 +62,15 @@ impl Layout {
   /// With more than `ink_tile_threshold` full-detail ink segments, full-detail ink goes into tiles
   /// ([`crate::ink_tiles`]) and never into one page-sized buffer.
   pub fn new(page: &Page, context: &dyn PageContext, header_date: HeaderDateFormat, ink_tile_threshold: usize) -> Self {
-    let segments = lines(page).map(|s| s.points.len().max(2) - 1).sum();
+    let segments = lines(page)
+      .map(|s| {
+        let spans = s.points.len().max(2) - 1;
+        // a curve needs about a fifth fewer points than lines, and some of its spans take several instances
+        if s.is_curved() { spans * 5 / 4 } else { spans }
+      })
+      .sum();
     Self {
+      straight: false,
       origins: resolve_origins(page),
       hidden: hidden_blocks(page, context),
       header_date,
@@ -67,9 +78,15 @@ impl Layout {
       tiled: segments > ink_tile_threshold,
       tried: 0,
       paused: Paused::default(),
+      ink_bounds: None,
       shaped: Vec::new(),
       next: Next::Start,
     }
+  }
+
+  pub fn straight(mut self, straight: bool) -> Self {
+    self.straight = straight;
+    self
   }
 
   /// Lays out more of `page`, always the same one, until it is done or `pause` says so between two steps.
@@ -124,6 +141,8 @@ impl Layout {
     };
     let mut b = Builder::new(sources.fonts, sources.images, sources.context);
     b.begin_page(page, self.tiled, tolerance);
+    b.scene.straight = self.straight;
+    b.levels.straight = self.straight;
     if !self.tiled {
       // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more
       b.scene.shapes[0].reserve(self.segments);
@@ -163,12 +182,14 @@ impl Layout {
           b.begin_part(block, origin);
         }
         let more = stroke_step(&ink.strokes, done);
-        b.ink(&ink.strokes[more.clone()], origin, Some(block.id));
+        let strokes = &ink.strokes[more.clone()];
+        b.ink(strokes, origin, Some(block.id));
+        self.ink_bounds = InkContent::extend_bounds(self.ink_bounds, strokes);
         if more.end < ink.strokes.len() {
           next = Next::Block(at, more.end);
           None
         } else {
-          let rect = b.ink_rect(ink, block.id, origin);
+          let rect = b.ink_rect(self.ink_bounds.take(), block.id, origin);
           b.end_part();
           Some(rect)
         }
@@ -221,7 +242,7 @@ fn lines(page: &Page) -> impl Iterator<Item = &Stroke> {
 /// How much of the ink's segments `tolerance` keeps, from the first strokes.
 fn motion_share(page: &Page, tolerance: f32) -> f64 {
   let (mut sample, mut kept) = (0, 0);
-  let (mut curve, mut simple) = (Vec::new(), Vec::new());
+  let (mut curve, mut simple) = (shape::CurveLine::default(), Vec::new());
   for stroke in lines(page).take(256) {
     let line = shape::stroke_polyline(stroke, &mut curve);
     detail::motion(&line, stroke.has_variable_width(), tolerance, &mut simple);
@@ -314,6 +335,27 @@ mod tests {
     Block::new(Point::new(300.0, 10.0), BlockContent::Ink(InkContent { strokes }))
   }
 
+  /// Curves have fewer points than the lines they replaced: a page of them must not lose its tiles and the level for
+  /// whole-page views to that, which made it slower at 100 % (M18-8).
+  #[test]
+  fn a_page_of_curves_gets_tiles_as_early_as_one_of_lines() {
+    let tiled = |curve: bool, points: usize| {
+      let mut page = Page::new("");
+      let mut block = ink(1);
+      let BlockContent::Ink(ink) = &mut block.content else {
+        unreachable!()
+      };
+      for s in &mut ink.strokes {
+        s.fit_to_curve = curve;
+        s.points = s.points.iter().take(points).collect();
+      }
+      page.blocks.push(block);
+      Layout::new(&page, &Notebook::new("t"), crate::format_header_date, 160).tiled
+    };
+    assert_eq!([tiled(false, 161), tiled(false, 162)], [false, true]);
+    assert_eq!([tiled(true, 129), tiled(true, 130)], [false, true]);
+  }
+
   /// A page laid out in steps is the one laid out at once, and no step takes a whole block of ink or a whole long text.
   #[test]
   fn steps_make_the_same_page() {
@@ -355,7 +397,7 @@ mod tests {
     for threshold in [usize::MAX, 1] {
       let mut fonts = Fonts::new(false);
       let date = crate::format_header_date;
-      let whole = Scene::build(&page, &nb, &mut fonts, &images, date, threshold);
+      let whole = Scene::build(&page, &nb, &mut fonts, &images, date, threshold, false);
       let mut layout = Layout::new(&page, &nb, date, threshold);
       let mut sources = Sources {
         context: &nb,

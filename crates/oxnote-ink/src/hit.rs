@@ -1,6 +1,7 @@
 //! Hit testing against stroke capsules (round-capped segments whose radius follows point width, as drawn), flat-ended
 //! strokes (M18-10), and lasso polygons.
 
+use oxnote_core::curve::{self, MAX_PIECES, Piece};
 use oxnote_core::{Point, Rect, Stroke};
 
 use crate::style::{max_radius, radius, radius_at};
@@ -18,7 +19,7 @@ fn dot(a: P, b: P) -> f32 {
   a.0 * b.0 + a.1 * b.1
 }
 
-pub fn point_segment_distance(p: P, a: P, b: P) -> f32 {
+pub(crate) fn point_segment_distance_sq(p: P, a: P, b: P) -> f32 {
   let ab = sub(b, a);
   let len2 = dot(ab, ab);
   let t = if len2 > 0.0 {
@@ -27,11 +28,15 @@ pub fn point_segment_distance(p: P, a: P, b: P) -> f32 {
     0.0
   };
   let d = sub(p, (a.0 + t * ab.0, a.1 + t * ab.1));
-  dot(d, d).sqrt()
+  dot(d, d)
 }
 
-/// Closest points of segments `p0..p1` and `q0..q1`: (distance, parameter on p, parameter on q).
-pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
+pub fn point_segment_distance(p: P, a: P, b: P) -> f32 {
+  point_segment_distance_sq(p, a, b).sqrt()
+}
+
+/// Closest points of segments `p0..p1` and `q0..q1`: (squared distance, parameter on p, parameter on q).
+pub(crate) fn segment_segment_sq(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
   let d1 = sub(p1, p0);
   let d2 = sub(q1, q0);
   let r = sub(p0, q0);
@@ -67,7 +72,13 @@ pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
   let cp = (p0.0 + d1.0 * s, p0.1 + d1.1 * s);
   let cq = (q0.0 + d2.0 * t, q0.1 + d2.1 * t);
   let d = sub(cp, cq);
-  (dot(d, d).sqrt(), s, t)
+  (dot(d, d), s, t)
+}
+
+/// Closest points of segments `p0..p1` and `q0..q1`: (distance, parameter on p, parameter on q).
+pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
+  let (d2, s, t) = segment_segment_sq(p0, p1, q0, q1);
+  (d2.sqrt(), s, t)
 }
 
 /// When one end disc contains the other, the whole tapered capsule is that disc.
@@ -77,12 +88,207 @@ pub fn containing_disc(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32) -> Option<([f
   (dx * dx + dy * dy <= (rp - rq).powi(2)).then_some(if rp >= rq { (p, rp) } else { (q, rq) })
 }
 
-pub(crate) fn capsule_hits(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32, a: P, b: P, radius: f32) -> bool {
-  if let Some(([x, y], r)) = containing_disc(p, q, rp, rq) {
-    return point_segment_distance((x, y), a, b) <= r + radius;
+/// Exact signed distance from point `p` to a tapered capsule `a..b` with radii `ra..rb` (matching `shapes.wgsl`).
+fn sd_tapered_capsule(p: P, a: [f32; 2], b: [f32; 2], ra: f32, rb: f32) -> f32 {
+  let (pbx, pby) = (b[0] - a[0], b[1] - a[1]);
+  let (pax, pay) = (p.0 - a[0], p.1 - a[1]);
+  let h = pbx * pbx + pby * pby;
+  let bd = ra - rb;
+  if h <= bd * bd + 1e-4 {
+    return (pax.hypot(pay) - ra).min((p.0 - b[0]).hypot(p.1 - b[1]) - rb);
   }
-  let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
-  d <= rp + s * (rq - rp) + radius
+  let qx = (pax * pby - pay * pbx).abs() / h;
+  let qy = (pax * pbx + pay * pby) / h;
+  let cx = (h - bd * bd).sqrt();
+  let k = cx * qy - bd * qx;
+  let n = qx * qx + qy * qy;
+  if k < 0.0 {
+    (h * n).sqrt() - ra
+  } else if k > cx {
+    (h * (n + 1.0 - 2.0 * qy)).sqrt() - rb
+  } else {
+    cx * qx + bd * qy - ra
+  }
+}
+
+pub(crate) fn capsule_hits(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32, a: P, b: P, radius: f32) -> bool {
+  if a == b {
+    if rp == rq {
+      let lim = rp + radius;
+      return lim >= 0.0 && point_segment_distance_sq(a, (p[0], p[1]), (q[0], q[1])) <= lim * lim;
+    }
+    return sd_tapered_capsule(a, p, q, rp, rq) <= radius;
+  }
+  if let Some(([x, y], r)) = containing_disc(p, q, rp, rq) {
+    let lim = r + radius;
+    return lim >= 0.0 && point_segment_distance_sq((x, y), a, b) <= lim * lim;
+  }
+  let (d2, s, _) = segment_segment_sq((p[0], p[1]), (q[0], q[1]), a, b);
+  let lim = rp + s * (rq - rp) + radius;
+  lim >= 0.0 && d2 <= lim * lim
+}
+
+/// Farthest the lines a bent piece is cut into for a hit test lie from it, in points.
+const HIT_FLATNESS_PT: f32 = 0.02;
+
+/// Whether a capsule of `radius` around `a..b` touches the ink from point `i` of `n` to the next one, drawn as a curve
+/// or straight; `at` gives the place of a point and the radius of its ink.
+pub(crate) fn span_hits(
+  at: impl Fn(usize) -> [f32; 3],
+  [i, n]: [usize; 2],
+  curved: bool,
+  [a, b]: [P; 2],
+  radius: f32,
+) -> bool {
+  let ([px, py, rp], [qx, qy, rq]) = (at(i), at((i + 1).min(n - 1)));
+  let (p, q) = ([px, py], [qx, qy]);
+  if !curved || p == q || !px.is_finite() || !py.is_finite() || !qx.is_finite() || !qy.is_finite() {
+    return capsule_hits(p, q, rp, rq, a, b, radius);
+  }
+  let is_point = a == b;
+  // Squared chord distance rejects far spans and accepts guaranteed hits without `sqrt` or `curve::span`.
+  let (d2, chord_s) = if is_point {
+    (point_segment_distance_sq(a, (px, py), (qx, qy)), 0.0)
+  } else {
+    let (d2, s, _) = segment_segment_sq((px, py), (qx, qy), a, b);
+    (d2, s)
+  };
+  let far = curve::chord_reach(qx - px, qy - py);
+  let (wide, narrow) = (rp.max(rq), rp.min(rq));
+  let hi = wide + radius + far;
+  if hi < 0.0 || d2 > hi * hi {
+    return false;
+  }
+  let lo = narrow + radius - far;
+  if lo >= 0.0 && d2 <= lo * lo {
+    return true;
+  }
+  span_hits_curved(at, [i, n], [p, q], [rp, rq], [a, b], radius, [d2, chord_s])
+}
+
+/// Exact curved hit test for a span already known to lie in the grazing band around `a..b`, with precomputed squared
+/// chord distance `d2` (and chord parameter `chord_s` when `a != b`).
+pub(crate) fn span_hits_curved(
+  at: impl Fn(usize) -> [f32; 3],
+  [i, n]: [usize; 2],
+  [p, q]: [[f32; 2]; 2],
+  [rp, rq]: [f32; 2],
+  [a, b]: [P; 2],
+  radius: f32,
+  [d2, chord_s]: [f32; 2],
+) -> bool {
+  let is_point = a == b;
+  let place = |k: usize| {
+    let [x, y, _] = at(k);
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+  };
+  let before = if i > 0 {
+    let prev = at(i - 1);
+    if [prev[0], prev[1]] != p && prev[0].is_finite() && prev[1].is_finite() {
+      Some([prev[0], prev[1]])
+    } else {
+      (0..i).rev().filter_map(place).find(|k| *k != p)
+    }
+  } else {
+    None
+  };
+  let after = if i + 2 < n {
+    let next = at(i + 2);
+    if [next[0], next[1]] != q && next[0].is_finite() && next[1].is_finite() {
+      Some([next[0], next[1]])
+    } else {
+      (i + 2..n).filter_map(place).find(|k| *k != q)
+    }
+  } else {
+    None
+  };
+  let mut buf = [Piece::default(); MAX_PIECES];
+  let pieces = curve::span([before, after], [p, q], [rp, rq], &mut buf);
+  let single = pieces.len() == 1;
+  pieces.iter().any(|piece| {
+    let [ra, rb] = piece.factors;
+    if piece.is_straight() {
+      if single && !is_point && containing_disc(piece.a, piece.b, ra, rb).is_none() {
+        let lim = ra + chord_s * (rb - ra) + radius;
+        return lim >= 0.0 && d2 <= lim * lim;
+      }
+      return capsule_hits(piece.a, piece.b, ra, rb, a, b, radius);
+    }
+    let (bx, by) = (piece.bend[0].abs(), piece.bend[1].abs());
+    let half_bend_hi = 0.5 * (bx.max(by) + 0.42 * bx.min(by));
+    let max_r = ra.max(rb);
+    let min_r = ra.min(rb);
+    let piece_d2 = if single {
+      d2
+    } else if is_point {
+      point_segment_distance_sq(a, (piece.a[0], piece.a[1]), (piece.b[0], piece.b[1]))
+    } else {
+      segment_segment_sq((piece.a[0], piece.a[1]), (piece.b[0], piece.b[1]), a, b).0
+    };
+    let hi = max_r + radius + half_bend_hi;
+    if hi < 0.0 || piece_d2 > hi * hi {
+      return false;
+    }
+    let lo = min_r + radius - half_bend_hi;
+    if lo >= 0.0 && piece_d2 <= lo * lo {
+      return true;
+    }
+    if is_point && ra == rb {
+      let (t, d) = piece.nearest([a.0, a.1]);
+      return d <= piece.factor_at(t) + radius;
+    }
+    let half_bend = 0.5 * (piece.bend[0] * piece.bend[0] + piece.bend[1] * piece.bend[1]).sqrt();
+    if half_bend <= HIT_FLATNESS_PT {
+      return capsule_hits(piece.a, piece.b, ra, rb, a, b, radius);
+    }
+    // Check the two halves `a..mid` and `mid..b` first: their deviation from the curve is `0.25 * half_bend`.
+    let mid = piece.at(0.5);
+    let rm = 0.5 * (ra + rb);
+    let q_bend = 0.25 * half_bend;
+    let half_check = |u: [f32; 2], v: [f32; 2], ru: f32, rv: f32| -> Option<bool> {
+      let hd2 = if is_point {
+        point_segment_distance_sq(a, (u[0], u[1]), (v[0], v[1]))
+      } else {
+        segment_segment_sq((u[0], u[1]), (v[0], v[1]), a, b).0
+      };
+      let h_hi = ru.max(rv) + radius + q_bend;
+      if h_hi < 0.0 || hd2 > h_hi * h_hi {
+        return Some(false);
+      }
+      let h_lo = ru.min(rv) + radius - q_bend;
+      if h_lo >= 0.0 && hd2 <= h_lo * h_lo {
+        return Some(true);
+      }
+      None
+    };
+    let h1 = half_check(piece.a, mid, ra, rm);
+    if h1 == Some(true) {
+      return true;
+    }
+    let h2 = half_check(mid, piece.b, rm, rb);
+    if h2 == Some(true) {
+      return true;
+    }
+    if h1 == Some(false) && h2 == Some(false) {
+      return false;
+    }
+    let steps = (half_bend / HIT_FLATNESS_PT).sqrt().ceil().clamp(1.0, 64.0) as usize;
+    let inv = 1.0 / steps as f32;
+    let (mut prev_p, mut prev_r) = (piece.a, ra);
+    for step in 1..=steps {
+      let t = step as f32 * inv;
+      let (next_p, next_r) = if step == steps {
+        (piece.b, rb)
+      } else {
+        (piece.at(t), piece.factor_at(t))
+      };
+      if capsule_hits(prev_p, next_p, prev_r, next_r, a, b, radius) {
+        return true;
+      }
+      (prev_p, prev_r) = (next_p, next_r);
+    }
+    false
+  })
 }
 
 /// Exact distance from segment `u0..u1` to axis-aligned box `[-hx, hx] x [-hy, hy]`.
@@ -250,11 +456,24 @@ pub fn stroke_bounds(stroke: &Stroke, origin: Point) -> Option<Rect> {
 }
 
 /// `x0, y0, x1, y1` that the ink of `stroke` drawn at `origin` does not leave, none without points. Meant for looking
-/// through all strokes of a page: it may be a little too large where the width changes.
+/// through all strokes of a page: it may be a little too large where the width changes, and for
+/// curves.
 pub fn ink_area(stroke: &Stroke, origin: Point) -> Option<[f32; 4]> {
   if stroke.flat_ends {
     let r = stroke_bounds(stroke, origin)?;
     return Some([r.origin.x, r.origin.y, r.right(), r.bottom()]);
+  }
+  let r = radius(stroke.width, stroke.points.factor_at_most());
+  let around = |[x0, y0, x1, y1]: [f32; 4]| {
+    [
+      x0 + origin.x - r,
+      y0 + origin.y - r,
+      x1 + origin.x + r,
+      y1 + origin.y + r,
+    ]
+  };
+  if stroke.is_curved() {
+    return curve::area(&stroke.points).map(around);
   }
   let (mut lo, mut hi) = ([[f32::INFINITY; 2]; 4], [[f32::NEG_INFINITY; 2]; 4]);
   let mut take = |i: usize, p: [f32; 2]| {
@@ -272,38 +491,37 @@ pub fn ink_area(stroke: &Stroke, origin: Point) -> Option<[f32; 4]> {
   rest.iter().for_each(|p| take(0, *p));
   let [x0, y0] = [0, 1].map(|k| lo.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min));
   let [x1, y1] = [0, 1].map(|k| hi.iter().map(|p| p[k]).fold(f32::NEG_INFINITY, f32::max));
-  let r = radius(stroke.width, stroke.points.factor_at_most());
-  (x0 <= x1).then_some([
-    x0 + origin.x - r,
-    y0 + origin.y - r,
-    x1 + origin.x + r,
-    y1 + origin.y + r,
-  ])
+  (x0 <= x1).then(|| around([x0, y0, x1, y1]))
 }
 
 /// Whether a capsule of `radius` around `a..b` (page points) touches `stroke` drawn at `origin`.
 pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, radius_pt: f32) -> bool {
   let pts = &stroke.points;
   let xy = pts.xy();
+  let curved = stroke.is_curved() && xy.iter().all(|&[x, y]| x.is_finite() && y.is_finite());
   let (a, b) = ((a.x - origin.x, a.y - origin.y), (b.x - origin.x, b.y - origin.y));
   let n = xy.len();
-  let segs = n.saturating_sub(1).max(usize::from(n > 0));
-  (0..segs).any(|i| {
-    let j = (i + 1).min(n - 1);
-    let (p, q) = (xy[i], xy[j]);
-    let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, j));
-    segment_hits(
-      p,
-      q,
-      rp,
-      rq,
-      stroke.flat_ends && i == 0,
-      stroke.flat_ends && j == n - 1,
-      a,
-      b,
-      radius_pt,
-    )
-  })
+  if stroke.flat_ends {
+    let segs = n.saturating_sub(1).max(usize::from(n > 0));
+    return (0..segs).any(|i| {
+      let j = (i + 1).min(n - 1);
+      let (p, q) = (xy[i], xy[j]);
+      let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, j));
+      segment_hits(
+        p,
+        q,
+        rp,
+        rq,
+        stroke.flat_ends && i == 0,
+        stroke.flat_ends && j == n - 1,
+        a,
+        b,
+        radius_pt,
+      )
+    });
+  }
+  let at = |i: usize| [xy[i][0], xy[i][1], radius_at(stroke.width, pts, i)];
+  (0..n.saturating_sub(1).max(usize::from(n > 0))).any(|i| span_hits(at, [i, n], curved, [a, b], radius_pt))
 }
 
 pub fn stroke_hits_point(stroke: &Stroke, origin: Point, p: Point, radius_pt: f32) -> bool {
@@ -492,5 +710,44 @@ mod tests {
       Point::new(9.0, 24.0),
     ];
     assert!(!lasso_selects(&no_corners, &flat, Point::ZERO));
+  }
+
+  /// A curve is hit where it is drawn, not on the lines between its points.
+  #[test]
+  fn hits_follow_the_curve() {
+    let arc = [(0.0, 0.0), (20.0, 0.0), (34.0, 14.0), (34.0, 34.0)];
+    let mut s = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 0.2,
+      fit_to_curve: true,
+      flat_ends: false,
+      points: arc.map(|(x, y)| InkPoint::new(x, y)).into_iter().collect(),
+    };
+    let (mut farthest, mut middle) = (0.0, [0.0; 2]);
+    s.pieces(|p| {
+      let off = p.bend[0].hypot(p.bend[1]);
+      if off > farthest {
+        (farthest, middle) = (off, p.at(0.5));
+      }
+    });
+    assert!(farthest > 1.0, "{farthest}");
+    let hit = |s: &Stroke| {
+      let origin = Point::new(100.0, 50.0);
+      let p = Point::new(middle[0] + 100.0, middle[1] + 50.0);
+      let mut index = crate::StrokeIndex::new();
+      index.insert(1, s, origin);
+      let area = ink_area(s, origin).unwrap();
+      let inside = p.x >= area[0] && p.y >= area[1] && p.x <= area[2] && p.y <= area[3];
+      [
+        stroke_hits_point(s, origin, p, 0.0),
+        !index.hit_point(p, 0.0).is_empty(),
+        inside,
+      ]
+    };
+    assert_eq!(hit(&s), [true; 3]);
+    s.fit_to_curve = false;
+    assert_eq!(hit(&s)[..2], [false; 2]);
   }
 }

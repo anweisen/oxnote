@@ -7,7 +7,7 @@ use super::pages::{FREE, OWN_INK, OWN_STROKES, PICTURE_AT, TEXT_AT};
 use super::{App, Work};
 
 /// Name of the action, all its phases.
-pub const ACTIONS: [&str; 18] = [
+pub const ACTIONS: [&str; 19] = [
   "hover",
   "stroke",
   "highlighter",
@@ -23,6 +23,7 @@ pub const ACTIONS: [&str; 18] = [
   "fling",
   "zoom in",
   "zoom out",
+  "deep zoom",
   "jump",
   "switch",
   "undo held",
@@ -270,6 +271,15 @@ pub fn run(app: &mut App, action: &str, mut out: impl FnMut(&str, Work, &App)) {
         a.step(|a| a.nav.zoom_by(&mut a.view, factor, Point::new(300.0, 200.0)));
       }
     }),
+    // wide ink from edge to edge
+    "deep zoom" => {
+      app.look_at(16.0, Point::new(OWN_INK.0 + 10.0, OWN_INK.1 + 98.0));
+      phase(app, action, &mut |a| {
+        for _ in 0..MOVES {
+          a.step(|a| a.nav.pan(&mut a.view, -20.0, 0.0));
+        }
+      });
+    }
     "jump" => {
       let to = Point::new(0.0, app.page.height - 1200.0);
       phase(app, "jump", &mut |a| a.step(|a| a.look_at(1.0, to)));

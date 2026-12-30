@@ -421,14 +421,9 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
 }
 
 fn drawn_segments(s: &Stroke) -> usize {
-  let mut curve = Vec::new();
-  let n = if s.fit_to_curve {
-    oxnote_ink::catmull_rom(&s.points, oxnote_ink::CURVE_TOLERANCE_PT, &mut curve);
-    curve.len()
-  } else {
-    s.points.len()
-  };
-  n.max(1) - 1
+  let mut n = 0;
+  s.pieces(|_| n += 1);
+  n
 }
 
 fn pct(frames: &[Duration], p: usize) -> Duration {
