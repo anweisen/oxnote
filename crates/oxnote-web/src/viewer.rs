@@ -251,6 +251,7 @@ pub struct Viewer {
   retired: Option<Switch>,
   /// Lost conflicts marked as seen for the open notebook on this device.
   seen_conflicts: oxnote_store::SeenConflicts,
+  writes: oxnote_store::WriteTracker,
 }
 
 /// A canvas element and its device.
@@ -571,6 +572,7 @@ impl Viewer {
       switch: None,
       retired: None,
       seen_conflicts: oxnote_store::SeenConflicts::default(),
+      writes: oxnote_store::WriteTracker::default(),
     })
   }
 
@@ -1180,18 +1182,39 @@ impl Viewer {
     }
   }
 
-  pub fn write_delay_ms(&self) -> u32 {
-    oxnote_store::WriteState::DELAY_MS
+  pub fn write_notebook(&mut self, temporary: bool) {
+    self.writes.open(temporary);
+  }
+
+  pub fn write_close(&mut self) {
+    self.writes.close();
+  }
+
+  pub fn write_dirty(&mut self, dirty: bool, now_ms: f64) -> bool {
+    self.writes.set_dirty(dirty, now_ms.max(0.0) as u64)
+  }
+
+  pub fn write_inking(&mut self, inking: bool, now_ms: f64) -> bool {
+    self.writes.set_inking(inking, now_ms.max(0.0) as u64)
+  }
+
+  pub fn write_succeeded(&mut self, still_dirty: bool, now_ms: f64) -> bool {
+    self.writes.write_succeeded(still_dirty, now_ms.max(0.0) as u64)
+  }
+
+  pub fn write_failed(&mut self, reason: String, still_dirty: bool, now_ms: f64) -> bool {
+    self.writes.write_failed(reason, still_dirty, now_ms.max(0.0) as u64)
+  }
+
+  pub fn write_next_check_ms(&self, now_ms: f64) -> Option<u32> {
+    self.writes.next_check_ms(now_ms.max(0.0) as u64)
   }
 
   /// Resolved state, copy, shared actions and details, or None without a notebook.
-  #[allow(clippy::too_many_arguments)]
   pub fn sync_status(
     &self,
     lang: &str,
-    temporary: bool,
     blocked: bool,
-    pending_ms: Option<u32>,
     failure: Option<String>,
     mac: bool,
     compact: bool,
@@ -1204,15 +1227,16 @@ impl Viewer {
     let header = opened.editor.store().and_then(Store::header_error);
     let none = Default::default();
     let reasons = opened.unreadable().unwrap_or(&none);
+    let write = self.writes.state(now_ms().max(0.0) as u64);
     let host = oxnote_store::SyncHost {
       no_destination: blocked,
-      write: oxnote_store::WriteState::of(temporary, failure.is_some(), pending_ms),
+      write,
       ..Default::default()
     };
     let access = said::Access {
       compact,
       host,
-      failure: failure.as_deref(),
+      failure: failure.as_deref().or_else(|| self.writes.failure().map(String::as_str)),
       mac,
     };
     Some(sync_json(

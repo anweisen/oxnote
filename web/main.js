@@ -171,7 +171,14 @@ const pointersDown = contacts({
   changed() {
     const wasDrawing = inking;
     inking = pointersDown.drawing !== null;
-    if (wasDrawing && !inking && folder && pendingSince === null) trackWrites(unsaved());
+    if (wasDrawing !== inking && viewer) {
+      const now = performance.now();
+      let changed = false;
+      if (!inking && folder) changed = viewer.write_dirty(!!viewer.changed_files().length || unsaved(), now);
+      changed = viewer.write_inking(inking, now) || changed;
+      scheduleWriteCheck();
+      if (!inking && changed) updateSync(false);
+    }
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
     // in a task of its own: the lift is being handled
@@ -575,34 +582,35 @@ let silentSync = false;
 let syncOps = 0;
 // last resolved sync JSON and state, so animations and live announcements fire only on a real change
 let lastSync = null;
-let pendingSince = null;
 let writeDeadline = null;
 let writeFailure = null;
 
 function readSync(compact = false) {
-  const age = pendingSince === null ? undefined : Math.min(0xffffffff, performance.now() - pendingSince);
-  return viewer?.sync_status(lang(), !folder, !!folder && !mayStillWrite(), age, say(writeFailure), mac, compact);
+  return viewer?.sync_status(lang(), !!folder && !mayStillWrite(), say(writeFailure), mac, compact);
+}
+
+function scheduleWriteCheck() {
+  const ms = viewer?.write_next_check_ms(performance.now());
+  if (ms == null) {
+    if (writeDeadline !== null) {
+      clearTimeout(writeDeadline);
+      writeDeadline = null;
+    }
+    return;
+  }
+  if (writeDeadline !== null) return;
+  writeDeadline = setTimeout(() => {
+    writeDeadline = null;
+    if (viewer?.write_next_check_ms(performance.now()) != null) scheduleWriteCheck();
+    else updateSync(!inking);
+  }, ms);
 }
 
 function trackWrites(dirty) {
-  if (!folder || inking || dirty === (pendingSince !== null)) return;
-  if (dirty) {
-    pendingSince = performance.now();
-    const delay = viewer.write_delay_ms();
-    const due = () => {
-      const left = delay - (performance.now() - pendingSince);
-      if (left > 0) writeDeadline = setTimeout(due, Math.ceil(left));
-      else {
-        writeDeadline = null;
-        updateSync(!inking);
-      }
-    };
-    writeDeadline = setTimeout(due, delay);
-  } else {
-    clearTimeout(writeDeadline);
-    writeDeadline = pendingSince = null;
-  }
-  updateSync(false);
+  if (!viewer) return;
+  const changed = viewer.write_dirty(dirty, performance.now());
+  scheduleWriteCheck();
+  if (changed && !inking) updateSync(true);
 }
 let lastSyncState = null;
 let lastTouchDraws = null;
@@ -1557,7 +1565,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   controls();
   lastSyncState = null;
   clearTimeout(writeDeadline);
-  writeDeadline = pendingSince = writeFailure = null;
+  writeDeadline = writeFailure = null;
+  viewer.write_notebook(!folder);
   panelSeen = null;
   closeMenu();
   loadSeenConflicts();
@@ -2206,6 +2215,8 @@ function save(pressed = true) {
       const why = whyOf(e);
       if (notebook === opens) {
         writeFailure = why;
+        viewer.write_failed(say(why), !!viewer.changed_files().length || unsaved(), performance.now());
+        scheduleWriteCheck();
         updateSync(true);
       }
       status(() => t.saving_failed(why()), "problem", { about: "save", again: !pressed });
@@ -2288,11 +2299,18 @@ async function writeBack(notebook, pressed, refused, pending) {
       } else status(() => t.saved_but_name({ n: count, name: refused }), "problem", { about: "save" });
     } else if (waited) status(() => t.log_back, "result", { about: "right" });
     if (!moved()) {
-      const retry = !!writeFailure;
-      writeFailure = null;
-      const before = pendingSince;
+      const stillDirty = !!viewer.changed_files().length || unsaved();
+      let changed;
+      if (why) {
+        writeFailure = why;
+        changed = viewer.write_failed(say(why), stillDirty, performance.now());
+      } else {
+        writeFailure = null;
+        changed = viewer.write_succeeded(stillDirty, performance.now());
+      }
+      scheduleWriteCheck();
       saveButton();
-      if (retry && before === pendingSince) updateSync(true);
+      if ((changed || why) && !inking) updateSync(true);
     }
     if (pressed && refused === null && !moved() && !unsaved() && lastSync?.allow_confirm && !inking) {
       confirmPress($("sync-glyph"));
@@ -2304,6 +2322,8 @@ async function writeBack(notebook, pressed, refused, pending) {
     why = cause;
     if (!moved()) {
       writeFailure = cause;
+      viewer.write_failed(say(cause), !!viewer.changed_files().length || unsaved(), performance.now());
+      scheduleWriteCheck();
       updateSync(true);
     }
     if (pressed || viewer.changed_files().length || !later) {

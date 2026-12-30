@@ -487,7 +487,7 @@ const cases = {
       let count = 0;
       const obs = new MutationObserver(() => count++);
       obs.observe(statusEl, { childList: true, characterData: true, subtree: true });
-      viewer.sync_status = (lang) => orig(lang, false, true);
+      viewer.sync_status = (lang) => orig(lang, true);
       window.dispatchEvent(new Event("oxnote-language"));
       await Promise.resolve();
       const afterFirst = count;

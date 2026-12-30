@@ -43,7 +43,7 @@ pub use segment::{ParsedSegment, parse_segment};
 pub use state::{BlockState, MetaState, PageData, PageState};
 pub use status::{
   AssetProblem, Conflict, ConflictId, ConflictKind, DeviceStatus, Level, MissingAsset, SeenConflicts, StatusLine,
-  SyncHost, SyncState, SyncStatus, Unreadable, WriteState,
+  SyncHost, SyncState, SyncStatus, Unreadable, WriteState, WriteTracker,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FsStorage;

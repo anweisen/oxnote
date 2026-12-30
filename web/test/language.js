@@ -116,13 +116,18 @@ async function checkLayout(empty) {
       const base = size();
       if (base !== before) fail($("#access"), "resize " + before + " to " + base);
       const realSync = viewer.sync_status.bind(viewer);
-      for (const [state, ...facts] of [
-        ["in_sync", false, false],
-        ["waiting", true, false],
-        ["paused", false, true],
-        ["waiting", false, false, 1200, t.edits_paused],
+      for (const [state, setup, blocked, failure] of [
+        ["in_sync", () => viewer.write_notebook(false), false, undefined],
+        ["waiting", () => viewer.write_notebook(true), false, undefined],
+        ["paused", () => viewer.write_notebook(false), true, undefined],
+        ["waiting", () => {
+          viewer.write_notebook(false);
+          viewer.write_failed(t.edits_paused, true, performance.now());
+        }, false, t.edits_paused],
       ]) {
-        const sample = realSync(window.oxLang.lang(), ...facts);
+        setup();
+        const sample = realSync(window.oxLang.lang(), blocked, failure);
+        viewer.write_notebook(false);
         const { state: actual, name, tooltip, summary, actions, warns } = JSON.parse(sample);
         if (actual !== state) fail(sync, "unexpected state " + actual);
         viewer.sync_status = () => sample;

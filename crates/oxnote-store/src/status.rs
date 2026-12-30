@@ -225,6 +225,132 @@ impl WriteState {
   }
 }
 
+/// Tracks host write facts (unwritten edits, active stroke, write failures, temporary opens) and decides
+/// [`WriteState`] and the single deadline timeout (if any) the shell should schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteTracker<E = String> {
+  temporary: bool,
+  dirty: bool,
+  inking_since: Option<u64>,
+  pending_since: Option<u64>,
+  failure: Option<E>,
+}
+
+impl<E> Default for WriteTracker<E> {
+  fn default() -> Self {
+    Self {
+      temporary: false,
+      dirty: false,
+      inking_since: None,
+      pending_since: None,
+      failure: None,
+    }
+  }
+}
+
+impl<E> WriteTracker<E> {
+  /// Resets state for a newly opened notebook (`temporary`: editable without a folder).
+  pub fn open(&mut self, temporary: bool) {
+    self.temporary = temporary;
+    self.dirty = false;
+    self.inking_since = None;
+    self.pending_since = None;
+    self.failure = None;
+  }
+
+  /// Clears state when the notebook closes so no pending timer remains.
+  pub fn close(&mut self) {
+    self.open(false);
+  }
+
+  /// Records whether the notebook currently has unwritten edits. Returns whether [`Self::state`] changed.
+  pub fn set_dirty(&mut self, dirty: bool, now_ms: u64) -> bool {
+    let before = self.state(now_ms);
+    self.dirty = dirty;
+    if !dirty {
+      self.pending_since = None;
+    } else if self.inking_since.is_none() && !self.temporary {
+      self.pending_since.get_or_insert(now_ms);
+    }
+    self.state(now_ms) != before
+  }
+
+  /// Records stroke start/end. While a stroke is in progress, the visible delay threshold does not advance and no
+  /// timer is requested, yet [`Self::state`] never reports [`WriteState::Saved`].
+  pub fn set_inking(&mut self, inking: bool, now_ms: u64) -> bool {
+    let before = self.state(now_ms);
+    if inking {
+      self.inking_since.get_or_insert(now_ms);
+    } else if self.inking_since.take().is_some() {
+      if self.dirty && !self.temporary {
+        self.pending_since.get_or_insert(now_ms);
+      } else if !self.dirty {
+        self.pending_since = None;
+      }
+    }
+    self.state(now_ms) != before
+  }
+
+  /// Records a write that succeeded (`still_dirty`: newer edits arrived while it ran).
+  pub fn write_succeeded(&mut self, still_dirty: bool, now_ms: u64) -> bool {
+    let before = self.state(now_ms);
+    self.failure = None;
+    self.dirty = still_dirty;
+    if !still_dirty {
+      self.pending_since = None;
+    } else if self.inking_since.is_none() && !self.temporary {
+      self.pending_since.get_or_insert(now_ms);
+    }
+    self.state(now_ms) != before
+  }
+
+  /// Records a failed write (or a write blocked on a missing log) with its reason.
+  pub fn write_failed(&mut self, reason: E, still_dirty: bool, now_ms: u64) -> bool {
+    let before = self.state(now_ms);
+    self.failure = Some(reason);
+    self.dirty = still_dirty;
+    if still_dirty && self.inking_since.is_none() && !self.temporary {
+      self.pending_since.get_or_insert(now_ms);
+    }
+    self.state(now_ms) != before
+  }
+
+  pub fn failure(&self) -> Option<&E> {
+    self.failure.as_ref()
+  }
+
+  pub fn state(&self, now_ms: u64) -> WriteState {
+    if self.temporary {
+      return WriteState::Temporary;
+    }
+    if self.failure.is_some() {
+      return WriteState::Failed;
+    }
+    let at = self.inking_since.unwrap_or(now_ms);
+    if let Some(since) = self.pending_since {
+      if at.saturating_sub(since) >= u64::from(WriteState::DELAY_MS) {
+        WriteState::Delayed
+      } else {
+        WriteState::Pending
+      }
+    } else if self.dirty || self.inking_since.is_some() {
+      WriteState::Pending
+    } else {
+      WriteState::Saved
+    }
+  }
+
+  /// Milliseconds until [`Self::state`] flips from `Pending` to `Delayed`, or `None` when no timer is needed.
+  pub fn next_check_ms(&self, now_ms: u64) -> Option<u32> {
+    if self.temporary || self.failure.is_some() || self.inking_since.is_some() {
+      return None;
+    }
+    let since = self.pending_since?;
+    let elapsed = now_ms.saturating_sub(since);
+    (elapsed < u64::from(WriteState::DELAY_MS)).then(|| WriteState::DELAY_MS - elapsed as u32)
+  }
+}
+
 /// Which icon and explanation the sync control shows. Priority order (first match wins):
 /// 1. [`SyncState::ReadOnly`]
 /// 2. [`SyncState::Paused`]
@@ -950,6 +1076,83 @@ mod tests {
     assert_eq!(s.state(host(WriteState::Failed)), SyncState::LostEdits);
     s.writable = false;
     assert_eq!(s.state(host(WriteState::Temporary)), SyncState::Paused);
+  }
+
+  #[test]
+  fn write_tracker_covers_strokes_saves_timers_failures_and_close() {
+    let mut w = WriteTracker::default();
+    assert_eq!(w.state(0), WriteState::Saved);
+    assert_eq!(w.next_check_ms(0), None);
+
+    // 1. Cancelled second stroke after a save must not strand pending_since.
+    w.set_dirty(true, 100);
+    assert_eq!(w.state(100), WriteState::Pending);
+    assert_eq!(w.next_check_ms(100), Some(1000));
+    w.set_inking(true, 200);
+    assert_eq!(w.next_check_ms(200), None);
+    w.write_succeeded(false, 250);
+    assert_eq!(w.state(250), WriteState::Pending, "never Saved while inking");
+    w.set_dirty(false, 300);
+    w.set_inking(false, 300);
+    assert_eq!(w.state(300), WriteState::Saved);
+    assert_eq!(w.next_check_ms(300), None);
+
+    // 2. Stroke begun during a save from clean state never reports Saved while inking.
+    w.set_inking(true, 400);
+    w.write_succeeded(false, 450);
+    assert_eq!(w.state(450), WriteState::Pending);
+    assert_eq!(w.next_check_ms(450), None);
+    w.set_dirty(true, 500);
+    w.set_inking(false, 500);
+    assert_eq!(w.state(500), WriteState::Pending);
+    assert_eq!(w.next_check_ms(500), Some(1000));
+
+    // 3. Early timer re-arms for remaining delay, then flips at DELAY_MS with no further timer.
+    assert_eq!(w.state(1499), WriteState::Pending);
+    assert_eq!(w.next_check_ms(1499), Some(1));
+    assert_eq!(w.state(1500), WriteState::Delayed);
+    assert_eq!(w.next_check_ms(1500), None);
+
+    // 4. Write that still waits on a missing log records failure and never clears to Saved.
+    w.write_failed("waiting for another device's log".into(), true, 1600);
+    assert_eq!(w.state(1600), WriteState::Failed);
+    assert_eq!(
+      w.failure().map(String::as_str),
+      Some("waiting for another device's log")
+    );
+    assert_eq!(w.next_check_ms(1600), None);
+    w.write_succeeded(false, 1700);
+    assert_eq!(w.state(1700), WriteState::Saved);
+    assert_eq!(w.failure(), None);
+
+    // 5. Failed text box on Ctrl+S switches immediately to Failed (< 1 s) and clears on success.
+    w.set_dirty(true, 2000);
+    assert_eq!(w.state(2050), WriteState::Pending);
+    w.write_failed("disk full".into(), true, 2100);
+    assert_eq!(w.state(2100), WriteState::Failed);
+    assert_eq!(w.failure().map(String::as_str), Some("disk full"));
+    w.write_succeeded(false, 2200);
+    assert_eq!(w.state(2200), WriteState::Saved);
+
+    // 6. Visible delay does not flip mid-stroke, then flips immediately on lift.
+    w.set_dirty(true, 3000);
+    w.set_inking(true, 3500);
+    assert_eq!(w.state(4500), WriteState::Pending, "icon stays put during stroke");
+    assert_eq!(w.next_check_ms(4500), None);
+    w.set_inking(false, 4500);
+    assert_eq!(w.state(4500), WriteState::Delayed);
+    assert_eq!(w.next_check_ms(4500), None);
+
+    // 7. Closing the notebook resets state and cancels any pending timeout.
+    w.set_dirty(true, 5000);
+    w.close();
+    assert_eq!(w.state(6500), WriteState::Saved);
+    assert_eq!(w.next_check_ms(5000), None);
+
+    // 8. Temporary notebook (no folder) reports Temporary with zero timers.
+    w.open(true);
+    assert_eq!(w.state(7000), WriteState::Temporary);
+    assert_eq!(w.next_check_ms(7000), None);
   }
 
   #[test]

@@ -459,7 +459,7 @@ struct Viewer {
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_label: chrome::SyncButton,
-  pending_since: Option<Instant>,
+  writes: oxnote_store::WriteTracker<Text>,
   pending_timer: Option<gpui::Task<()>>,
   sync_open: bool,
   seen_conflicts: oxnote_store::SeenConflicts,
@@ -746,7 +746,7 @@ impl Viewer {
       saving: None,
       save_again: false,
     });
-    self.pending_since = None;
+    self.writes.open(false);
     self.pending_timer = None;
     self.update_sync();
     self.glyphs.cancel_for_stroke();
@@ -2342,6 +2342,8 @@ impl Viewer {
       return;
     }
     self.inking = true;
+    self.writes.set_inking(true, self.write_now_ms());
+    self.pending_timer = None;
     self.glyphs.cancel_for_stroke();
     self.rest.sample(Instant::now());
     self.start_gesture(PointerKind::Mouse, sample, cx);
@@ -2487,6 +2489,8 @@ impl Viewer {
           return;
         }
         self.inking = true;
+        self.writes.set_inking(true, self.write_now_ms());
+        self.pending_timer = None;
         self.glyphs.cancel_for_stroke();
         self.host.hover().point(None);
         self.rest.sample(Instant::now());
@@ -2926,32 +2930,56 @@ impl Viewer {
     self.paused = why.map(Into::into);
   }
 
+  fn write_now_ms(&self) -> u64 {
+    self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+  }
+
   fn write_state(&self) -> oxnote_store::WriteState {
-    let ms = self
-      .pending_since
-      .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32);
-    oxnote_store::WriteState::of(false, self.waiting.is_some(), ms)
+    let mut w = self.writes.state(self.write_now_ms());
+    if self.inking && w == oxnote_store::WriteState::Saved {
+      w = oxnote_store::WriteState::Pending;
+    }
+    w
+  }
+
+  fn sync_write_timer(&mut self, cx: &mut Context<Self>) {
+    let Some(wait_ms) = self.writes.next_check_ms(self.write_now_ms()) else {
+      self.pending_timer = None;
+      return;
+    };
+    if self.pending_timer.is_some() {
+      return;
+    }
+    self.pending_timer = Some(cx.spawn(async move |this, cx| {
+      cx.background_executor()
+        .timer(Duration::from_millis(u64::from(wait_ms)))
+        .await;
+      let _ = this.update(cx, |this, cx| {
+        this.pending_timer = None;
+        if this.writes.next_check_ms(this.write_now_ms()).is_some() {
+          this.sync_write_timer(cx);
+        } else {
+          this.resolve_sync();
+          cx.notify();
+        }
+      });
+    }));
   }
 
   fn track_writes(&mut self, cx: &mut Context<Self>) {
     let pending = self.doc.as_ref().is_some_and(|d| {
       d.editor.needs_tick() || d.editor.has_waiting() || d.editor.store().is_some_and(|s| s.has_unwritten_ops())
     });
-    if !pending {
-      self.pending_since = None;
-      self.pending_timer = None;
-    } else if self.pending_since.is_none() {
-      self.pending_since = Some(Instant::now());
-      self.pending_timer = Some(cx.spawn(async move |this, cx| {
-        cx.background_executor()
-          .timer(Duration::from_millis(oxnote_store::WriteState::DELAY_MS.into()))
-          .await;
-        let _ = this.update(cx, |this, cx| {
-          this.resolve_sync();
-          cx.notify();
-        });
-      }));
+    let now = self.write_now_ms();
+    self.writes.set_inking(self.inking, now);
+    if let Some((cause, _)) = &self.waiting {
+      self.writes.write_failed(cause.clone(), pending, now);
+    } else if !pending && self.writes.failure().is_some() {
+      self.writes.write_succeeded(false, now);
+    } else {
+      self.writes.set_dirty(pending, now);
     }
+    self.sync_write_timer(cx);
     if self.sync_label.write != self.write_state() {
       self.resolve_sync();
       cx.notify();
@@ -3034,6 +3062,18 @@ impl Viewer {
       return;
     }
     let saved = self.save_edits();
+    let now = self.write_now_ms();
+    match &saved {
+      Ok(()) => {
+        let pending = self.doc.as_ref().is_some_and(|d| {
+          d.editor.needs_tick() || d.editor.has_waiting() || d.editor.store().is_some_and(|s| s.has_unwritten_ops())
+        });
+        self.writes.write_succeeded(pending, now);
+      }
+      Err(why) => {
+        self.writes.write_failed(why.clone(), true, now);
+      }
+    }
     self.track_writes(cx);
     self.update_sync();
     if let Err(why) = saved {
@@ -3924,6 +3964,10 @@ impl Viewer {
 
   fn release_doc(&mut self, cx: &mut Context<Self>) {
     self.waits_no_more();
+    self.writes.close();
+    self.pending_timer = None;
+    self.card.close();
+    self.presented = Default::default();
     self.reading.clear();
     self.draining.retain(|task| !task.is_ready());
     if let Some(mut doc) = self.doc.take() {
@@ -5385,7 +5429,7 @@ pub fn run(mut opts: Options) {
                 &oxnote_store::SeenConflicts::default(),
                 Default::default(),
               ),
-              pending_since: None,
+              writes: oxnote_store::WriteTracker::default(),
               pending_timer: None,
               sync_open: false,
               seen_conflicts: oxnote_store::SeenConflicts::default(),

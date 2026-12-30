@@ -300,7 +300,11 @@ impl Viewer {
 
   fn build_sync_card(&self, lang: Lang, p: Palette, scale: f32, cx: &Context<Self>) -> AnyElement {
     let state = self.shown_sync_state();
-    let failure = self.waiting.as_ref().map(|(why, _)| why.get(lang));
+    let failure = self
+      .writes
+      .failure()
+      .or_else(|| self.waiting.as_ref().map(|(why, _)| why))
+      .map(|why| why.get(lang));
     let mut copy = format::sync_copy(lang, state, self.sync_label.write, failure.as_deref(), None);
     let actions = self.sync_actions();
     if state == oxnote_store::SyncState::LostEdits && !actions.contains(&SyncAction::MarkSeen) {
