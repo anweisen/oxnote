@@ -184,7 +184,7 @@ Order: the pen (with M18-13), then touch, mouse and keys, then the rest of the l
 Verify: undoing the rule of M18-13 on one host turns the check red; adding a capability without an answer from every host
 does not build.
 
-### M11-9 Two browser cases failed once on a busy machine
+### M11-9 Three browser cases failed once on a busy machine
 
 Status: open (2026-12-30). Each passed in every other run, three of them beside other parts.
 
@@ -192,5 +192,9 @@ Status: open (2026-12-30). Each passed in every other run, three of them beside 
   after 10 seconds ("without a problem", one of the three cases with that text).
 - `overlays`: "the click of a long touch does not open the row, however late it comes". The row was opened. Either the test
   found the menu of the button before it, or a late click does get through.
+- `canvas`: "the notebook still open was saved". After a folder that did not open, Save was still enabled. The test may read
+  the first message in the status row too early, or the open notebook was not saved.
+
+Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test).
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
