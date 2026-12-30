@@ -1021,7 +1021,7 @@ impl Viewer {
     if let Some(took) = rendered {
       self.frame_drawn(took);
     }
-    self.after_paint(window, cx);
+    self.after_paint(rendered.is_some(), window, cx);
     if let Some(took) = prepare
       && let Some(start) = self.page_switch.take()
     {
@@ -1056,7 +1056,7 @@ impl Viewer {
 
   /// Hands what the last frame misses to the PDF tile workers and the image decoder, in place of what still waited
   /// there, and keeps frames coming while tiles and images upload.
-  fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+  fn after_paint(&mut self, drawn: bool, window: &mut Window, cx: &mut Context<Self>) {
     let (mut missing, mut loading, mut waiting, mut uploaded) = (None, false, 0, 0);
     self.host.with_canvas(&mut |device, queue, canvas| {
       if !self.pdf_tiles.has_stager() {
@@ -1068,7 +1068,8 @@ impl Viewer {
       let stats = canvas.frame_stats();
       uploaded = stats.pdf_upload_bytes + stats.image_upload_bytes;
     });
-    if let Some(a) = &mut self.automation {
+    // else these are still the numbers of the frame before
+    if drawn && let Some(a) = &mut self.automation {
       a.uploaded(uploaded);
     }
     if loading {

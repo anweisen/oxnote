@@ -196,5 +196,7 @@ Status: open (2026-12-30). Each passed in every other run, three of them beside 
   the first message in the status row too early, or the open notebook was not saved.
 
 Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test).
+Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
+("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
