@@ -3,7 +3,7 @@
 //! line and the text colour; a key cap the fill of the rail and the line.
 
 /// The pointer rests on a control this long before its tooltip shows (ms).
-pub const SHOW_MS: u32 = 500;
+pub const SHOW_MS: u32 = 400;
 /// This soon after one was left (ms), that of the next control shows at once.
 pub const NEXT_MS: u32 = 300;
 
@@ -174,10 +174,10 @@ mod tests {
   fn shows_after_a_pause_and_the_next_one_at_once() {
     let mut hints = Hints::default();
     assert_eq!(hints.over('a', By::Mouse, false, 1, 1000), Some(SHOW_MS));
-    assert!(!hints.due(1499));
+    assert!(!hints.due(1000 + SHOW_MS - 1));
     assert_eq!(hints.shown(), None);
-    assert!(hints.due(1500));
-    assert!(!hints.due(1600), "told once");
+    assert!(hints.due(1000 + SHOW_MS));
+    assert!(!hints.due(1000 + SHOW_MS + 100), "told once");
     assert_eq!(hints.shown(), Some('a'));
     // the next one is told before the last is left, or after
     assert_eq!(hints.over('b', By::Mouse, false, 2, 2000), Some(0));
@@ -200,8 +200,8 @@ mod tests {
     hints.over('a', By::Mouse, false, 5, 0);
     assert!(!hints.left('a', 100));
     assert_eq!(hints.over('b', By::Mouse, false, 6, 110), Some(SHOW_MS));
-    assert!(!hints.due(500), "the pause begins anew");
-    assert!(hints.due(610));
+    assert!(!hints.due(110 + SHOW_MS - 10), "the pause begins anew");
+    assert!(hints.due(110 + SHOW_MS));
   }
 
   #[test]

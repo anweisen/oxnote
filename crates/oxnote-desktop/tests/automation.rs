@@ -8341,15 +8341,13 @@ fn a_tooltip_waits_for_the_pointer_and_goes_with_a_press_a_key_or_a_scroll() {
       std::thread::sleep(Duration::from_millis(20));
     }
   };
+  let wait = Duration::from_millis(u64::from(oxnote_editor::hint::SHOW_MS));
   let started = Instant::now();
   hover_control(&mut c, "t-pen:0");
   let first = state(&mut c)["tooltip"].clone();
-  assert!(
-    first.is_null() || started.elapsed() >= Duration::from_millis(500),
-    "{first}"
-  );
+  assert!(first.is_null() || started.elapsed() >= wait, "{first}");
   tooltip(&mut c, "Pen");
-  assert!(started.elapsed() >= Duration::from_millis(500));
+  assert!(started.elapsed() >= wait);
   // the next one at once: it is there with the first answer
   hover_control(&mut c, "t-pencil:0");
   c.ok(json!({"cmd": "modifiers", "shift": false, "control": false}));

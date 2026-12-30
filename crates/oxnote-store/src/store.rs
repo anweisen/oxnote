@@ -45,10 +45,11 @@ pub const FOLDER_FORMAT: u32 = 9;
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
 /// had not read, M12-11; 18: deleted blocks with their content, M12-14; 19: edits of the tree in one operation, M20;
-/// 20: steps of several operations, M20-9; 21: strokes with flat ends, M18-10).
+/// 20: steps of several operations, M20-9; 21: strokes with flat ends, M18-10; 22: unbounded lost-conflict identities,
+/// M20-12).
 /// Bumped also when the folder format is: a reader that runs while the folder moves on can skip lines of the new format
 /// before it sees the new header.
-pub const SNAPSHOT_FORMAT: u32 = 21;
+pub const SNAPSHOT_FORMAT: u32 = 22;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.

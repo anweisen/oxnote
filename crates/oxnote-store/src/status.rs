@@ -1,17 +1,222 @@
 //! What is missing or was merged in a notebook folder, for the sync panel and `oxnote status`. The display text lives
 //! here so every frontend shows the same words.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::io;
+use std::str::FromStr;
 
+use oxnote_core::hash::sha256;
 use oxnote_core::{Asset, AssetId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::op::OrderKey;
 use crate::segment::device_of;
 use crate::storage::Storage;
 use crate::store::{HEADER, SeqSet, Store, StoreError, Warning, asset_path};
+
+/// Stable 128-bit identity of a conflict, derived from its kind, item, field, winner and loser.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConflictId(pub [u8; 16]);
+
+impl ConflictId {
+  pub fn of(kind: ConflictKind, item: Uuid, field: Option<&str>, winner: OrderKey, loser: OrderKey) -> Self {
+    let field = field.unwrap_or("");
+    let mut buf = Vec::with_capacity(1 + 16 + field.len() + 1 + 64);
+    let tag = match kind {
+      ConflictKind::Overwritten => 1u8,
+      ConflictKind::DeleteWon => 2,
+      ConflictKind::TextMerged => 3,
+      ConflictKind::TextReplaced => 4,
+    };
+    buf.push(tag);
+    buf.extend_from_slice(item.as_bytes());
+    buf.extend_from_slice(field.as_bytes());
+    buf.push(0xff);
+    buf.extend_from_slice(&winner.clock.to_le_bytes());
+    buf.extend_from_slice(winner.device.as_bytes());
+    buf.extend_from_slice(&winner.seq.to_le_bytes());
+    buf.extend_from_slice(&loser.clock.to_le_bytes());
+    buf.extend_from_slice(loser.device.as_bytes());
+    buf.extend_from_slice(&loser.seq.to_le_bytes());
+    let digest = sha256(&buf);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    Self(out)
+  }
+
+  pub fn of_conflict(c: &Conflict) -> Self {
+    Self::of(c.kind, c.item, c.field.as_deref(), c.winner, c.loser)
+  }
+
+  pub fn to_hex(self) -> String {
+    let mut out = String::with_capacity(32);
+    for b in self.0 {
+      use fmt::Write;
+      let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+  }
+}
+
+impl fmt::Debug for ConflictId {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.to_hex())
+  }
+}
+
+impl fmt::Display for ConflictId {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.to_hex())
+  }
+}
+
+impl FromStr for ConflictId {
+  type Err = &'static str;
+
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    if s.len() != 32 || !s.is_ascii() {
+      return Err("conflict id must be 32 hex chars");
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+      let start = i * 2;
+      let hex = s.get(start..start + 2).ok_or("conflict id must be 32 hex chars")?;
+      *slot = u8::from_str_radix(hex, 16).map_err(|_| "invalid hex in conflict id")?;
+    }
+    Ok(Self(out))
+  }
+}
+
+impl Serialize for ConflictId {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&self.to_hex())
+  }
+}
+
+impl<'de> Deserialize<'de> for ConflictId {
+  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let text = String::deserialize(d)?;
+    text.parse().map_err(serde::de::Error::custom)
+  }
+}
+
+/// Lost conflicts that the user has marked as seen on this device for one notebook.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenConflicts(BTreeSet<ConflictId>);
+
+impl SeenConflicts {
+  pub fn parse_json(json: &str) -> Self {
+    serde_json::from_str(json).unwrap_or_default()
+  }
+
+  pub fn to_json(&self) -> String {
+    serde_json::to_string(self).unwrap_or_else(|_| "[]".into())
+  }
+
+  pub fn contains(&self, id: &ConflictId) -> bool {
+    self.0.contains(id)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  pub fn len(&self) -> usize {
+    self.0.len()
+  }
+
+  pub fn insert(&mut self, id: ConflictId) -> bool {
+    self.0.insert(id)
+  }
+
+  /// Marks every currently active lost conflict in `status` as seen. Returns whether anything new was added.
+  pub fn mark_seen(&mut self, status: &SyncStatus) -> bool {
+    let before = self.0.len();
+    self.0.extend(status.lost_ids.iter().copied());
+    self.0.len() > before
+  }
+
+  pub fn ids(&self) -> &BTreeSet<ConflictId> {
+    &self.0
+  }
+}
+
+/// Extra state known only to the host, combined with [`SyncStatus`] by [`SyncState::resolve`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncHost {
+  /// Durable local outbox has acknowledged edits that could not reach the folder yet (M24).
+  pub on_device: bool,
+  /// Committed browser copy with no linked folder (M24).
+  pub browser_only: bool,
+  /// No durable write destination is available (M24).
+  pub no_destination: bool,
+  /// Every active lost conflict has already been marked as seen on this device.
+  pub lost_seen: bool,
+}
+
+/// Which icon and explanation the sync control shows. Priority order (first match wins):
+/// 1. [`SyncState::ReadOnly`]
+/// 2. [`SyncState::Paused`]
+/// 3. [`SyncState::OnDevice`]
+/// 4. [`SyncState::ReadError`]
+/// 5. [`SyncState::LostEdits`]
+/// 6. [`SyncState::Waiting`]
+/// 7. [`SyncState::BrowserOnly`]
+/// 8. [`SyncState::InSync`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+  ReadOnly,
+  Paused,
+  OnDevice,
+  ReadError,
+  LostEdits,
+  Waiting,
+  BrowserOnly,
+  InSync,
+}
+
+impl SyncState {
+  pub const ALL: [Self; 8] = [
+    Self::InSync,
+    Self::Waiting,
+    Self::OnDevice,
+    Self::BrowserOnly,
+    Self::LostEdits,
+    Self::ReadError,
+    Self::Paused,
+    Self::ReadOnly,
+  ];
+
+  /// Resolves `status` (`None` is an explicit OneNote read-only import) and `host` into one state.
+  pub fn resolve(status: Option<&SyncStatus>, host: SyncHost) -> Self {
+    let Some(s) = status else {
+      return Self::ReadOnly;
+    };
+    s.state(host)
+  }
+
+  /// Stable string key shared with web JS and automation.
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::InSync => "in_sync",
+      Self::Waiting => "waiting",
+      Self::OnDevice => "on_device",
+      Self::BrowserOnly => "browser_only",
+      Self::LostEdits => "lost_edits",
+      Self::ReadError => "read_error",
+      Self::Paused => "paused",
+      Self::ReadOnly => "read_only",
+    }
+  }
+
+  /// Whether Ctrl+S / Cmd+S may confirm with a short press of the sync icon.
+  pub const fn allows_save_confirm(self) -> bool {
+    !matches!(self, Self::Paused | Self::ReadOnly | Self::OnDevice)
+  }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SyncStatus {
@@ -26,6 +231,9 @@ pub struct SyncStatus {
   pub conflict_count: u64,
   /// Of `conflict_count` those where nothing was lost: typing that was merged.
   pub merged_count: u64,
+  /// Stable identities of every active lost conflict (unbounded, not capped at 200).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub lost_ids: Vec<ConflictId>,
   pub warnings: Vec<Warning>,
   /// [`Store::writable`]: false while this device's own log cannot be read or the folder's header is not right.
   pub writable: bool,
@@ -134,6 +342,65 @@ impl SyncStatus {
   /// Edits that another device's change replaced or deleted. No problem of the folder, so not in [`Self::problems`].
   pub fn lost_edits(&self) -> u64 {
     self.conflict_count.saturating_sub(self.merged_count)
+  }
+
+  /// Active lost conflicts that are not in `seen`. Falls back to [`Self::lost_edits`] if `lost_ids` was not populated.
+  pub fn unseen_lost_edits(&self, seen: &SeenConflicts) -> u64 {
+    if !self.lost_ids.is_empty() {
+      self.lost_ids.iter().filter(|id| !seen.contains(id)).count() as u64
+    } else {
+      self.lost_edits()
+    }
+  }
+
+  pub fn has_unseen_lost(&self, seen: &SeenConflicts) -> bool {
+    self.unseen_lost_edits(seen) > 0
+  }
+
+  /// Whether any file, asset or device log cannot be safely read or applied.
+  pub fn has_read_error(&self) -> bool {
+    !self.unreadable.is_empty()
+      || self
+        .missing_assets
+        .iter()
+        .any(|a| matches!(a.problem, AssetProblem::Unreadable(_)))
+      || self
+        .devices
+        .iter()
+        .any(|d| !d.broken.is_empty() || !d.skipped.is_empty() || !d.clashes.is_empty())
+  }
+
+  /// Whether any log range, placeholder, torn segment or asset is still waiting to arrive.
+  pub fn is_waiting(&self) -> bool {
+    self
+      .devices
+      .iter()
+      .any(|d| !d.placeholders.is_empty() || !d.torn.is_empty() || !d.missing.is_empty())
+      || self.missing_assets.iter().any(|a| {
+        matches!(
+          a.problem,
+          AssetProblem::Absent | AssetProblem::Placeholder | AssetProblem::Incomplete { .. }
+        )
+      })
+  }
+
+  /// Resolves this store's status together with `host` into one [`SyncState`].
+  pub fn state(&self, host: SyncHost) -> SyncState {
+    if !self.writable || host.no_destination {
+      SyncState::Paused
+    } else if host.on_device {
+      SyncState::OnDevice
+    } else if self.has_read_error() {
+      SyncState::ReadError
+    } else if self.lost_edits() > 0 && !host.lost_seen {
+      SyncState::LostEdits
+    } else if self.is_waiting() {
+      SyncState::Waiting
+    } else if host.browser_only {
+      SyncState::BrowserOnly
+    } else {
+      SyncState::InSync
+    }
   }
 
   /// What is wrong with `oxnote.json`, if that pauses edits.
@@ -348,6 +615,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     devices.sort_by_key(|d| !d.this_device);
 
     let (conflicts, merged_count, conflict_count) = self.conflicts.list();
+    let lost_ids = self.conflicts.lost_ids();
     SyncStatus {
       devices,
       missing_assets: self.missing_assets(),
@@ -363,6 +631,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       conflicts,
       conflict_count,
       merged_count,
+      lost_ids,
       warnings: self.warnings(),
       writable: self.writable(),
     }
@@ -505,6 +774,7 @@ mod tests {
       ],
       conflict_count: 250,
       merged_count: 249,
+      lost_ids: Vec::new(),
       warnings: Vec::new(),
       writable: true,
     };
@@ -529,5 +799,245 @@ mod tests {
       ..status
     };
     assert_eq!(lost.summary(), "in sync (0 devices), 250 conflicts with lost edits");
+  }
+
+  fn clean_status() -> SyncStatus {
+    SyncStatus {
+      devices: vec![DeviceStatus {
+        device: Uuid::from_u128(1),
+        this_device: true,
+        ops: 1,
+        last_seq: Some(1),
+        last_clock: Some(1),
+        last_time_ms: Some(0),
+        missing: Vec::new(),
+        placeholders: Vec::new(),
+        torn: Vec::new(),
+        broken: Vec::new(),
+        skipped: Vec::new(),
+        clashes: Vec::new(),
+      }],
+      missing_assets: Vec::new(),
+      unreadable: Vec::new(),
+      conflicts: Vec::new(),
+      conflict_count: 0,
+      merged_count: 0,
+      lost_ids: Vec::new(),
+      warnings: Vec::new(),
+      writable: true,
+    }
+  }
+
+  #[test]
+  fn sync_state_every_row_and_priority_pairs() {
+    let default_host = SyncHost::default();
+    // 1. ReadOnly wins over every host flag
+    assert_eq!(
+      SyncState::resolve(
+        None,
+        SyncHost {
+          on_device: true,
+          browser_only: true,
+          no_destination: true,
+          lost_seen: false,
+        }
+      ),
+      SyncState::ReadOnly
+    );
+
+    // 8. InSync when clean (even with merged typing conflicts)
+    let mut clean = clean_status();
+    assert_eq!(SyncState::resolve(Some(&clean), default_host), SyncState::InSync);
+    clean.conflict_count = 5;
+    clean.merged_count = 5;
+    assert_eq!(SyncState::resolve(Some(&clean), default_host), SyncState::InSync);
+
+    // 7. BrowserOnly
+    let browser_host = SyncHost {
+      browser_only: true,
+      ..default_host
+    };
+    assert_eq!(SyncState::resolve(Some(&clean), browser_host), SyncState::BrowserOnly);
+
+    // 6. Waiting (each cause: missing, placeholder, torn, absent/placeholder/incomplete asset)
+    for mutate in [
+      (|s: &mut SyncStatus| s.devices[0].missing.push((2, 3))) as fn(&mut SyncStatus),
+      |s| s.devices[0].placeholders.push("log/a/00000001.jsonl".into()),
+      |s| s.devices[0].torn.push("log/a/00000001.jsonl".into()),
+      |s| {
+        s.missing_assets.push(MissingAsset {
+          asset: AssetId::new(),
+          path: "assets/00/aa".into(),
+          problem: AssetProblem::Absent,
+        })
+      },
+      |s| {
+        s.missing_assets.push(MissingAsset {
+          asset: AssetId::new(),
+          path: "assets/00/bb".into(),
+          problem: AssetProblem::Placeholder,
+        })
+      },
+      |s| {
+        s.missing_assets.push(MissingAsset {
+          asset: AssetId::new(),
+          path: "assets/00/cc".into(),
+          problem: AssetProblem::Incomplete { have: 10, want: 20 },
+        })
+      },
+    ] {
+      let mut s = clean_status();
+      mutate(&mut s);
+      assert_eq!(SyncState::resolve(Some(&s), default_host), SyncState::Waiting);
+      // Waiting beats BrowserOnly
+      assert_eq!(SyncState::resolve(Some(&s), browser_host), SyncState::Waiting);
+    }
+
+    // 5. LostEdits beats Waiting and BrowserOnly; clears when lost_seen is true
+    let mut lost_and_waiting = clean_status();
+    lost_and_waiting.devices[0].missing.push((2, 2));
+    lost_and_waiting.conflict_count = 3;
+    lost_and_waiting.merged_count = 2;
+    assert_eq!(
+      SyncState::resolve(Some(&lost_and_waiting), browser_host),
+      SyncState::LostEdits
+    );
+    assert_eq!(
+      SyncState::resolve(
+        Some(&lost_and_waiting),
+        SyncHost {
+          lost_seen: true,
+          ..browser_host
+        }
+      ),
+      SyncState::Waiting
+    );
+
+    // 4. ReadError (each cause: unreadable, unreadable asset, broken, skipped, clashes) beats LostEdits and Waiting
+    for mutate in [
+      (|s: &mut SyncStatus| {
+        s.unreadable.push(Unreadable {
+          path: "log/a/00000001.jsonl".into(),
+          error: "denied".into(),
+        })
+      }) as fn(&mut SyncStatus),
+      |s| {
+        s.missing_assets.push(MissingAsset {
+          asset: AssetId::new(),
+          path: "assets/00/dd".into(),
+          problem: AssetProblem::Unreadable("denied".into()),
+        })
+      },
+      |s| s.devices[0].broken.push(("log/a/00000001.jsonl".into(), 4)),
+      |s| s.devices[0].skipped.push((5, 6)),
+      |s| s.devices[0].clashes.push((1, 2)),
+    ] {
+      let mut s = lost_and_waiting.clone();
+      mutate(&mut s);
+      assert_eq!(SyncState::resolve(Some(&s), browser_host), SyncState::ReadError);
+    }
+
+    // 3. OnDevice beats ReadError and LostEdits
+    let mut read_err = lost_and_waiting.clone();
+    read_err.unreadable.push(Unreadable {
+      path: "log/x".into(),
+      error: "denied".into(),
+    });
+    assert_eq!(
+      SyncState::resolve(
+        Some(&read_err),
+        SyncHost {
+          on_device: true,
+          ..browser_host
+        }
+      ),
+      SyncState::OnDevice
+    );
+
+    // 2. Paused (!writable or no_destination) beats OnDevice and ReadError
+    assert_eq!(
+      SyncState::resolve(
+        Some(&read_err),
+        SyncHost {
+          on_device: true,
+          no_destination: true,
+          ..browser_host
+        }
+      ),
+      SyncState::Paused
+    );
+    let mut paused = read_err;
+    paused.writable = false;
+    assert_eq!(
+      SyncState::resolve(
+        Some(&paused),
+        SyncHost {
+          on_device: true,
+          ..browser_host
+        }
+      ),
+      SyncState::Paused
+    );
+
+    // Save confirm rule
+    assert!(!SyncState::Paused.allows_save_confirm());
+    assert!(!SyncState::ReadOnly.allows_save_confirm());
+    assert!(!SyncState::OnDevice.allows_save_confirm());
+    for s in [
+      SyncState::InSync,
+      SyncState::Waiting,
+      SyncState::BrowserOnly,
+      SyncState::LostEdits,
+      SyncState::ReadError,
+    ] {
+      assert!(s.allows_save_confirm(), "{s:?}");
+    }
+  }
+
+  #[test]
+  fn seen_conflicts_track_identity_not_count() {
+    let key = |d: u128, seq: u64| OrderKey {
+      clock: seq,
+      device: Uuid::from_u128(d),
+      seq,
+    };
+    let id_a = ConflictId::of(
+      ConflictKind::Overwritten,
+      Uuid::from_u128(10),
+      Some("title"),
+      key(1, 2),
+      key(2, 1),
+    );
+    let id_b = ConflictId::of(
+      ConflictKind::Overwritten,
+      Uuid::from_u128(11),
+      Some("title"),
+      key(1, 3),
+      key(2, 2),
+    );
+    assert_ne!(id_a, id_b);
+    assert_eq!(id_a.to_hex().parse::<ConflictId>().unwrap(), id_a);
+
+    let mut status = clean_status();
+    status.conflict_count = 1;
+    status.lost_ids = vec![id_a];
+    let mut seen = SeenConflicts::default();
+    assert!(status.has_unseen_lost(&seen));
+    assert!(seen.mark_seen(&status));
+    assert!(!seen.mark_seen(&status));
+    assert!(!status.has_unseen_lost(&seen));
+
+    // Round-trip through JSON
+    let seen = SeenConflicts::parse_json(&seen.to_json());
+    assert!(!status.has_unseen_lost(&seen));
+
+    // Same count (1), different conflict identity: unseen again
+    status.lost_ids = vec![id_b];
+    assert!(status.has_unseen_lost(&seen));
+
+    // Seen {A, B}, then A withdrawn leaving {B}: stays seen
+    let mut seen = seen;
+    seen.mark_seen(&status);
+    assert!(!status.has_unseen_lost(&seen));
   }
 }

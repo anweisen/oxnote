@@ -185,6 +185,7 @@ fn sync() {
     conflicts: vec![],
     conflict_count: 0,
     merged_count: 0,
+    lost_ids: vec![],
     warnings: vec![],
     writable: true,
   };

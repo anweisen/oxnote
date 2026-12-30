@@ -11,6 +11,7 @@ use oxnote_core::NotebookId;
 use uuid::Uuid;
 
 use crate::installation::{Installation, Lock, OwnLog};
+use crate::status::SeenConflicts;
 
 fn var(name: &str) -> Option<PathBuf> {
   std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -32,6 +33,41 @@ pub fn device_id_file() -> Option<PathBuf> {
 /// The preferences of this installation, beside the device id.
 pub fn settings_file() -> Option<PathBuf> {
   Some(device_id_file()?.with_file_name("settings.json"))
+}
+
+/// Lost conflicts marked as seen for `notebook` on this device, beside the device id.
+pub fn seen_conflicts_file(notebook: NotebookId) -> Option<PathBuf> {
+  Some(
+    device_id_file()?
+      .with_file_name("seen-conflicts")
+      .join(format!("{}.json", notebook.0)),
+  )
+}
+
+pub fn load_seen_conflicts_at(path: &Path) -> SeenConflicts {
+  std::fs::read_to_string(path)
+    .map(|s| SeenConflicts::parse_json(&s))
+    .unwrap_or_default()
+}
+
+pub fn save_seen_conflicts_at(path: &Path, seen: &SeenConflicts) -> io::Result<()> {
+  if let Some(dir) = path.parent() {
+    std::fs::create_dir_all(dir)?;
+  }
+  replace_file(path, seen.to_json().as_bytes())
+}
+
+pub fn load_seen_conflicts(notebook: NotebookId) -> SeenConflicts {
+  seen_conflicts_file(notebook)
+    .map(|p| load_seen_conflicts_at(&p))
+    .unwrap_or_default()
+}
+
+pub fn save_seen_conflicts(notebook: NotebookId, seen: &SeenConflicts) -> io::Result<()> {
+  let Some(path) = seen_conflicts_file(notebook) else {
+    return Ok(());
+  };
+  save_seen_conflicts_at(&path, seen)
 }
 
 /// `oxnote/snapshots/<notebook>` under the platform cache directory, where `<device>.json` snapshots live. `None`
@@ -493,5 +529,31 @@ mod tests {
       assert_ne!(Some(ids[0]), old);
       old = Some(ids[0]);
     }
+  }
+
+  #[test]
+  fn seen_conflicts_round_trip_on_disk() {
+    use crate::{ConflictId, ConflictKind, OrderKey};
+    let dir = Profile::new();
+    let path = dir.0.join("seen-conflicts").join("nb.json");
+    assert!(load_seen_conflicts_at(&path).is_empty());
+    let key = |d: u128, seq: u64| OrderKey {
+      clock: seq,
+      device: Uuid::from_u128(d),
+      seq,
+    };
+    let mut seen = SeenConflicts::default();
+    let id = ConflictId::of(
+      ConflictKind::Overwritten,
+      Uuid::from_u128(42),
+      Some("title"),
+      key(1, 2),
+      key(2, 1),
+    );
+    seen.insert(id);
+    save_seen_conflicts_at(&path, &seen).unwrap();
+    let loaded = load_seen_conflicts_at(&path);
+    assert_eq!(loaded, seen);
+    assert!(loaded.contains(&id));
   }
 }

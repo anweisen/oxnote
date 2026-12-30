@@ -126,6 +126,42 @@ sync-earlier = { $n ->
     [one] und 1 früherer Konflikt
    *[other] und { $n } frühere Konflikte
   }
+sync-state-ok = Alles aktuell
+sync-means-ok = Deine Änderungen sind gespeichert, und alles, was von deinen anderen Geräten angekommen ist, steht in diesem Notizbuch.
+sync-todo-ok = Nichts zu tun.
+sync-state-wait = Wartet auf Dateien
+sync-means-wait = Auf einem anderen Gerät wurde etwas geändert, aber einige Dateien sind hier noch nicht angekommen. Sie erscheinen von selbst.
+sync-todo-wait = Falls es lange dauert: Läuft OneDrive, Syncthing oder was sonst deinen Ordner synchronisiert?
+sync-state-local = Auf diesem Gerät gespeichert, noch nicht im Ordner
+sync-means-local = Der Ordner des Notizbuchs ist gerade nicht erreichbar. Deine Änderungen sind auf diesem Gerät sicher.
+sync-todo-local = oxnote versucht es weiter und schreibt sie, sobald der Ordner wieder da ist.
+sync-state-browser = Nur in diesem Browser
+sync-means-browser = Dieses Notizbuch liegt nur in diesem Browser. Wer die Browserdaten löscht, löscht es mit.
+sync-todo-browser = Lege es in einem Ordner ab oder exportiere eine Kopie.
+sync-state-lost = Eine Änderung wurde ersetzt
+sync-means-lost = Dasselbe wurde auf zwei Geräten geändert. Die spätere Änderung gilt, die andere steht nicht im Notizbuch.
+sync-todo-lost = Sieh nach, was ersetzt wurde, und markiere es als gesehen.
+sync-state-error = Einige Dateien sind nicht lesbar
+sync-means-error = Ein Teil des Notizbuchs ist beschädigt oder stammt aus einer neueren Version von oxnote. Hier kann also etwas fehlen.
+sync-todo-error = Die Details nennen die Dateien.
+sync-state-pause = Bearbeiten ist angehalten
+sync-means-pause = oxnote kann Änderungen an diesem Notizbuch gerade nicht sicher speichern und nimmt deshalb keine an.
+sync-todo-pause = Die Details sagen, woran es liegt. Danach geht es von selbst weiter.
+sync-state-read = Nur ansehen
+sync-means-read = Dieses Notizbuch kommt direkt aus OneNote. Du kannst es hier lesen, aber nicht ändern.
+sync-show-details = Details anzeigen
+sync-keep-in-folder = In einem Ordner ablegen…
+sync-export-copy = Kopie exportieren…
+sync-mark-seen = Als gesehen markieren
+sync-retry-now = Jetzt noch einmal versuchen
+sync-saved-confirm = Alles ist gespeichert
+touch-finger-draws = Finger zeichnet
+touch-finger-moves = Finger bewegt die Seite
+touch-auto-draws = Finger zeichnet (Auto)
+touch-auto-moves = Finger bewegt die Seite (Auto)
+touch-auto-why = Zeichnet, bis du einen Stift benutzt
+touch-menu-say = Was ein Finger auf der Seite macht. Zwei Finger bewegen und zoomen immer.
+open-in-settings = In den Einstellungen öffnen…
 
 settings = Einstellungen
 language = Sprache

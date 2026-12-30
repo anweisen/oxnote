@@ -42,7 +42,8 @@ pub use op::{Envelope, MAX_MISSING, Missing, More, MovedStrokes, Op, OrderKey, P
 pub use segment::{ParsedSegment, parse_segment};
 pub use state::{BlockState, MetaState, PageData, PageState};
 pub use status::{
-  AssetProblem, Conflict, ConflictKind, DeviceStatus, Level, MissingAsset, StatusLine, SyncStatus, Unreadable,
+  AssetProblem, Conflict, ConflictId, ConflictKind, DeviceStatus, Level, MissingAsset, SeenConflicts, StatusLine,
+  SyncHost, SyncState, SyncStatus, Unreadable,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FsStorage;

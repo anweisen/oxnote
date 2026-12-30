@@ -2,11 +2,14 @@
 
 use std::borrow::Cow;
 
+use oxnote_editor::menus::SyncAction;
 use oxnote_editor::shortcuts::{Action, Cap, Combo, Group, Key};
-use oxnote_editor::{Dropped, EditorError, Response, Tool, settings::InkColor};
+use oxnote_editor::{Dropped, EditorError, Response, Tool, TouchMode, settings::InkColor};
 use oxnote_import_one::ImportError;
 use oxnote_pdf::PdfError;
-use oxnote_store::{AssetProblem, ConflictKind, FOLDER_FORMAT, KeyError, Level, StatusLine, StoreError, SyncStatus};
+use oxnote_store::{
+  AssetProblem, ConflictKind, FOLDER_FORMAT, KeyError, Level, StatusLine, StoreError, SyncState, SyncStatus,
+};
 use uuid::Uuid;
 
 use crate::{Lang, msg};
@@ -463,6 +466,96 @@ pub fn sync_lines(lang: Lang, s: &SyncStatus, header_error: Option<&StoreError>)
     info(msg::sync_earlier(lang, earlier));
   }
   out
+}
+
+pub fn sync_state_name(lang: Lang, state: SyncState) -> &'static str {
+  match state {
+    SyncState::InSync => msg::sync_state_ok(lang),
+    SyncState::Waiting => msg::sync_state_wait(lang),
+    SyncState::OnDevice => msg::sync_state_local(lang),
+    SyncState::BrowserOnly => msg::sync_state_browser(lang),
+    SyncState::LostEdits => msg::sync_state_lost(lang),
+    SyncState::ReadError => msg::sync_state_error(lang),
+    SyncState::Paused => msg::sync_state_pause(lang),
+    SyncState::ReadOnly => msg::sync_state_read(lang),
+  }
+}
+
+pub fn sync_state_means(lang: Lang, state: SyncState) -> &'static str {
+  match state {
+    SyncState::InSync => msg::sync_means_ok(lang),
+    SyncState::Waiting => msg::sync_means_wait(lang),
+    SyncState::OnDevice => msg::sync_means_local(lang),
+    SyncState::BrowserOnly => msg::sync_means_browser(lang),
+    SyncState::LostEdits => msg::sync_means_lost(lang),
+    SyncState::ReadError => msg::sync_means_error(lang),
+    SyncState::Paused => msg::sync_means_pause(lang),
+    SyncState::ReadOnly => msg::sync_means_read(lang),
+  }
+}
+
+pub fn sync_state_todo(lang: Lang, state: SyncState) -> Option<&'static str> {
+  match state {
+    SyncState::InSync => Some(msg::sync_todo_ok(lang)),
+    SyncState::Waiting => Some(msg::sync_todo_wait(lang)),
+    SyncState::OnDevice => Some(msg::sync_todo_local(lang)),
+    SyncState::BrowserOnly => Some(msg::sync_todo_browser(lang)),
+    SyncState::LostEdits => Some(msg::sync_todo_lost(lang)),
+    SyncState::ReadError => Some(msg::sync_todo_error(lang)),
+    SyncState::Paused => Some(msg::sync_todo_pause(lang)),
+    SyncState::ReadOnly => None,
+  }
+}
+
+/// Tooltip and accessible name of the sync button: what it is and its state.
+pub fn sync_tooltip(lang: Lang, state: SyncState) -> String {
+  msg::sync_label(lang, sync_state_name(lang, state))
+}
+
+pub fn sync_action(lang: Lang, action: SyncAction) -> &'static str {
+  match action {
+    SyncAction::MarkSeen => msg::sync_mark_seen(lang),
+    SyncAction::Retry => msg::sync_retry_now(lang),
+    SyncAction::KeepInFolder => msg::sync_keep_in_folder(lang),
+    SyncAction::ExportCopy => msg::sync_export_copy(lang),
+    SyncAction::ShowDetails => msg::sync_show_details(lang),
+  }
+}
+
+pub fn sync_saved_confirm(lang: Lang) -> &'static str {
+  msg::sync_saved_confirm(lang)
+}
+
+pub fn touch_tooltip(lang: Lang, draws: bool, auto: bool) -> &'static str {
+  match (draws, auto) {
+    (true, false) => msg::touch_finger_draws(lang),
+    (false, false) => msg::touch_finger_moves(lang),
+    (true, true) => msg::touch_auto_draws(lang),
+    (false, true) => msg::touch_auto_moves(lang),
+  }
+}
+
+pub fn touch_mode_label(lang: Lang, mode: TouchMode) -> &'static str {
+  match mode {
+    TouchMode::Auto => msg::automatic(lang),
+    TouchMode::Draw => msg::touch_finger_draws(lang),
+    TouchMode::Pan => msg::touch_finger_moves(lang),
+  }
+}
+
+pub fn touch_mode_why(lang: Lang, mode: TouchMode) -> Option<&'static str> {
+  match mode {
+    TouchMode::Auto => Some(msg::touch_auto_why(lang)),
+    TouchMode::Draw | TouchMode::Pan => None,
+  }
+}
+
+pub fn touch_menu_say(lang: Lang) -> &'static str {
+  msg::touch_menu_say(lang)
+}
+
+pub fn open_in_settings(lang: Lang) -> &'static str {
+  msg::open_in_settings(lang)
 }
 
 #[cfg(test)]

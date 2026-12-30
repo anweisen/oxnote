@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::op::{Frontier, Op, OrderKey, Patch, Stamp};
 use crate::state::{MetaState, State};
-use crate::status::{Conflict, ConflictKind};
+use crate::status::{Conflict, ConflictId, ConflictKind};
 use crate::text::{TextId, TextRef};
 
 /// Conflicts kept for the status; older ones are only counted.
@@ -179,7 +179,7 @@ impl Writers {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Field {
   Name,
@@ -710,6 +710,8 @@ pub(crate) struct ConflictTracker {
   /// All of these, also those no longer kept, and how many of them are merged texts.
   count: u64,
   merged: u64,
+  /// Stable identity of every active `Overwritten` conflict, unbounded (not capped at [`KEPT`]).
+  overwritten: BTreeMap<(Uuid, Field, Uuid, Uuid), ConflictId>,
   lost: AllLost,
   /// The list for the status: `conflicts` and `lost`, newest first, at most [`KEPT`].
   list: VecDeque<Conflict>,
@@ -763,6 +765,8 @@ struct SavedTracker<'a> {
   dropped: Option<ShortKey>,
   count: u64,
   merged: u64,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  overwritten: Vec<(Uuid, Field, Uuid, Uuid, ConflictId)>,
 }
 
 impl Serialize for ConflictTracker {
@@ -785,6 +789,11 @@ impl Serialize for ConflictTracker {
       dropped: self.dropped.map(ShortKey::from),
       count: self.count,
       merged: self.merged,
+      overwritten: self
+        .overwritten
+        .iter()
+        .map(|(&(item, field, a, b), &id)| (item, field, a, b, id))
+        .collect(),
       ..SavedTracker::default()
     };
     for part in self.writes.parts() {
@@ -878,6 +887,11 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       dropped: saved.dropped.map(OrderKey::from),
       count: saved.count,
       merged: saved.merged,
+      overwritten: saved
+        .overwritten
+        .into_iter()
+        .map(|(item, field, a, b, id)| ((item, field, a, b), id))
+        .collect(),
       rebuild: true,
       ..Self::default()
     };
@@ -1112,6 +1126,7 @@ impl ConflictTracker {
       dropped: self.dropped,
       count: self.count,
       merged: self.merged,
+      overwritten: self.overwritten.clone(),
       lost: AllLost {
         all: self.lost.finals().copied().collect(),
         ..AllLost::default()
@@ -1126,6 +1141,25 @@ impl ConflictTracker {
     let all = self.count + self.lost.listed.len() as u64;
     let (newer, older) = self.list.as_slices();
     ([newer, older].concat(), self.merged, all)
+  }
+
+  /// Stable identities of every active lost conflict (Overwritten, DeleteWon, TextReplaced), unbounded.
+  pub(crate) fn lost_ids(&self) -> Vec<ConflictId> {
+    let mut ids: Vec<ConflictId> = self
+      .overwritten
+      .values()
+      .copied()
+      .chain(
+        self
+          .lost
+          .listed
+          .values()
+          .map(|l| ConflictId::of_conflict(&l.conflict())),
+      )
+      .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
   }
 
   /// Brings the list up to date, after each batch of operations: reading it is on the way of input.
@@ -1527,6 +1561,10 @@ impl ConflictTracker {
       self.conflicts.remove(i);
       self.stale = true;
     }
+    if let Some(field) = o.field {
+      let (a, b) = (o.winner.device, o.loser.device);
+      self.overwritten.remove(&(id.0, field, a.min(b), a.max(b)));
+    }
     self.count = self.count.saturating_sub(1);
     self.merged = self.merged.saturating_sub(u64::from(o.field.is_none()));
   }
@@ -1761,6 +1799,14 @@ impl ConflictTracker {
       winner,
       loser,
     };
+    if kind == ConflictKind::Overwritten
+      && let Some(f) = field
+    {
+      let (a, b) = (winner.device, loser.device);
+      self
+        .overwritten
+        .insert((item, f, a.min(b), a.max(b)), ConflictId::of_conflict(&conflict));
+    }
     // repeats of one conflict between the same two devices (typing back and forth) are one entry, the newest
     let pair = |c: &Conflict| {
       let (x, y) = (c.winner.device, c.loser.device);
@@ -2553,6 +2599,12 @@ mod tests {
             listed.map(|l| (l.group, l.winner, l.loser)).collect()
           };
           assert_eq!(lost(&kept), lost(other), "{name}, {what}");
+          assert_eq!(kept.lost_ids(), other.lost_ids(), "lost_ids {name}, {what}");
+          assert_eq!(
+            kept.lost_ids().len() as u64,
+            kept.count.saturating_sub(kept.merged) + kept.lost.listed.len() as u64,
+            "lost_ids count {name}, {what}"
+          );
         }
         if restart {
           *t = saved;

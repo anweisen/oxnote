@@ -1,3 +1,4 @@
+Browserdaten
 Cloud
 Entf
 ID
@@ -6,11 +7,13 @@ Megapixel
 Notizbuchnavigation
 Notizbuchordner
 Noto
+OneDrive
 OneNote
 Pink
 Radierer
 Sans
 Strg
+Syncthing
 Tab
 Textmarker
 Touch
