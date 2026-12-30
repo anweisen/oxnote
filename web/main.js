@@ -629,7 +629,7 @@ function seenEntries(key) {
     const v = localStorage.getItem(k);
     if (v !== null) chunks.push(v);
   }
-  return { base, chunks, extras };
+  return { chunks, extras };
 }
 
 function compactSeen(key, json, extras) {
@@ -648,8 +648,9 @@ function loadSeenConflicts(compact = true) {
     const { chunks, extras } = seenEntries(key);
     const json = viewer.join_conflicts(JSON.stringify(chunks));
     viewer.set_seen_conflicts(json);
-    if (compact && extras.length) {
-      const fold = async () => {
+    // Folding deletes entries, so only under the lock: without it another tab's new entry could be lost.
+    if (compact && extras.length && navigator.locks) {
+      const fold = () => {
         if (nb !== viewer?.notebook_id()) return;
         const now = seenEntries(key);
         if (!now.extras.length) return;
@@ -657,8 +658,7 @@ function loadSeenConflicts(compact = true) {
         compactSeen(key, merged, now.extras);
         viewer.set_seen_conflicts(merged);
       };
-      // Compaction is optional. A full store leaves the successfully read union in memory.
-      (navigator.locks ? navigator.locks.request(key, fold) : fold()).catch(() => {});
+      navigator.locks.request(key, fold).catch(() => {});
     }
   } catch {
     viewer?.set_seen_conflicts(emptySeen);
@@ -677,17 +677,10 @@ async function markConflictsSeen(nb, ids) {
   const key = seenKey(nb);
   const write = () => {
     if (nb !== viewer?.notebook_id()) return;
-    const { base, chunks, extras } = seenEntries(key);
+    const { chunks, extras } = seenEntries(key);
     const json = viewer.mark_conflicts_seen(JSON.stringify(chunks), ids);
-    if (navigator.locks) {
-      compactSeen(key, json, extras);
-    } else if (extras.length || (base !== null && base !== viewer.join_conflicts(JSON.stringify([base])))) {
-      compactSeen(key, json, extras);
-    } else if (base !== null && viewer.join_conflicts(JSON.stringify([base, ids])) !== json) {
-      compactSeen(key, json, extras);
-    } else {
-      localStorage.setItem(key + "/" + crypto.randomUUID(), ids);
-    }
+    if (navigator.locks) compactSeen(key, json, extras);
+    else localStorage.setItem(key + "/" + crypto.randomUUID(), ids);
     viewer.set_seen_conflicts(json);
     updateSync(true);
   };

@@ -146,7 +146,7 @@ the button, and its width never changes, so the canvas below never moves.
   `ConflictTracker` (`OnceLock<Arc<Vec<ConflictId>>>`) and `SeenConflicts` until conflicts change, with compact status
   reads when the sync panel is closed. "Mark as seen" is bound to the conflicts actually presented when the card or
   panel opened, merges per notebook under a lock (`seen-conflicts/<notebook>.json` with `.lock` on desktop;
-  `oxnote-seen-conflicts/<notebook>` under Web Locks on web, or separate append keys compacted on the next open or mark
+  `oxnote-seen-conflicts/<notebook>` under Web Locks on web, or separate append keys that are never compacted there
   without Web Locks), treats corrupt values as empty and replaces them on mark while still surfacing I/O and quota
   failures, drops unreported IDs on mark only when nothing is missing or unreadable, and lifts back to `LostEdits`
   whenever a new unseen conflict arrives.

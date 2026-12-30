@@ -2062,26 +2062,44 @@ const cases = {
     }
   },
 
-  async "sync keeps readable acknowledgements when compaction without Web Locks fails"(page, tools) {
+  async "sync acknowledgements without Web Locks only add entries, so no tab can lose one of another"(page, tools) {
     await long(page, tools);
-    await page.evaluate(() => {
+    const stored = () => page.evaluate(() => Object.fromEntries(Object.entries(localStorage)
+      .filter(([k]) => k.startsWith("oxnote-seen-conflicts/"))));
+    const before = await page.evaluate(() => {
       Object.defineProperty(navigator, "locks", { value: undefined });
       const v = window.oxnote.viewer();
       const key = "oxnote-seen-conflicts/" + v.notebook_id();
-      localStorage.setItem(key + "/good", JSON.stringify({ ids: ["a".repeat(32)] }));
+      const seen = (hex) => JSON.stringify({ ids: [hex.repeat(32)] });
+      const entries = { [key]: seen("a"), [key + "/other"]: seen("b") };
+      for (const [k, value] of Object.entries(entries)) localStorage.setItem(k, value);
       const set = v.set_seen_conflicts.bind(v);
       v.set_seen_conflicts = (json) => {
         window.loadedSeen = JSON.parse(json).ids;
         set(json);
       };
-      const store = Storage.prototype.setItem;
-      Storage.prototype.setItem = function(k, value) {
-        if (k === key) throw new DOMException("quota reached", "QuotaExceededError");
-        store.call(this, k, value);
-      };
+      return entries;
     });
     await long(page, tools);
-    assert.deepEqual(await page.evaluate(() => window.loadedSeen), ["a".repeat(32)]);
+    assert.deepEqual(await page.evaluate(() => window.loadedSeen), ["a".repeat(32), "b".repeat(32)]);
+    assert.deepEqual(await stored(), before, "opening leaves every entry");
+    await page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const original = v.sync_status.bind(v);
+      v.presented_conflicts = () => JSON.stringify({ ids: ["c".repeat(32)] });
+      v.sync_status = (...args) => JSON.stringify({
+        ...JSON.parse(original(...args)), state: "lost_edits", can_mark_seen: true,
+        actions: [{ id: "mark_seen", icon: "check", label: "Mark as seen" }],
+      });
+    });
+    await page.click("#sync-button");
+    await page.click("#menu button");
+    await page.waitForFunction(() => Object.keys(localStorage)
+      .filter((k) => k.startsWith("oxnote-seen-conflicts/")).length === 3);
+    const after = await stored();
+    for (const [k, value] of Object.entries(before)) assert.equal(after[k], value, "marking leaves every entry");
+    const added = Object.keys(after).find((k) => !(k in before));
+    assert.deepEqual(JSON.parse(after[added]).ids, ["c".repeat(32)]);
   },
 
   async "sync acknowledgement reports a storage failure, recovers from bad keys and folds separate keys"(page, tools) {
