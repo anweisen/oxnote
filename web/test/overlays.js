@@ -2062,6 +2062,28 @@ const cases = {
     }
   },
 
+  async "sync keeps readable acknowledgements when compaction without Web Locks fails"(page, tools) {
+    await long(page, tools);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "locks", { value: undefined });
+      const v = window.oxnote.viewer();
+      const key = "oxnote-seen-conflicts/" + v.notebook_id();
+      localStorage.setItem(key + "/good", JSON.stringify({ ids: ["a".repeat(32)] }));
+      const set = v.set_seen_conflicts.bind(v);
+      v.set_seen_conflicts = (json) => {
+        window.loadedSeen = JSON.parse(json).ids;
+        set(json);
+      };
+      const store = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(k, value) {
+        if (k === key) throw new DOMException("quota reached", "QuotaExceededError");
+        store.call(this, k, value);
+      };
+    });
+    await long(page, tools);
+    assert.deepEqual(await page.evaluate(() => window.loadedSeen), ["a".repeat(32)]);
+  },
+
   async "sync acknowledgement reports a storage failure, recovers from bad keys and folds separate keys"(page, tools) {
     await long(page, tools);
     const key = await page.evaluate(() => {

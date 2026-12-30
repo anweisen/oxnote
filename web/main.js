@@ -649,7 +649,7 @@ function loadSeenConflicts(compact = true) {
     const json = viewer.join_conflicts(JSON.stringify(chunks));
     viewer.set_seen_conflicts(json);
     if (compact && extras.length) {
-      const fold = () => {
+      const fold = async () => {
         if (nb !== viewer?.notebook_id()) return;
         const now = seenEntries(key);
         if (!now.extras.length) return;
@@ -657,8 +657,8 @@ function loadSeenConflicts(compact = true) {
         compactSeen(key, merged, now.extras);
         viewer.set_seen_conflicts(merged);
       };
-      if (navigator.locks) navigator.locks.request(key, fold).catch(() => {});
-      else fold();
+      // Compaction is optional. A full store leaves the successfully read union in memory.
+      (navigator.locks ? navigator.locks.request(key, fold) : fold()).catch(() => {});
     }
   } catch {
     viewer?.set_seen_conflicts(emptySeen);
