@@ -617,3 +617,40 @@ change.
 Verify: one table of key and pen sequences against the shared rule and through both hosts; tap, hold and use, hold without
 use, release during a stroke, two keys at once, lost focus, typing in every text field. Pen input and drawing are not
 slower.
+
+### M18-15 An eraser that takes only what is inside its circle
+
+Status: open (user 2026-12-30). Needs a spec, with a prototype the user tries with the pen, before it is built.
+
+Today the eraser removes whole strokes (`Gesture::Erase`, fixed radius of 4 pt). The user likes that and wants it to stay
+the default. New: settings for the eraser like those of the pens, with a second kind that removes only the ink inside a
+circle of adjustable size. OneNote (three sizes of a point eraser and a stroke eraser) and Goodnotes (precision, standard
+and stroke eraser, a filter by kind of ink, back to the last tool on lift) are the reference; the aim is to be better.
+
+What users of other apps complain about, so what must be right here:
+- Only a few fixed sizes, the smallest too big for details. Here: any size, with a few quick ones.
+- More disappears than the circle shows. Here: the circle is the truth, at every zoom, also for thick and pressed ink.
+- The app forgets the kind that was chosen. Here: kind and size are kept on the device like the pens' settings.
+
+Expected:
+- Settings in the same place, look and words as the pens': kind (whole strokes, or only inside the circle) and size. The
+  circle at the pointer shows the real size while hovering and erasing, and while the size is changed.
+- The pen's eraser end, its side button, the key E tapped or held (M18-14) and the tool in the bar all use these settings.
+- Cut ends look clean: round, with the width and pressure the stroke had there, no jump in what remains, no crumbs
+  nobody can see or hit. Highlighter, pencil and curved ink (M18-8) as well.
+- One drag is one undo step, and it brings back the same strokes. Cancelling as today.
+- One rule in the shared crates; every platform only shows it.
+- Not slower than the whole-stroke eraser is now, on small and large pages; nothing stalls on a dense page.
+
+To decide in the spec, with measurements where they help:
+- Storage: a cut stroke becomes several. Two devices that cut or move the same stroke while apart must merge without
+  doubled or returning ink, and long erasing must not blow up the log. New strokes for the parts or stored cut ranges on
+  the old stroke; both change the format.
+- Size in points on the page or on the screen (how it feels at 50 and 400 %), and whether pressure changes it.
+- Shapes from M18-1, highlighter marks on typed text (M18-11), locked or read-only content: cut or whole.
+- Extras, each only if it stays simple: erase only the highlighter, back to the last tool on lift, a quick way between
+  the two kinds.
+- Export and a later way back to OneNote see only ordinary strokes.
+
+Verify: contract cases for desktop and web, merge tests with two devices, golden pictures of cut ends at several zooms,
+the bench matrix for erasing, and the user with the S Pen on Windows and a finger or pen on the web.
