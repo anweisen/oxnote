@@ -603,15 +603,9 @@ function markConflictsSeen() {
 }
 
 function retrySyncNow() {
-  const notebook = opens;
-  if (folder) {
-    saving = saving
-      .then(() => notebook === opens && followFolder(notebook))
-      .then(() => notebook === opens && save(true))
-      .catch(() => {});
-  } else {
-    updateSync(true);
-  }
+  // A paused save already follows the folder. Queuing save from inside saving makes it await itself.
+  if (folder) return save(true);
+  updateSync(true);
 }
 
 // the open side panel follows edits and arriving assets with the frame that shows them, but not while a stroke is drawn

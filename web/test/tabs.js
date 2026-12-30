@@ -1744,10 +1744,17 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(await page.isDisabled("#new-page"), "edits pause until the notebook can be identified");
       check((await opsInFolder(page)) === start, "no edits reach a folder without its header");
       check(!(await closes(page)), "the browser asks before it closes the tab meanwhile");
-      await page.evaluate((text) => window.__put("one/oxnote.json", text), header);
-      await page.waitForFunction(() => !window.oxnote.viewer().paused());
-      await saves(page);
+      await page.click("#sync-button");
+      await page.getByRole("menuitem", { name: "Try again now" }).waitFor();
+      await page.evaluate(async (text) => {
+        await window.__put("one/oxnote.json", text);
+        document.querySelector("#menu button").click();
+      }, header);
+      await page.waitForFunction(() => !window.oxnote.viewer().unsaved(), null, { timeout: 5000 });
       check((await opsInFolder(page)) === start + drawn, "the waiting stroke is saved once after the header returns");
+      const next = await stroke(page, 0.6);
+      await save(page);
+      check((await opsInFolder(page)) === start + drawn + next, "retry leaves the save queue usable");
     });
 
   // a stroke that ended in a pause waits for its page, and that page stays the open one until it is stored
