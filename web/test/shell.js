@@ -454,6 +454,15 @@ const cases = {
     }));
     assert.deepEqual(settled, { svgs: 2, anims: 0, state: "waiting" }, "interrupted transition settles cleanly");
 
+    // Instant morph onto a state sharing a still-animating frame cancels that frame's animation too
+    const sharedCancel = await page.evaluate(() => {
+      window.oxnote.previewSyncState("paused", false);
+      window.oxnote.previewSyncState("in_sync", true);
+      window.oxnote.previewSyncState("waiting", false);
+      return document.getElementById("sync-glyph").getAnimations({ subtree: true }).length;
+    });
+    assert.equal(sharedCancel, 0, "quick morph cancels running animations on kept shared layers");
+
     // Reduced motion skips animation immediately
     await page.emulateMedia({ reducedMotion: "reduce" });
     const reducedAnims = await page.evaluate(() => {
@@ -543,6 +552,29 @@ const cases = {
     assert.equal(after.on, false);
     assert.equal(after.hint, "Finger moves the page");
     assert.equal(after.sameFingerNode, true, "finger layer stays still while sign blends");
+    // Reversing touch before the 36 ms incoming delay continues from the visible outgoing sign without dipping to 0
+    await page.waitForFunction(
+      () => document.getElementById("touch-glyph").getAnimations({ subtree: true }).length === 0,
+      null,
+      { timeout: 2000 },
+    );
+    const reversedOpacity = await page.evaluate(() => {
+      const b = document.getElementById("touch");
+      const glyph = document.getElementById("touch-glyph");
+      b.click(); // pan -> draw
+      const leaving = [...glyph.children].find((s) => !s.dataset.d);
+      for (const a of glyph.getAnimations({ subtree: true })) {
+        a.pause();
+        a.currentTime = 18;
+      }
+      const before = Number(getComputedStyle(leaving).opacity);
+      b.click(); // reverse back to pan before 36 ms delay
+      const revived = [...glyph.children].find((s) => s === leaving);
+      return { before, after: revived ? Number(getComputedStyle(revived).opacity) : 0, revived: !!revived };
+    });
+    assert.equal(reversedOpacity.revived, true, "reversal revives the visible outgoing sign");
+    assert.ok(reversedOpacity.after >= reversedOpacity.before - 0.05 && reversedOpacity.after > 0.5,
+      `reversed sign kept visible opacity: ${JSON.stringify(reversedOpacity)}`);
   },
 
   async "a notebook opened while the drawer is closed starts at its top"(page) {

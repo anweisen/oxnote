@@ -135,8 +135,24 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
   box.style.color = tone ? `var(--${tone})` : "";
   const wanted = [frame, sign].filter(Boolean);
   const live = [...box.children];
+  const snap = (s) => {
+    const cs = getComputedStyle(s);
+    return {
+      opacity: cs.opacity,
+      transform: cs.transform === "none" ? "scale(1)" : cs.transform,
+      filter: cs.filter === "none" ? "blur(0)" : cs.filter,
+    };
+  };
   for (const s of live) {
-    if (wanted.includes(s.dataset.d)) continue;
+    if (wanted.includes(s.dataset.d)) {
+      if (quick) {
+        for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
+        for (const path of s.children) {
+          path.style.opacity = path.style.strokeDasharray = path.style.strokeDashoffset = "";
+        }
+      }
+      continue;
+    }
     if (!s.dataset.d) {
       if (quick) {
         for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
@@ -144,12 +160,7 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
       }
       continue;
     }
-    const cs = quick ? null : getComputedStyle(s);
-    const now = cs && {
-      opacity: cs.opacity,
-      transform: cs.transform === "none" ? "scale(1)" : cs.transform,
-      filter: cs.filter === "none" ? "blur(0)" : cs.filter,
-    };
+    const now = quick ? null : snap(s);
     if (!quick) {
       for (const path of s.children) {
         const { opacity, strokeDasharray, strokeDashoffset } = getComputedStyle(path);
@@ -172,11 +183,26 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
       ]
       : [now, GONE];
     const duration = turns ? Math.round(time * (MOTION.turnEndMs / MOTION.stateChangeMs)) : Math.round(time * MOTION.frameOutFrac);
-    s.animate(frames, { duration, easing: "ease-in-out", fill: "forwards" }).onfinish = () => s.remove();
+    s.dataset.was = s.dataset.d;
     s.dataset.d = "";
+    s.animate(frames, { duration, easing: "ease-in-out", fill: "forwards" }).onfinish = () => {
+      if (!s.dataset.d) s.remove();
+    };
   }
   for (const d of wanted) {
     if (live.some((s) => s.dataset.d === d)) continue;
+    const reviving = !quick && !isStateChange && live.find((s) => !s.dataset.d && s.dataset.was === d);
+    if (reviving) {
+      const now = snap(reviving);
+      reviving.dataset.d = d;
+      delete reviving.dataset.was;
+      for (const anim of reviving.getAnimations({ subtree: true })) {
+        anim.onfinish = null;
+        anim.cancel();
+      }
+      reviving.animate([now, HERE], { duration: time, easing: MOTION.easeOut });
+      continue;
+    }
     const s = box.appendChild(drawn(d));
     s.dataset.part = d === sign ? "sign" : "frame";
     if (d === sign && roundSign) s.dataset.round = "1";
@@ -214,7 +240,8 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
       });
     }
   }
-  if (!quick) watch(box);
+  if (quick) moving.delete(box);
+  else watch(box);
 }
 
 // Finishes any running glyph animations immediately (e.g. when a stroke starts).
