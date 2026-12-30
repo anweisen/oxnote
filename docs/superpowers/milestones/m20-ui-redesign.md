@@ -127,26 +127,37 @@ Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design
 
 ### M20-12 The sync button is an icon that shows the state
 
-Status: built 2026-12-30 (web and Linux desktop verified; Windows cross-checked; macOS and real Windows hardware checks
-pending; M24 states `on_device` and `browser_only` stay unwired until M24-3 can prove them; iPad shell open in M7).
+Status: in progress (built 2026-12-30; web and Linux desktop verified; Windows cross-checked; macOS and real Windows
+hardware checks pending; Linux/macOS reduced motion open below; M24 states `on_device` and `browser_only` stay unwired
+until M24-3 can prove them; iPad shell open in M7).
 
 The button in the title bar has no text any more, on every platform and at every width: each state has its own icon, and
 the change from one state to the next is animated in a way that fits it (a file arrived, all is well again, an edit was
 lost). The words stay in the tooltip, the accessible name and the panel. This settles "Sync" or "Synchronisierung" for
 the button, and its width never changes, so the canvas below never moves.
 
-- One rule in `oxnote-store` (`SyncState::resolve`) turns a `SyncStatus` into the state in strict priority order:
-  `ReadOnly`, `Paused`, `OnDevice`, `ReadError`, `LostEdits`, `Waiting`, `BrowserOnly`, `InSync`.
-- Unbounded `ConflictId`s track lost edits (`SNAPSHOT_FORMAT = 22`; `FOLDER_FORMAT` unchanged). "Mark as seen" stores
-  seen IDs per device and notebook (`seen-conflicts/<notebook>.json` on desktop, `localStorage` on web) and lifts back
-  to `LostEdits` whenever a new unseen conflict arrives.
+- One rule in `oxnote-store` (`SyncState::resolve`, `WriteState`) turns a `SyncStatus` and host write/access facts into
+  the state in strict priority order: `ReadOnly`, `Paused`, `OnDevice`, `ReadError`, `LostEdits`, `Waiting`,
+  `BrowserOnly`, `InSync`. "Up to date" and Ctrl+S confirmation only apply when every edit up to now reached the folder;
+  unsaved edits change the words immediately ("Not saved yet") and show the clock after 1 s (or immediately on a failed
+  write with its reason and Retry, or when opened without a folder).
+- Unbounded `ConflictId`s track lost edits (`SNAPSHOT_FORMAT = 22`; `FOLDER_FORMAT` unchanged), cached in
+  `ConflictTracker` (`OnceLock<Arc<Vec<ConflictId>>>`) and `SeenConflicts` until conflicts change, with compact status
+  reads on web when the sync panel is closed. "Mark as seen" is bound to the conflicts actually presented when the card
+  or panel opened, merges per notebook under a lock (`seen-conflicts/<notebook>.json` with `.lock` on desktop;
+  `oxnote-seen-conflicts/<notebook>` under Web Locks on web, or per-write append keys without Web Locks), surfaces
+  storage failures without clearing the alert, prunes older overwritten repeats for the same field and device pair, and
+  lifts back to `LostEdits` whenever a new unseen conflict arrives.
 - Shared 24-unit icon paths, motion timings and curves, and card/menu action lists live in `oxnote-editor`
-  (`icons.rs`, `motion.rs`, `menus.rs`); English and German texts live in `oxnote-i18n`.
+  (`icons.rs`, `motion.rs`, `menus.rs`), consumed via `glyph_manifest()` on web and flattened directly from the shared
+  path strings on desktop; English and German texts live in `oxnote-i18n` (`format::sync_copy`).
 - Only what oxnote knows: another program carries the files, so no icon says that something was uploaded.
-- States differ in shape, not only in colour. Reduced motion shows the new icon at once.
+- States differ in shape, not only in colour. Reduced motion shows the new icon at once. Interrupted morphs continue
+  from the visible strokes; hidden tabs and suppressed cues commit the final state silently.
 - An animation runs once per change and ends; nothing repaints while the state stays, and none starts during a stroke.
-  Ctrl+S triggers the 200 ms confirmation press on both web and desktop (`Action::Save` enabled on every host) when the
-  state allows it (never on `ReadOnly` or `Paused`).
+  Buttons animate the 120 ms icon press to 0.92, cards open with the 0.97 scale and full keyboard navigation (Shift+F10 /
+  ContextMenu, arrows, Home/End, Escape/Tab, focus return), and Ctrl+S triggers the 200 ms confirmation press on both
+  web and desktop (`Action::Save` enabled on every host) when the state and write durability allow it.
 - Desktop note: GPUI `Svg` has no Gaussian blur filter, so the 1.5 px blur of the web spec is omitted on desktop in
   favour of the same scale and opacity crossfade plus `PathBuilder::stroke` draw-in.
 - Interleaved measurements (`d1980b90` -> `5c3cacd3`):
@@ -157,26 +168,55 @@ the button, and its width never changes, so the canvas below never moves.
   - Desktop Linux Xvfb (2 rounds): small page `frame_p50` 17.9/18.1 ms vs 17.7/17.6 ms (with sync change 18.0/17.7 ms),
     large page `frame_p50` 18.1/18.3 ms vs 18.1/18.1 ms (with sync change 17.9/18.5 ms), large page `input_p50`
     33.5/33.7 ms vs 23.0/30.4 ms (with sync change 32.9/33.6 ms), idle refreshes 0 on every run.
+- Open (Linux and macOS reduced motion): `oxnote-desktop` wires `gpui::App::reduce_motion()` alongside Windows
+  `SPI_GETCLIENTAREAANIMATION`, but pinned GPUI (`zed-industries/zed@2b74b9c`) defaults `App::reduce_motion` to `false`
+  (`crates/gpui/src/app.rs:1180,1519-1530`) and no platform backend populates it (see M20-13 below).
 
-Platforms: Web (done), Linux (done), Windows (done in shared GPUI shell, cross-checked via `win.sh`, real hardware check
-open), macOS (done in shared GPUI shell, real hardware build/check open), iPad shell (open in M7, shares `SyncState`,
-icons, motion, menus and texts).
+Platforms: Web (done), Linux (done except OS reduced motion below), Windows (done in shared GPUI shell, cross-checked
+via `win.sh`, real hardware check open), macOS (done in shared GPUI shell except OS reduced motion below, real hardware
+build/check open), iPad shell (open in M7, shares `SyncState`, icons, motion, menus and texts).
 
 Icons, texts of hover and menu, and the one pattern all changes follow: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).
 
 ### M20-13 The switch for what a finger does shows it as a picture
 
-Status: built 2026-12-30 (web and Linux desktop verified; Windows cross-checked; macOS and real Windows hardware checks
-pending; iPad shell open in M7).
+Status: in progress (built 2026-12-30; web and Windows shared GPUI path done; Linux/macOS native touch/pen input and
+reduced motion open below; real Windows and macOS hardware checks pending; iPad shell open in M7).
 
 "Touch: draw" and "Touch: pan" in the tool bar become a 32 x 32 icon toggle without text, separated from the tool group
 by a hairline, showing at a glance which of the two is on (wave for draw, double arrow for pan, finger still across the
-180 ms sign blend). The words stay in the tooltip and the accessible name. Left click or tap toggles draw/pan; right
-click or a 500 ms touch press opens the shared mode menu (`Auto`, `Always draw`, `Always pan`, `Open in Settings...`)
-without also toggling on long press.
+180 ms sign blend, reversed from visible opacity on interruption). The words stay in the tooltip and the accessible
+name. Left click or tap toggles draw/pan via shared `TouchRouter::toggled_touch`; right click, a 500 ms touch press or
+the ContextMenu key opens the shared mode menu (`Auto`, `Always draw`, `Always pan`, `Open in Settings...`) with radio
+selection, keyboard navigation and focus return without also toggling on long press.
 
-Platforms: Web (done), Linux (done), Windows (done in shared GPUI shell, cross-checked via `win.sh`, real hardware check
-open), macOS (done in shared GPUI shell, real hardware build/check open), iPad shell (open in M7, shares icons, motion,
-menus and texts).
+- Open (Linux and macOS touch/pen input and reduced motion in pinned GPUI `zed-industries/zed@2b74b9c`):
+  - `oxnote-desktop` wires `gpui::Window::last_input_was_touch()` (`crates/gpui/src/window.rs:4093-4095,6542`) for
+    pointer modality (`pointed_by`) and `gpui::App::reduce_motion()` (`crates/gpui/src/app.rs:1519-1520`) for motion
+    suppression, but pinned GPUI only emits `PlatformInput::Touch` on iOS (`crates/gpui_ios/src/ios/window.rs:547`) and
+    web (`crates/gpui_web/src/events.rs:272,345,461,595`), never on Linux or macOS:
+    - **Linux Wayland:** `crates/gpui_linux/src/linux/wayland/client.rs:1976-2029` handles only
+      `wl_seat::Capability::Keyboard` and `wl_seat::Capability::Pointer`, never `wl_seat::Capability::Touch`
+      (`wl_touch`) or `zwp_tablet_manager_v2`.
+    - **Linux X11:** `crates/gpui_linux/src/linux/x11/window.rs:723-736` selects only `XIEventMask::MOTION`,
+      `BUTTON_PRESS`, `BUTTON_RELEASE`, `ENTER`, `LEAVE` and pinch gestures (no `XI_Touch*`), and
+      `crates/gpui_linux/src/linux/x11/client.rs:1239-1350` emits only mouse and scroll events.
+    - **macOS:** `crates/gpui_macos/src/events.rs:130-325` translates only keyboard, mouse, pressure, swipe, pinch and
+      scroll `NSEvent`s, never `TabletPoint`/`TabletProximity` or `NSTouch`.
+  - Consequently `ReadbackHost` (`crates/oxnote-desktop/src/host/readback.rs:28-38`) has no native pen/touch input on
+    Linux or macOS (the touch switch stays hidden there unless `OXNOTE_PEN_INPUT=1` is set for tests, and touch long
+    press / hover suppression cannot distinguish fingers from a mouse).
+  - **Linux and macOS reduced motion:** `crates/gpui/src/app.rs:1180,1519-1530` initializes `App::reduce_motion` to
+    `false` and never reads the OS setting on any desktop backend: Linux
+    `crates/gpui_linux/src/linux/xdg_desktop_portal.rs:13-22,49-125` reads only color scheme, cursor theme/size, button
+    layout and text scale (not `enable-animations` or portal reduced motion), and macOS
+    `crates/gpui_macos/src/platform.rs` / `window.rs` never query
+    `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion`. Native Linux/macOS touch/pen input and OS
+    reduced-motion detection remain open.
+
+Platforms: Web (done), Windows (done in shared GPUI shell with Win32 `GetMessageExtraInfo` and
+`SPI_GETCLIENTAREAANIMATION`, cross-checked via `win.sh`, real hardware check open), Linux (shared GPUI shell wired to
+GPUI's `last_input_was_touch` / `reduce_motion`, native touch/pen and OS reduced motion open above), macOS (same as
+Linux, real hardware build/check open), iPad shell (open in M7, shares icons, motion, menus and texts).
 
 All controls follow the same rules: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).

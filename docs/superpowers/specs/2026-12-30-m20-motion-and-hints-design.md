@@ -69,12 +69,22 @@ Touch switch, finger `M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-6q0-
 
 ## When the notebook is saved
 
-Only confirm a save or say "Up to date" when every edit through the current revision reached the folder. A short
-pending write changes the words immediately and keeps the resting glyph for the first second. After one second the
-clock shows "Not saved yet". Use a single deadline from the first outstanding edit and cancel it on success. A write
-failure shows the clock immediately with its reason and Retry. A temporary notebook without a folder shows the clock
-and explains that closing loses the changes. Neither case implies a durable local copy. View only, paused access,
-unreadable files and unseen losses take precedence. Keep the pending reason in details when another warning wins.
+The shared resolver in `oxnote-store` receives the host's write facts (whether edits are not written yet and since
+when, whether the last write failed, whether there is no folder to write to, and write access) and decides the sync
+state and wording.
+
+- Only confirm a save (`Ctrl+S`) or say "Up to date" / "Your changes are saved" when every edit up to the current
+  revision has been written to the notebook's folder.
+- Edits not yet written change the words immediately ("Not saved yet" / "Your latest changes are not in the notebook's
+  folder yet.") while keeping the resting glyph for the first second. After one second they show the clock (`Waiting`);
+  on the web until M24 the advice adds "Save them with Ctrl+S." using the platform's key text.
+- Use a single deadline timer from the first outstanding edit and cancel it once written; no timer or wake-up runs
+  while everything is written, and none per stroke beyond that one pending timeout.
+- A failed write shows the clock immediately with "Not saved yet", the failure reason and "Try again now".
+- An editable notebook opened without a folder shows the clock with "Not saved yet" and "This notebook was opened
+  without a folder, so your changes last only until you close it." Neither case implies a durable local copy (M24).
+- View only, paused access, unreadable files and unseen lost edits stay above unsaved writes in the priority order.
+  German uses the same short tone. Keep the pending reason in details when another warning wins.
 
 ## Hover and right click
 
