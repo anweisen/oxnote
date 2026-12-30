@@ -124,3 +124,29 @@ pictures the page draws. Everywhere else nothing changes. Measured on a phone at
 A canvas that is lost or stands still is replaced since 2026-12-29, with WebGPU and WebGL2; before, the next upload to a
 lost WebGPU device ended the viewer.
 Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design.md`.
+
+### M20-12 The sync button is an icon that shows the state
+
+Status: open (user 2026-12-30). A prototype with every state comes first.
+
+The button in the title bar has no text any more, on every platform and at every width: each state has its own icon, and
+the change from one state to the next is animated in a way that fits it (a file arrived, all is well again, an edit was
+lost). The words stay in the tooltip, the accessible name and the panel. This settles "Sync" or "Synchronisierung" for
+the button, and its width never changes, so the canvas below never moves.
+
+- One rule in `oxnote-store` turns a `SyncStatus` into the state; web (`problems > 0`) and desktop (`SyncButton::of`)
+  each have their own now. Candidates: in sync, waiting for files that are still arriving, edits lost, something cannot
+  be read, edits paused, read-only import.
+- Only what oxnote knows: another program carries the files, so no icon says that something was uploaded.
+- States differ in shape, not only in colour. Reduced motion shows the new icon at once.
+- An animation runs once per change and ends; nothing repaints while the state stays, and none starts during a stroke.
+  Frame rate and input delay before and after.
+
+Web, Windows, Linux and macOS together; the iPad shell (M7) takes the same states.
+
+### M20-13 The switch for what a finger does shows it as a picture
+
+Status: open (user 2026-12-30). Prototype together with M20-12.
+
+"Touch: draw" and "Touch: pan" in the tool bar become an icon without text that shows at a glance which of the two is
+on, with a transition between them. The words stay in the tooltip and the accessible name. Web and desktop.
