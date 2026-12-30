@@ -313,15 +313,17 @@ const cases = {
     });
     const places = ["#title", "#navigation", "#filter", "#new-page", "#tree .page", "#tree", "#dock", "#t-pen",
       "#undo", "#canvas"];
+    // a menu opens in a task after the release: closed too early, it is still there for the next press, which it takes
+    const told = () => page.evaluate(() => new Promise((go) => setTimeout(go)));
     for (const place of places) {
       await page.mouse.click(...(await middle(page, place)), { button: "right" });
-      await page.waitForTimeout(80);
+      await told();
       await page.keyboard.press("Escape");
     }
     await page.click("#settings-button");
     for (const place of ["#settings h2", "#setting-search", "#categories button"]) {
       await page.locator(place).first().click({ button: "right" });
-      await page.waitForTimeout(80);
+      await told();
       if (await page.locator("#menu").count()) await page.keyboard.press("Escape");
     }
     const all = await page.evaluate(() => window.__menus);
