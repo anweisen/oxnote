@@ -2962,6 +2962,9 @@ impl Viewer {
       ..Default::default()
     };
     self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref(), &self.seen_conflicts, host);
+    if self.sync_open && self.presented.is_empty() && self.sync_label.can_mark_seen {
+      self.present_losses();
+    }
     if self.doc.is_some() && prev != self.sync_label.state {
       self
         .glyphs
@@ -2970,11 +2973,16 @@ impl Viewer {
   }
 
   fn mark_conflicts_seen(&mut self, cx: &mut Context<Self>) {
-    if !self.seen_conflicts.join(&self.presented) {
+    let Some(nb) = self.doc.as_ref().and_then(|d| d.editor.store()).map(Store::notebook_id) else {
       return;
-    }
-    if let Some(nb) = self.doc.as_ref().and_then(|d| d.editor.store()).map(Store::notebook_id) {
-      let _ = oxnote_store::local::save_seen_conflicts(nb, &self.seen_conflicts);
+    };
+    match oxnote_store::local::save_seen_conflicts(nb, &self.presented) {
+      Ok(seen) => self.seen_conflicts = seen,
+      Err(e) => {
+        self.fail(Text::new(|l| msg::changes_not_saved(l, &e.to_string())));
+        cx.notify();
+        return;
+      }
     }
     self.update_sync();
     self.present_losses();

@@ -2062,6 +2062,42 @@ const cases = {
     }
   },
 
+  async "sync acknowledgement reports a storage failure and joins a later tab's changes"(page, tools) {
+    await long(page, tools);
+    const key = await page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const original = v.sync_status.bind(v);
+      const key = "oxnote-seen-conflicts/" + v.notebook_id();
+      const seen = (hex) => JSON.stringify({ ids: [hex.repeat(32)], newest: {} });
+      v.presented_conflicts = () => seen("a");
+      v.sync_status = (...args) => JSON.stringify({
+        ...JSON.parse(original(...args)), state: "lost_edits", can_mark_seen: true,
+        actions: [{ id: "mark_seen", icon: "check", label: "Mark as seen" }],
+      });
+      localStorage.setItem(key, seen("b"));
+      const store = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(k, value) {
+        if (k.startsWith("oxnote-seen-conflicts")) {
+          Storage.prototype.setItem = store;
+          throw new DOMException("quota reached", "QuotaExceededError");
+        }
+        store.call(this, k, value);
+      };
+      return key;
+    });
+    const mark = async () => {
+      await page.click("#sync-button");
+      await page.click("#menu button");
+    };
+    await mark();
+    await page.waitForFunction(() => document.body.textContent.includes("quota reached"), null, { timeout: 2500 });
+    const ids = () => page.evaluate((k) => JSON.parse(localStorage.getItem(k)).ids, key);
+    assert.deepEqual(await ids(), ["b".repeat(32)]);
+    await mark();
+    await page.waitForFunction((k) => JSON.parse(localStorage.getItem(k)).ids.length === 2, key);
+    assert.deepEqual(await ids(), ["a".repeat(32), "b".repeat(32)]);
+  },
+
   async "sync icon click, right click, long press and keyboard open the sync card and Show details opens the panel"(
     page,
     tools,

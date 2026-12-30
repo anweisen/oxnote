@@ -601,24 +601,27 @@ function trackWrites(dirty) {
 let lastSyncState = null;
 let lastTouchDraws = null;
 
-function readSeenMap() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem("oxnote-seen-conflicts") || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+const seenKey = (nb) => "oxnote-seen-conflicts/" + nb;
+const emptySeen = '{"ids":[],"newest":{}}';
+
+function storedConflicts(key) {
+  let json = localStorage.getItem(key) ?? emptySeen;
+  // Without Web Locks each acknowledgement gets a separate key, so another tab cannot overwrite it.
+  if (!navigator.locks) {
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith(key + "/")) json = viewer.joined_conflicts(json, localStorage.getItem(k));
+    }
   }
+  return json;
 }
 
 function loadSeenConflicts() {
   const nb = viewer?.notebook_id();
-  if (!nb) {
-    viewer?.set_seen_conflicts("[]");
-    return;
+  try {
+    viewer?.set_seen_conflicts(nb ? storedConflicts(seenKey(nb)) : emptySeen);
+  } catch {
+    viewer?.set_seen_conflicts(emptySeen);
   }
-  const map = readSeenMap();
-  const list = Array.isArray(map[nb]) ? map[nb] : [];
-  viewer.set_seen_conflicts(JSON.stringify(list));
 }
 
 function presentedConflicts() {
@@ -629,16 +632,22 @@ function presentedConflicts() {
   };
 }
 
-function markConflictsSeen(nb, ids) {
-  const json = viewer.mark_conflicts_seen(ids);
+async function markConflictsSeen(nb, ids) {
+  const key = seenKey(nb);
+  const write = () => {
+    if (nb !== viewer?.notebook_id()) return;
+    const json = viewer.joined_conflicts(storedConflicts(key), ids);
+    if (navigator.locks) localStorage.setItem(key, json);
+    else localStorage.setItem(key + "/" + crypto.randomUUID(), ids);
+    viewer.set_seen_conflicts(json);
+    updateSync(true);
+  };
   try {
-    const map = readSeenMap();
-    map[nb] = JSON.parse(json);
-    localStorage.setItem("oxnote-seen-conflicts", JSON.stringify(map));
+    if (navigator.locks) await navigator.locks.request(key, write);
+    else write();
   } catch (e) {
-    console.warn("seen conflicts not saved", e);
+    status(() => t.saving_failed(whyOf(e)()));
   }
-  updateSync(true);
 }
 
 function retrySyncNow() {
@@ -2853,7 +2862,7 @@ function input() {
   window.addEventListener("pagehide", () => (settingsTimer !== null || writeLater) && writeSettings(true));
   window.addEventListener("storage", (e) => {
     if (e.key === "oxnote-settings" || e.key === null) takeSettings();
-    if (e.key === "oxnote-seen-conflicts" || e.key === null) {
+    if (e.key === null || e.key.startsWith(seenKey(viewer?.notebook_id()))) {
       window.oxLater(() => {
         loadSeenConflicts();
         updateSync(true);

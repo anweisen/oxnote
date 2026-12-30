@@ -1245,11 +1245,10 @@ impl Viewer {
       .unwrap_or_default()
   }
 
-  pub fn mark_conflicts_seen(&mut self, presented: &str) -> String {
-    self
-      .seen_conflicts
-      .join(&oxnote_store::SeenConflicts::parse_json(presented));
-    self.seen_conflicts.to_json()
+  pub fn joined_conflicts(&self, stored: &str, presented: &str) -> Result<String, String> {
+    let mut current: oxnote_store::SeenConflicts = serde_json::from_str(stored).map_err(|e| e.to_string())?;
+    current.join(&oxnote_store::SeenConflicts::parse_json(presented));
+    Ok(current.to_json())
   }
 
   /// Touch switch tooltip, active mode and shared menu entries as JSON in `lang`.

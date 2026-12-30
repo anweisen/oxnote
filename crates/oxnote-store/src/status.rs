@@ -104,7 +104,10 @@ impl<'de> Deserialize<'de> for ConflictId {
 
 /// Lost conflicts that the user has marked as seen on this device for one notebook.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeenConflicts(BTreeSet<ConflictId>);
+pub struct SeenConflicts {
+  ids: BTreeSet<ConflictId>,
+  newest: BTreeMap<ConflictId, (OrderKey, OrderKey, ConflictId)>,
+}
 
 impl SeenConflicts {
   pub fn parse_json(json: &str) -> Self {
@@ -116,34 +119,60 @@ impl SeenConflicts {
   }
 
   pub fn contains(&self, id: &ConflictId) -> bool {
-    self.0.contains(id)
+    self.ids.contains(id)
   }
 
   pub fn is_empty(&self) -> bool {
-    self.0.is_empty()
+    self.ids.is_empty()
   }
 
   pub fn len(&self) -> usize {
-    self.0.len()
+    self.ids.len()
   }
 
   pub fn insert(&mut self, id: ConflictId) -> bool {
-    self.0.insert(id)
+    self.ids.insert(id)
   }
 
   /// Freeze the scope of a bulk acknowledgement when the user opens the card or panel.
   pub fn presented(status: &SyncStatus) -> Self {
-    Self(status.lost_ids.iter().copied().collect())
+    let mut seen = Self {
+      ids: status.lost_ids.iter().copied().collect(),
+      ..Default::default()
+    };
+    // Only a newer repeat proves an overwrite cannot return. Missing logs and hidden blocks do not.
+    for c in status.conflicts.iter().filter(|c| c.kind == ConflictKind::Overwritten) {
+      let id = ConflictId::of_conflict(c);
+      if !seen.contains(&id) {
+        continue;
+      }
+      let key = |device| OrderKey {
+        device,
+        clock: 0,
+        seq: 0,
+      };
+      let (a, b) = (c.winner.device, c.loser.device);
+      let group = ConflictId::of(c.kind, c.item, c.field.as_deref(), key(a.min(b)), key(a.max(b)));
+      seen.newest.insert(group, (c.winner, c.loser, id));
+    }
+    seen
   }
 
   pub fn join(&mut self, presented: &Self) -> bool {
-    let before = self.0.len();
-    self.0.extend(presented.0.iter().copied());
-    self.0.len() > before
+    let changed = !presented.ids.is_subset(&self.ids);
+    self.ids.extend(presented.ids.iter().copied());
+    for (&group, &incoming) in &presented.newest {
+      let current = self.newest.entry(group).or_insert(incoming);
+      if *current != incoming {
+        self.ids.remove(&incoming.min(*current).2);
+        *current = incoming.max(*current);
+      }
+    }
+    changed
   }
 
   pub fn ids(&self) -> &BTreeSet<ConflictId> {
-    &self.0
+    &self.ids
   }
 }
 
@@ -1083,6 +1112,23 @@ mod tests {
     assert!(seen.join(&SeenConflicts::presented(&status)));
     assert!(!seen.join(&SeenConflicts::presented(&status)));
     assert!(!status.has_unseen_lost(&seen));
+
+    // A newer overwrite permanently replaces the old one for this field and device pair.
+    let mut current = status.clone();
+    current.conflicts.push(Conflict {
+      kind: ConflictKind::Overwritten,
+      item: Uuid::from_u128(10),
+      field: Some("title".into()),
+      winner: key(1, 2),
+      loser: key(2, 1),
+    });
+    let older = SeenConflicts::presented(&current);
+    current.conflicts[0].winner = key(1, 5);
+    current.lost_ids = vec![ConflictId::of_conflict(&current.conflicts[0])];
+    let mut newest = SeenConflicts::presented(&current);
+    newest.join(&older);
+    assert_eq!(newest.len(), 1);
+    assert!(!newest.contains(&id_a));
 
     // Round-trip through JSON
     let seen = SeenConflicts::parse_json(&seen.to_json());

@@ -50,11 +50,24 @@ pub fn load_seen_conflicts_at(path: &Path) -> SeenConflicts {
     .unwrap_or_default()
 }
 
-pub fn save_seen_conflicts_at(path: &Path, seen: &SeenConflicts) -> io::Result<()> {
+pub fn save_seen_conflicts_at(path: &Path, seen: &SeenConflicts) -> io::Result<SeenConflicts> {
   if let Some(dir) = path.parent() {
     std::fs::create_dir_all(dir)?;
   }
-  replace_file(path, seen.to_json().as_bytes())
+  let lock = std::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(path.with_added_extension("lock"))?;
+  lock.lock()?;
+  let mut current: SeenConflicts = match std::fs::read(path) {
+    Ok(bytes) => serde_json::from_slice(&bytes)?,
+    Err(e) if e.kind() == io::ErrorKind::NotFound => SeenConflicts::default(),
+    Err(e) => return Err(e),
+  };
+  current.join(seen);
+  replace_file(path, current.to_json().as_bytes())?;
+  Ok(current)
 }
 
 pub fn load_seen_conflicts(notebook: NotebookId) -> SeenConflicts {
@@ -63,9 +76,9 @@ pub fn load_seen_conflicts(notebook: NotebookId) -> SeenConflicts {
     .unwrap_or_default()
 }
 
-pub fn save_seen_conflicts(notebook: NotebookId, seen: &SeenConflicts) -> io::Result<()> {
+pub fn save_seen_conflicts(notebook: NotebookId, seen: &SeenConflicts) -> io::Result<SeenConflicts> {
   let Some(path) = seen_conflicts_file(notebook) else {
-    return Ok(());
+    return Err(io::ErrorKind::NotFound.into());
   };
   save_seen_conflicts_at(&path, seen)
 }
@@ -555,5 +568,20 @@ mod tests {
     let loaded = load_seen_conflicts_at(&path);
     assert_eq!(loaded, seen);
     assert!(loaded.contains(&id));
+    let mut other = SeenConflicts::default();
+    let another = ConflictId::of(
+      ConflictKind::Overwritten,
+      Uuid::from_u128(43),
+      Some("title"),
+      key(1, 2),
+      key(2, 1),
+    );
+    other.insert(another);
+    save_seen_conflicts_at(&path, &other).unwrap();
+    let joined = load_seen_conflicts_at(&path);
+    assert!(joined.contains(&id) && joined.contains(&another));
+    std::fs::write(&path, "broken").unwrap();
+    assert!(save_seen_conflicts_at(&path, &other).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
   }
 }
