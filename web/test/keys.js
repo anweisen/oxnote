@@ -182,14 +182,13 @@ exports.cases = {
       await page.keyboard.up("Space");
     }
     // Shift made another character of it before it was let go
-    await page.evaluate(() => {
-      const key = (type, key) => document.body.dispatchEvent(new KeyboardEvent(type, { key, code: "KeyL", bubbles: true }));
-      key("keydown", "l");
-      window.dispatchEvent(new Event("nothing"));
-      setTimeout(() => key("keyup", "Ł"), 300);
-    });
+    const key = (type, key) => page.evaluate(([type, key]) => void document.body.dispatchEvent(
+      new KeyboardEvent(type, { key, code: "KeyL", bubbles: true })), [type, key]);
+    await key("keydown", "l");
     assert.equal(await tool(page), "lasso");
-    await page.waitForTimeout(400);
+    // longer than a tap
+    await page.waitForTimeout(300);
+    await key("keyup", "Ł");
     assert.equal(await tool(page), "pencil");
   },
 

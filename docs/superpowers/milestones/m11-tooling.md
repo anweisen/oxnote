@@ -198,9 +198,11 @@ Status: open (2026-12-30). Each passed in every other run, most beside other par
 - `tabs`: "Open again" on a folder with another notebook (`newerFormat`) never showed the number of pages. The case alone
   passed 220 times after that, up to 20 at a time. A status that does not come now fails with what the page shows.
 
-Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test). "The click of a long touch does not open the row": the page takes such a click for a second after the release,
-the test sent it in a step of its own that came later than that. "The browser's own menu never opens": the test closed each
-menu 80 ms after the click, which can be before it opens.
+Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test). "The
+click of a long touch does not open the row": the page takes such a click for a second after the release, the test sent
+it in a step of its own that came later than that. "The browser's own menu never opens": the test closed each menu 80 ms
+after the click, which can be before it opens.
+"A held tool goes when its release is not seen": the page let the key go by a timer of 300 ms, the test looked after 400.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 
