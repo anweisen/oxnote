@@ -127,7 +127,7 @@ Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design
 
 ### M20-12 The sync button is an icon that shows the state
 
-Status: open (user 2026-12-30). A prototype with every state comes first.
+Status: open, design approved by the user on a prototype (2026-12-30).
 
 The button in the title bar has no text any more, on every platform and at every width: each state has its own icon, and
 the change from one state to the next is animated in a way that fits it (a file arrived, all is well again, an edit was
@@ -146,35 +146,14 @@ The icon also tells when a change is kept only in this browser or cannot reach i
 
 Web, Windows, Linux and macOS together; the iPad shell (M7) takes the same states.
 
-Decided with the user on the first prototype (2026-12-30):
-
-- The icons describe their states well. They keep line width, size and corners of the other icons.
-- One icon turns seamlessly into the next, no morphing of pixels or lines. Every change follows the pattern of the one to
-  "up to date": the frame stays, or blends into the new one; the old sign turns away; the new sign is drawn like a
-  stroke of a pen. 0.6 s.
-- A click and a right click say in words anyone understands what the state means and what to do, and offer that action.
-- Every one of these controls and entries uses our own tooltip, never the browser's or the system's.
+Icons, texts of hover and menu, and the one pattern all changes follow: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).
 
 ### M20-13 The switch for what a finger does shows it as a picture
 
-Status: open (user 2026-12-30). Prototype together with M20-12.
+Status: open, design approved by the user on a prototype (2026-12-30).
 
 "Touch: draw" and "Touch: pan" in the tool bar become an icon without text that shows at a glance which of the two is
 on, with a transition between them. The words stay in the tooltip and the accessible name. Web and desktop.
 
-Decided on the first prototype (2026-12-30): a toggle whose icon stays in its place and changes, not two positions side by
-side. A right click, or a long press on touch, opens the choices of the setting and the way to it in Settings. The same
-holds for every control that has a setting of its own: pen, pencil, highlighter, the place of the tool bar, theme.
-
-Second prototype (2026-12-30): the finger stays in the icon, the sign above it changes. Drawing is the selected state and
-looks like any selected tool; Automatic has an icon as tall as the others and a second, quieter line that explains it.
-
-For all controls:
-
-- A click answers in 180 ms at most (press 120 ms, menus 150 ms, tooltips 125 ms, the next tooltip at once). Only what
-  changes by itself may take longer. Something done by a key does not animate, except a short press of the icon for
-  Ctrl+S.
-- Hover says what it is or what state it is in, in a few words, with its key. No explanation, no advice, nothing that is
-  only there: touch has no hover.
-- A right click or long press says what can be done: the choices, the actions, the way to Settings, and for a state what
-  it means.
+A toggle whose icon stays in its place and changes; its right click opens the choices and the way to Settings. All
+controls follow the same rules: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).

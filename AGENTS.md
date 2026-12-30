@@ -33,6 +33,7 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 | `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` | touching sync status (`SyncStatus`, `oxnote status`, the desktop and web sync panels), partially synced folders, unreadable files, cloud placeholders, conflict reporting, edits paused while this device's log is unreadable |
 | `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` | touching the device id, `Installation`, own-log records or the writer lock, conflict copies of segments, device id clashes, files that come late, what a refresh reads of the folder |
 | `docs/superpowers/specs/2026-12-23-m12-text-format-design.md` | touching `oxnote-store/src/text`, how text merges, a new text style or paragraph field, inline objects or comments in text |
+| `docs/superpowers/specs/2026-12-30-m20-motion-and-hints-design.md` | **any change to the interface**: an animation, icon, tooltip, context menu, toggle, on every platform |
 | `docs/superpowers/specs/2026-12-29-m21-languages-design.md` | adding or changing any text of the interface, a language, plurals, `oxnote-i18n` |
 | `docs/superpowers/specs/2026-12-04-m5-pdf-design.md` | touching `oxnote-pdf`, PDF insert/replace/delete in the editor, PDF annotation layers, rendering PDF pages in the canvas (integration plan) |
 | `testdata/README.md` | adding or fetching OneNote sample files |
