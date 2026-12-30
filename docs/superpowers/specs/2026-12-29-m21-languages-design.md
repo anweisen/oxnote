@@ -352,6 +352,11 @@ Each shell collects an ordered list of BCP-47 tags and hands them to `oxnote_i18
 tries exact match then progressively drops trailing subtags (`de-AT` -> `de`, `de-CH` -> `de`, `en-GB` -> `en`,
 `zh-Hant-TW` -> `zh-Hant` -> `zh`). The first supported `Lang` wins; if none matches, it returns `Lang::En`.
 
+### German labels
+
+Use the familiar short form on controls when it is equally clear, such as "Auto" for an automatic choice.
+Keep one name for each choice throughout the interface and write explanations and tooltips in full.
+
 ### Spelling
 
 `cargo xtask spell` checks English with typos and every other catalog with Hunspell, which knows German compounds. Right
