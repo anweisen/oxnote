@@ -219,7 +219,7 @@ pub fn sync_json(
     "can_mark_seen": has_unseen_lost,
     "allow_confirm": state.allows_save_confirm() && host.write == oxnote_store::WriteState::Saved,
     "actions": actions,
-    "lines": format::sync_lines(lang, &status, header_error),
+    "lines": format::sync_detail_lines(lang, &status, header_error, host.write, access.failure),
   });
   json.to_string()
 }
@@ -366,6 +366,29 @@ mod tests {
       assert_eq!(json["state"], state);
       assert_eq!(json["warns"], warns, "{conflicts} conflicts, {merged} merged");
     }
+
+    // When lost_edits wins over a failed write, details still name the failed write.
+    status.conflict_count = 1;
+    status.merged_count = 0;
+    let access = Access {
+      host: SyncHost {
+        write: oxnote_store::WriteState::Failed,
+        ..Default::default()
+      },
+      failure: Some("disk full"),
+      ..Default::default()
+    };
+    let json: serde_json::Value =
+      serde_json::from_str(&sync_json(Lang::En, status, None, &reasons, &seen, access)).unwrap();
+    assert_eq!(json["state"], "lost_edits");
+    assert!(
+      json["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["text"].as_str().unwrap_or_default().contains("disk full")),
+      "{json}"
+    );
 
     let ro: serde_json::Value = serde_json::from_str(&read_only_sync_json(Lang::En)).unwrap();
     assert_eq!(ro["state"], "read_only");

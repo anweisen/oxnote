@@ -3601,11 +3601,16 @@ impl Viewer {
 
   fn sync_panel(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
     let p = self.palette();
+    let failure = self
+      .writes
+      .failure()
+      .or_else(|| self.waiting.as_ref().map(|(why, _)| why))
+      .map(|why| why.get(self.lang));
     let rows = self
       .sync
       .as_ref()
       .map(|s| {
-        format::sync_lines(
+        format::sync_detail_lines(
           self.lang,
           s,
           self
@@ -3614,6 +3619,8 @@ impl Viewer {
             .and_then(|d| d.editor.store())
             .and_then(|s| s.header_error())
             .as_ref(),
+          self.sync_label.write,
+          failure.as_deref(),
         )
       })
       .unwrap_or_default();

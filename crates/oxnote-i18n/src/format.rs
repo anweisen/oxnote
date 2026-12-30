@@ -468,6 +468,41 @@ pub fn sync_lines(lang: Lang, s: &SyncStatus, header_error: Option<&StoreError>)
   out
 }
 
+pub fn sync_write_line(lang: Lang, write: oxnote_store::WriteState, failure: Option<&str>) -> Option<StatusLine> {
+  use oxnote_store::WriteState;
+  let (level, text) = match write {
+    WriteState::Saved => return None,
+    WriteState::Temporary => (Level::Info, msg::sync_temporary(lang).into()),
+    WriteState::Pending => (Level::Info, msg::sync_pending(lang).into()),
+    WriteState::Delayed => (Level::Problem, msg::sync_pending(lang).into()),
+    WriteState::Failed => (
+      Level::Problem,
+      failure.filter(|s| !s.is_empty()).map_or_else(
+        || msg::sync_pending(lang).into(),
+        |why| msg::changes_not_saved(lang, why),
+      ),
+    ),
+  };
+  Some(StatusLine { level, text })
+}
+
+/// Sync details including any pending, temporary or failed write, placed right after the device summary lines so it
+/// stays visible even when another warning or conflict list wins.
+pub fn sync_detail_lines(
+  lang: Lang,
+  s: &SyncStatus,
+  header_error: Option<&StoreError>,
+  write: oxnote_store::WriteState,
+  failure: Option<&str>,
+) -> Vec<StatusLine> {
+  let mut lines = sync_lines(lang, s, header_error);
+  if let Some(line) = sync_write_line(lang, write, failure) {
+    let at = lines.iter().take_while(|l| l.level == Level::Ok).count();
+    lines.insert(at, line);
+  }
+  lines
+}
+
 pub fn sync_state_name(lang: Lang, state: SyncState) -> &'static str {
   match state {
     SyncState::InSync => msg::sync_state_ok(lang),
@@ -644,5 +679,39 @@ mod tests {
     ] {
       assert_eq!(import_error(Lang::En, &e), e.to_string());
     }
+  }
+
+  #[test]
+  fn sync_detail_lines_keep_pending_and_failed_writes_beside_other_warnings() {
+    use oxnote_store::{SyncStatus, Unreadable, WriteState};
+    let status = SyncStatus {
+      devices: vec![],
+      missing_assets: vec![],
+      unreadable: vec![Unreadable {
+        path: "log/other".into(),
+        error: "denied".into(),
+      }],
+      conflicts: vec![],
+      conflict_count: 1,
+      merged_count: 0,
+      lost_ids: Default::default(),
+      warnings: vec![],
+      writable: true,
+    };
+    let failed = sync_detail_lines(Lang::En, &status, None, WriteState::Failed, Some("disk full"));
+    assert_eq!(failed[0].level, Level::Problem);
+    assert!(failed[0].text.contains("disk full"), "{failed:?}");
+    assert!(failed.iter().any(|l| l.text.contains("log/other")));
+
+    let pending = sync_detail_lines(Lang::En, &status, None, WriteState::Delayed, None);
+    assert_eq!(pending[0].text, msg::sync_pending(Lang::En));
+
+    let temp = sync_detail_lines(Lang::De, &status, None, WriteState::Temporary, None);
+    assert_eq!(temp[0].text, msg::sync_temporary(Lang::De));
+
+    assert_eq!(
+      sync_detail_lines(Lang::En, &status, None, WriteState::Saved, None),
+      sync_lines(Lang::En, &status, None)
+    );
   }
 }
