@@ -1,6 +1,6 @@
 // The app's one menu, and what asks for it: the right button, a long touch and the keyboard. The browser's own menu
 // never opens.
-import { icon } from "./icons.js";
+import { MOTION, icon, morph } from "./icons.js";
 import { actionOf, capsOf, keysOf } from "./keys.js";
 import { modalOpen } from "./modal.js";
 
@@ -13,6 +13,7 @@ let open = null;
 let asked = null;
 // its items, and whether it is made again right now
 let shown = [];
+let shownSay = null;
 let renewing = false;
 // a pointer is down on it, and whether it is to be made again after that
 let pressed = false;
@@ -20,25 +21,28 @@ let later = false;
 let closed = null;
 let renew = null;
 let opener = null;
+let anchorEl = null;
 let typed = "";
 let typedAt = 0;
 
 export const menuOpen = () => !!menu;
+export const menuAnchor = () => (menu ? anchorEl : null);
 
-// items: {label, icon, key, run, off, why, reason, danger, on} (`on`: chosen or not, for choices), "-", or
-// {icons: [...]}; (x, y) in the window. `onClose` when it is gone, before the command runs
-export function openMenu(items, { x, y, label, name, keyboard = false, onClose, renew: nextRenew }) {
+// items: {label, icon, glyph, more, key, run, off, why, reason, danger, on} (`on`: chosen or not, for choices), "-",
+// or {icons: [...]}; (x, y) in the window, or `anchor` element to open beside it; `say`: {glyph, name, lines}.
+export function openMenu(items, { x, y, anchor = null, label, name, say = null, keyboard = false, onClose, renew: nextRenew }) {
   // two lines never meet, nor does one start or end the menu
   const kept = items.filter(Boolean)
     .filter((it, i, all) => it !== "-" || (i && all[i - 1] !== "-" && i < all.length - 1));
+  const wasRenewing = renewing;
   if (renewing) {
     renewing = false;
     // looks as it did: only the commands are new
     const sameName = (menu.querySelector(".name")?.textContent ?? "") === (name ?? "");
-    if (sameName && JSON.stringify(kept) === JSON.stringify(shown)) {
+    if (sameName && JSON.stringify(say) === JSON.stringify(shownSay) && JSON.stringify(kept) === JSON.stringify(shown)) {
       const all = kept.flatMap((it) => it.icons ?? (it === "-" ? [] : it));
       menu.querySelectorAll("button").forEach((el, i) => (el.it = all[i]));
-      [shown, closed, renew] = [kept, onClose, nextRenew ?? renew];
+      [shown, shownSay, closed, renew] = [kept, say, onClose, nextRenew ?? renew];
       menu.setAttribute("aria-label", label);
       return;
     }
@@ -46,9 +50,11 @@ export function openMenu(items, { x, y, label, name, keyboard = false, onClose, 
     if (kept.length) closed = null;
   }
   closeMenu(false);
-  if (!kept.length) return onClose?.();
+  if (!kept.length && !say) return onClose?.();
   shown = kept;
+  shownSay = say;
   opener = document.activeElement;
+  anchorEl = anchor;
   closed = onClose;
   renew = nextRenew ?? null;
   menu = document.createElement("div");
@@ -57,7 +63,26 @@ export function openMenu(items, { x, y, label, name, keyboard = false, onClose, 
   menu.tabIndex = -1;
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", label);
-  if (name) menu.append(Object.assign(document.createElement("div"), { className: "name", textContent: name }));
+  if (say) {
+    const box = document.createElement("div");
+    box.className = "say";
+    if (say.glyph) {
+      const g = document.createElement("span");
+      g.className = "glyph";
+      morph(g, say.glyph, 0, false);
+      box.append(g);
+    }
+    const body = document.createElement("div");
+    if (say.name) body.append(Object.assign(document.createElement("strong"), { textContent: say.name }));
+    for (const line of (say.lines ?? []).filter(Boolean)) {
+      body.append(Object.assign(document.createElement("p"), { textContent: line }));
+    }
+    box.append(body);
+    menu.append(box);
+    if (kept.length) menu.append(document.createElement("hr"));
+  } else if (name) {
+    menu.append(Object.assign(document.createElement("div"), { className: "name", textContent: name }));
+  }
   for (const it of kept) {
     if (it === "-") menu.append(document.createElement("hr"));
     else if (it.icons) {
@@ -77,10 +102,37 @@ export function openMenu(items, { x, y, label, name, keyboard = false, onClose, 
   menu.showPopover();
   const { width, height } = menu.getBoundingClientRect();
   const [w, h] = [document.documentElement.clientWidth, document.documentElement.clientHeight];
-  const left = x + width > w - 8 ? x - width : x;
-  const top = y + height > h - 8 ? y - height : y;
-  menu.style.left = `${Math.max(8, Math.min(left, w - width - 8))}px`;
-  menu.style.top = `${Math.max(8, Math.min(top, h - height - 8))}px`;
+  let left;
+  let top;
+  let originX = "0px";
+  let originY = "0px";
+  if (anchor?.isConnected) {
+    const r = anchor.getBoundingClientRect();
+    left = Math.max(8, Math.min(r.left, w - width - 8));
+    const below = r.bottom + 6;
+    if (below + height <= h - 8) {
+      top = below;
+      originY = "0px";
+    } else {
+      top = Math.max(8, r.top - height - 6);
+      originY = `${height}px`;
+    }
+    originX = `${Math.max(0, Math.min(width, r.left + r.width / 2 - left))}px`;
+  } else {
+    left = Math.max(8, Math.min(x + width > w - 8 ? x - width : x, w - width - 8));
+    top = Math.max(8, Math.min(y + height > h - 8 ? y - height : y, h - height - 8));
+    originX = `${Math.max(0, Math.min(width, x - left))}px`;
+    originY = `${Math.max(0, Math.min(height, y - top))}px`;
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.style.transformOrigin = `${originX} ${originY}`;
+  if (!wasRenewing && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    menu.animate(
+      [{ opacity: 0, transform: `scale(${MOTION.menuStartScale})` }, { opacity: 1, transform: "none" }],
+      { duration: MOTION.menuOpenMs, easing: MOTION.easeOut },
+    );
+  }
   (keyboard ? menu.querySelector("button") : menu).focus({ preventScroll: true });
 }
 
@@ -105,12 +157,37 @@ function entry(it, bare = false) {
     el.setAttribute("aria-label", it.label);
     el.append(icon(it.icon));
   } else {
-    if (it.on !== undefined && !it.on) el.append(Object.assign(document.createElement("span"), { className: "tick" }));
-    else el.append(icon(it.on ? "tick" : it.icon)); // i18n-ok: icon name
-    el.append(Object.assign(document.createElement("span"), { className: "text", textContent: it.label }));
+    if (it.glyph) {
+      const g = document.createElement("span");
+      g.className = "glyph";
+      morph(g, it.glyph, 0, false);
+      el.append(g);
+    } else if (it.on !== undefined && !it.on) {
+      el.append(Object.assign(document.createElement("span"), { className: "tick" }));
+    } else {
+      el.append(icon(it.on ? "tick" : it.icon)); // i18n-ok: icon name
+    }
+    if (it.more) {
+      const two = document.createElement("span");
+      two.className = "two";
+      two.append(
+        Object.assign(document.createElement("span"), { className: "text", textContent: it.label }),
+        Object.assign(document.createElement("small"), { textContent: it.more }),
+      );
+      el.append(two);
+    } else {
+      el.append(Object.assign(document.createElement("span"), { className: "text", textContent: it.label }));
+    }
     if (!el.dataset.hint) el.dataset.hintCut = it.label;
-    if (it.off && it.why) el.append(Object.assign(document.createElement("span"), { className: "key", textContent: it.why }));
-    else if (keys) el.append(capsOf(it.action));
+    if (it.glyph && it.on) {
+      const tick = icon("tick"); // i18n-ok: icon name
+      tick.classList.add("tick-end");
+      el.append(tick);
+    } else if (it.off && it.why) {
+      el.append(Object.assign(document.createElement("span"), { className: "key", textContent: it.why }));
+    } else if (keys) {
+      el.append(capsOf(it.action));
+    }
   }
   el.onpointermove = () => document.activeElement !== el && el.focus({ preventScroll: true });
   el.onpointerleave = () => document.activeElement === el && menu?.focus({ preventScroll: true });
@@ -126,7 +203,8 @@ function entry(it, bare = false) {
 export function closeMenu(restore = true) {
   if (!menu) return;
   const [el, done, back] = [menu, closed, opener];
-  menu = closed = renew = opener = null;
+  menu = closed = renew = opener = anchorEl = null;
+  shownSay = null;
   pressed = later = false;
   const inside = el.contains(document.activeElement);
   el.remove();
@@ -147,16 +225,18 @@ function current(el) {
 
 const words = (el) => el.getAttribute("aria-label") ?? el.querySelector(".text").textContent;
 
-// what can be done may have changed: the open menu is made again where it looks different, or goes with its element.
-// Never under a pointer: the click would be lost
+  // the open menu is made again where it looks different, or goes with its element.
+  // Never under a pointer: the click would be lost
 export function renewMenu() {
   if (!menu) return;
   if (pressed) {
     later = true;
     return;
   }
-  const { target, at } = asked;
-  if (!target.isConnected) return closeMenu();
+  if (!asked && !renew) return;
+  const target = asked?.target ?? anchorEl;
+  const at = asked?.at ?? {};
+  if (target && !target.isConnected) return closeMenu();
   const before = menu;
   const chosen = document.activeElement.closest("#menu button");
   const on = chosen && words(chosen);

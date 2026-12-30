@@ -1284,10 +1284,12 @@ server.listen(0, async () => {
     const syncOpened = await syncPage.textContent("#status");
     check(/^\d+ pages?, /.test(syncOpened), `a notebook with sync problems opens: ${syncOpened}`);
     const syncLabel = await syncPage.getAttribute("#sync-button", "aria-label");
-    check(syncLabel === "Sync: 3 sync problems", `the Sync button shows the summary: ${syncLabel}`);
+    check(syncLabel === "Sync: Some files cannot be read", `the Sync button shows the state: ${syncLabel}`);
     check(await syncPage.isHidden("#sync"), "the sync panel starts closed");
     await syncPage.click("#sync-button");
-    check(await syncPage.isVisible("#sync"), "the Sync button opens the panel");
+    await syncPage.waitForSelector("#menu");
+    await syncPage.locator("#menu button").last().click();
+    check(await syncPage.isVisible("#sync"), "Show details opens the panel");
     const problems = await syncPage.$$eval("#sync-lines .problem", (els) => els.map((e) => e.textContent));
     const listed = [image, `log/${nbDevice}/00000001.jsonl`, otherLog].every((p) => problems.some((t) => t.includes(p)));
     check(problems.length === 3 && listed, `the panel lists the three paths: ${problems.join(" | ")}`);
@@ -1308,9 +1310,11 @@ server.listen(0, async () => {
     });
     const refusal = "this device's log cannot be read right now, edits are paused until it can";
     const pausedLabel = await pausedPage.getAttribute("#sync-button", "aria-label");
-    check(pausedLabel === "Sync: 2 sync problems", `paused edits are a sync problem: ${pausedLabel}`);
+    check(pausedLabel === "Sync: Editing is paused", `paused edits show the paused state: ${pausedLabel}`);
     // the panel narrows the canvas: open it first, then close it, so the refusal is what opens it again
     await pausedPage.click("#sync-button");
+    await pausedPage.waitForSelector("#menu");
+    await pausedPage.locator("#menu button").last().click();
     await pausedPage.waitForTimeout(500);
     const pausedBefore = await inked(pausedPage);
     await pausedPage.click("#sync-button");
@@ -1950,7 +1954,7 @@ server.listen(0, async () => {
       });
     const taken = () => touch.evaluate(() => window.__calls.splice(0));
     const shot = () => touch.locator("#canvas").screenshot({ style: PAGE_ONLY });
-    check((await touch.getAttribute("#touch", "aria-label")) === "Touch: draw", "without a pen, touch draws");
+    check((await touch.getAttribute("#touch", "aria-label")) === "Finger draws (auto)", "without a pen, touch draws");
     await drag(tx - 100, ty - 80, 120, 30);
     let got = await taken();
     check(
@@ -1962,7 +1966,7 @@ server.listen(0, async () => {
     await pen("mouseReleased", tx + 20, ty, false);
     got = await taken();
     check(got.length === 2 && got[0][1] === PEN, `the pen draws: ${JSON.stringify(got)}`);
-    check((await touch.getAttribute("#touch", "aria-label")) === "Touch: pan", "after a pen, touch pans");
+    check((await touch.getAttribute("#touch", "aria-label")) === "Finger moves the page (auto)", "after a pen, touch pans");
     const stored = () => touch.evaluate(() => JSON.parse(localStorage.getItem("oxnote-settings")));
     const remembered = await stored();
     check(

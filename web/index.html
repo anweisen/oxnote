@@ -112,7 +112,7 @@
     <button id="fit" data-action="FitWidth" data-icon="fit" data-i18n-hint="cmd_fit_width"></button>
   </div>
   <div id="title"><strong id="identity">oxnote</strong><span id="access" hidden></span></div>
-  <button id="sync-button" data-icon="sync" aria-controls="sync" aria-expanded="false" hidden></button>
+  <button id="sync-button" aria-controls="sync" aria-expanded="false" hidden><span class="glyph" id="sync-glyph"></span></button>
   <button id="settings-button" data-action="Settings" data-i18n-hint="settings" data-icon="gear" aria-haspopup="dialog"></button>
 </header>
 <main>
@@ -125,7 +125,8 @@
       <button id="t-eraser" data-action="Eraser" data-icon="eraser" data-i18n-hint="tool_eraser" aria-pressed="false"></button>
       <button id="t-lasso" data-action="Lasso" data-icon="lasso" data-i18n-hint="tool_lasso" aria-pressed="false"></button>
       <button id="t-text" data-action="Text" data-icon="text" data-i18n-hint="tool_text" aria-pressed="false"></button>
-      <button id="touch" data-icon="touch"></button>
+      <i class="sep" aria-hidden="true"></i>
+      <button id="touch"><span class="glyph" id="touch-glyph"></span></button>
       <div id="pen-row" role="group" data-i18n-aria="pen_settings"></div>
     </div>
     <button id="previous" data-icon="arrow" data-i18n-hint="previous_tools" hidden></button>
@@ -175,6 +176,7 @@
   <aside id="sync" hidden data-i18n-aria="sync">
     <h2 data-i18n="sync"><button id="close-sync" data-i18n-hint="close_sync" data-icon="close"></button></h2>
     <div id="sync-summary"></div>
+    <div id="sync-actions" hidden></div>
     <div id="sync-lines"></div>
   </aside>
 </main>

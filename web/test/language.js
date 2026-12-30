@@ -115,12 +115,20 @@ async function checkLayout(empty) {
       $("#access").hidden = hidden;
       const base = size();
       if (base !== before) fail($("#access"), "resize " + before + " to " + base);
-      for (const warns of [false, true]) {
+      const realSync = viewer.sync_status.bind(viewer);
+      const baseSync = JSON.parse(realSync(window.oxLang.lang()));
+      for (const [state, warns] of [["in_sync", false], ["lost_edits", true], ["paused", true], ["read_error", true]]) {
         const summary = warns ? t.edits_paused.repeat(5) : t.sync;
-        viewer.sync_status = () => JSON.stringify({ summary, warns, lines: [] });
+        const tooltip = baseSync.tooltip;
+        viewer.sync_status = () => JSON.stringify({
+          ...baseSync, state, tooltip, summary, problems: warns ? 1 : 0,
+          warns, can_mark_seen: state === "lost_edits", allow_confirm: !warns, lines: [],
+        });
         sync.click();
-        if (sync.getAttribute("aria-label") !== t.sync_label(summary)
-          || $("#sync-summary").textContent !== t.sync_label(summary)) fail(sync, "missing status");
+        scan("#menu");
+        $("#menu button:last-child").click();
+        if (sync.getAttribute("aria-label") !== tooltip
+          || $("#sync-summary").textContent !== summary) fail(sync, "missing status");
         if (sync.classList.contains("warn") !== warns) fail(sync, "warning");
         if (sync.offsetWidth !== iconWidth) fail(sync, "icon width");
         if (size() !== base) fail(sync, "status resize " + base + " to " + size());
@@ -188,6 +196,8 @@ async function checkLayout(empty) {
     scan("#none");
     $("#clear-filter").click();
     $("#sync-button").click();
+    scan("#menu");
+    $("#menu button:last-child").click();
     scan("#sync");
     $("#close-sync").click();
     notice(() => t.crashed, { problem: true, about: "layout", action: { label: () => t.load_again } });
@@ -650,7 +660,7 @@ const cases = {
     await page.evaluate(() => localStorage.setItem("oxnote-settings", '{"touch":"pan"}'));
     await speaks(page, ["de"]);
     assert.equal(await lang(page), "de");
-    assert.equal(await page.getAttribute("#touch", "data-hint"), "Touch: Verschieben");
+    assert.equal(await page.getAttribute("#touch", "data-hint"), "Finger bewegt die Seite");
   },
 
   async "no part of the page has a text of its own"(page, { open, notebook }) {
@@ -687,8 +697,15 @@ const cases = {
     await page.click("#t-pen");
     await scan("tools");
     await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await scan("sync card");
+    await page.locator("#menu button").last().click();
     await scan("sync");
     await page.click("#close-sync");
+    await page.locator("#touch").click({ button: "right" });
+    await page.waitForSelector("#menu");
+    await scan("touch menu");
+    await page.keyboard.press("Escape");
     for (const target of ["#tree .page", "#tree .section", "#notebook", "#dock", "header", "#stage", "#filter"]) {
       await page.locator(target).first().click({ button: "right", position: { x: 10, y: 10 } });
       await page.waitForSelector("#menu");

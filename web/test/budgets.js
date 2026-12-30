@@ -817,7 +817,11 @@ async function syncPanelWhileDrawing(page, check) {
     v.sync_status = (lang) => (window.__reads++, read(lang));
     window.oxnote.setTool("pen");
   });
-  if (await page.locator("#sync").isHidden()) await page.locator("#sync-button").click();
+  if (await page.locator("#sync").isHidden()) {
+    await page.locator("#sync-button").click();
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
+  }
   await quiet(page);
   const box = await page.locator("#canvas").boundingBox();
   const reads = async (action) => {

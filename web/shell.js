@@ -404,6 +404,8 @@ function menuFor(target, at) {
     }, { name: () => fullName(stuckItem()) });
   }
   if (target.closest("#pane")) return keep(() => t.page_list, () => (app.notebook() === nb ? treeMenu() : null));
+  if (target.closest("#sync-button")) return app.syncCard?.(at);
+  if (target.closest("#touch")) return app.touchCard?.(at);
   if (target.closest("#dock")) return keep(() => t.tools, dockMenu);
   if (target.closest("header")) {
     const pid = currentItem()?.id ?? null;

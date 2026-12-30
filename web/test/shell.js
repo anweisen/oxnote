@@ -349,6 +349,8 @@ const cases = {
     await pickFolder(page, notebook);
     await page.setViewportSize({ width: 800, height: 800 });
     await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
     assert.equal((await focused(page)).id, "close-sync", "opened by the user");
     await page.keyboard.press("Escape");
     await page.click("#t-text");
@@ -373,6 +375,160 @@ const cases = {
     await page.setViewportSize({ width: 360, height: 800 });
     await page.evaluate(() => document.getElementById("sync-button").classList.add("warn"));
     assert.equal(await page.getByRole("button", { name: /^Sync: \S/ }).count(), 1);
+  },
+
+  async "sync icon shows each state, keeps header height fixed, animates, interrupts, respects reduced motion and skips during a stroke"(
+    page,
+    { open, pickFolder, notebook },
+  ) {
+    // Read-only OneNote import shows the lock icon
+    await open(page, "testdata/onenote-rs/New Section Group");
+    assert.equal(await page.isVisible("#sync-button"), true, "OneNote import shows sync icon");
+    assert.equal(await page.getAttribute("#sync-button", "data-state"), "read_only");
+    assert.equal(await page.getAttribute("#sync-button", "aria-label"), "Sync: View only");
+
+    await pickFolder(page, notebook);
+    assert.equal(await page.getAttribute("#sync-button", "data-state"), "in_sync");
+    assert.equal(await page.getAttribute("#sync-button", "aria-label"), "Sync: Up to date");
+
+    const baseRect = await page.evaluate(() => {
+      const h = document.querySelector("header").getBoundingClientRect();
+      const b = document.getElementById("sync-button").getBoundingClientRect();
+      return { headerH: h.height, w: b.width, h: b.height };
+    });
+
+    // Check all 8 states: distinct SVG paths and zero header/button size shift
+    const allStates = ["in_sync", "waiting", "on_device", "browser_only", "lost_edits", "read_error", "paused", "read_only"];
+    const seenPaths = new Set();
+    for (const st of allStates) {
+      const info = await page.evaluate((st) => {
+        window.oxnote.previewSyncState(st, false);
+        const paths = [...document.querySelectorAll("#sync-glyph svg")].map((s) => s.dataset.d).join("|");
+        const h = document.querySelector("header").getBoundingClientRect();
+        const b = document.getElementById("sync-button").getBoundingClientRect();
+        return { paths, headerH: h.height, w: b.width, h: b.height };
+      }, st);
+      assert.ok(info.paths.length > 0, `${st} has paths`);
+      seenPaths.add(info.paths);
+      assert.deepEqual({ headerH: info.headerH, w: info.w, h: info.h }, baseRect, `${st} keeps size`);
+    }
+    assert.equal(seenPaths.size, allStates.length, "every state has a distinct icon");
+
+    // Live animation runs on state change and interrupts cleanly without orphaned layers
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.evaluate(() => window.oxnote.previewSyncState("in_sync", false));
+    const animCount = await page.evaluate(() => {
+      window.oxnote.previewSyncState("lost_edits", true);
+      return document.getElementById("sync-glyph").getAnimations({ subtree: true }).length;
+    });
+    assert.ok(animCount > 0, "state change starts animations");
+    // Interrupt mid-flight to another state and wait for completion
+    await page.waitForTimeout(120);
+    await page.evaluate(() => window.oxnote.previewSyncState("waiting", true));
+    await page.waitForFunction(
+      () => document.getElementById("sync-glyph").getAnimations({ subtree: true }).length === 0,
+      null,
+      { timeout: 3000 },
+    );
+    const settled = await page.evaluate(() => ({
+      svgs: document.querySelectorAll("#sync-glyph svg").length,
+      anims: document.getElementById("sync-glyph").getAnimations({ subtree: true }).length,
+      state: document.getElementById("sync-button").dataset.state,
+    }));
+    assert.deepEqual(settled, { svgs: 2, anims: 0, state: "waiting" }, "interrupted transition settles cleanly");
+
+    // Reduced motion skips animation immediately
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const reducedAnims = await page.evaluate(() => {
+      window.oxnote.previewSyncState("paused", true);
+      return {
+        svgs: document.querySelectorAll("#sync-glyph svg").length,
+        anims: document.getElementById("sync-glyph").getAnimations({ subtree: true }).length,
+      };
+    });
+    assert.deepEqual(reducedAnims, { svgs: 2, anims: 0 }, "reduced motion shows result at once");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    // No animation starts while a stroke is being drawn
+    await page.click("#t-pen");
+    const box = await page.locator("#canvas").boundingBox();
+    await page.mouse.move(box.x + 120, box.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 160, box.y + 130);
+    const duringStroke = await page.evaluate(() => {
+      window.oxnote.previewSyncState("read_error", true);
+      return document.getElementById("sync-glyph").getAnimations({ subtree: true }).length;
+    });
+    await page.mouse.up();
+    assert.equal(duringStroke, 0, "no sync animation starts during a stroke");
+
+    // Live announcement fires once per state change and not on repeated identical status
+    const announced = await page.evaluate(async () => {
+      const statusEl = document.getElementById("status");
+      const viewer = window.oxnote.viewer();
+      const orig = viewer.sync_status.bind(viewer);
+      let count = 0;
+      const obs = new MutationObserver(() => count++);
+      obs.observe(statusEl, { childList: true, characterData: true, subtree: true });
+      const fake = (state, tooltip) => JSON.stringify({
+        state, name: tooltip, tooltip, means: "m", todo: null, summary: "s", problems: 0, warns: true,
+        can_mark_seen: false, allow_confirm: true, actions: [{ id: "show_details", icon: "info", label: "Show details" }],
+        lines: [],
+      });
+      viewer.sync_status = () => fake("waiting", "Sync: Waiting for files");
+      window.dispatchEvent(new Event("oxnote-language"));
+      const afterFirst = count;
+      window.dispatchEvent(new Event("oxnote-language"));
+      const afterRepeat = count;
+      viewer.sync_status = orig;
+      obs.disconnect();
+      return { afterFirst, afterRepeat };
+    });
+    assert.equal(announced.afterRepeat, announced.afterFirst, "same state is not announced twice");
+  },
+
+  async "touch switch toggles draw and pan with fixed size, finger stays and sign blends"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    const before = await page.evaluate(() => {
+      const b = document.getElementById("touch");
+      const pen = document.getElementById("t-pen").getBoundingClientRect();
+      const r = b.getBoundingClientRect();
+      const finger = document.querySelector("#touch-glyph svg");
+      return {
+        w: r.width,
+        h: r.height,
+        penH: pen.height,
+        draws: b.getAttribute("aria-pressed"),
+        hint: b.dataset.hint,
+        fingerD: finger?.dataset.d,
+      };
+    });
+    assert.equal(before.w, before.h, "touch button is square");
+    assert.equal(before.h, before.penH, "same height as neighbours");
+    assert.equal(before.draws, "true");
+    assert.equal(before.hint, "Finger draws (auto)");
+    // Click toggles to explicit pan, keeping the finger SVG element and button dimensions unchanged
+    const after = await page.evaluate(() => {
+      const fingerBefore = document.querySelector("#touch-glyph svg");
+      document.getElementById("touch").click();
+      const b = document.getElementById("touch");
+      const r = b.getBoundingClientRect();
+      const svgs = [...document.querySelectorAll("#touch-glyph svg")];
+      return {
+        w: r.width,
+        h: r.height,
+        draws: b.getAttribute("aria-pressed"),
+        on: b.classList.contains("on"),
+        hint: b.dataset.hint,
+        sameFingerNode: svgs.includes(fingerBefore),
+      };
+    });
+    assert.equal(after.w, before.w);
+    assert.equal(after.h, before.h);
+    assert.equal(after.draws, "false");
+    assert.equal(after.on, false);
+    assert.equal(after.hint, "Finger moves the page");
+    assert.equal(after.sameFingerNode, true, "finger layer stays still while sign blends");
   },
 
   async "a notebook opened while the drawer is closed starts at its top"(page) {
@@ -518,6 +674,8 @@ async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) 
   await penStroke(page, 0.4, 0.3);
   assert.ok(await page.isEnabled("#save"));
   await page.click("#sync-button");
+  await page.waitForSelector("#menu");
+  await page.locator("#menu button").last().click();
   await page.keyboard.press("Control+s");
   await page.evaluate(() => window.oxnote.saves());
   const saved = await page.isDisabled("#save");
@@ -526,7 +684,11 @@ async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) 
   const contained = await page.evaluate(() => document.activeElement.id === "close-sync");
   await page.keyboard.press("Escape");
   const restored = await page.evaluate(() => document.activeElement.id === "sync-button");
-  if (await page.isHidden("#sync")) await page.click("#sync-button");
+  if (await page.isHidden("#sync")) {
+    await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
+  }
   await page.click("#navigation");
   const exclusive = await page.isHidden("#sync") && await page.isVisible("#tree");
   await page.setViewportSize({ width: 1200, height: 800 });
@@ -571,6 +733,8 @@ async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) 
   assert.ok(pending.length && String(await edits()) === String(pending) && await page.isDisabled("#save"),
     "changing appearance keeps the unsaved files in this tab");
   await page.click("#sync-button");
+  await page.waitForSelector("#menu");
+  await page.locator("#menu button").last().click();
   await page.keyboard.press("Escape");
   assert.ok(await page.evaluate(() => document.activeElement.id === "sync-button"),
     "Escape returns focus to Sync");

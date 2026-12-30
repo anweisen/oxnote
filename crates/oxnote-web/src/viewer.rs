@@ -37,7 +37,7 @@ use crate::notebook::{
   tree_from_index,
 };
 use crate::pen;
-use crate::said::{self, Reason, Why, sync_json};
+use crate::said::{self, Reason, Why, read_only_sync_json, sync_json, touch_menu_json};
 use crate::scroll;
 use crate::settings::merge;
 use crate::shortcuts;
@@ -249,6 +249,8 @@ pub struct Viewer {
   switch: Option<Switch>,
   /// The GPU side given up, until [`Self::drop_retired`].
   retired: Option<Switch>,
+  /// Lost conflicts marked as seen for the open notebook on this device.
+  seen_conflicts: oxnote_store::SeenConflicts,
 }
 
 /// A canvas element and its device.
@@ -568,6 +570,7 @@ impl Viewer {
       changes: 0,
       switch: None,
       retired: None,
+      seen_conflicts: oxnote_store::SeenConflicts::default(),
     })
   }
 
@@ -1177,15 +1180,45 @@ impl Viewer {
     }
   }
 
-  /// The sync status of a notebook folder as JSON `{summary, problems, warns, lines: [{level, text}]}` (`level`: `ok`,
-  /// `info`, `problem`) in the language of the tag `lang`; `None` for OneNote files.
+  /// The sync status of the open notebook as JSON (resolved state, `problems`, copy, shared actions and detail lines)
+  /// in `lang`; `None` when no notebook is open.
   pub fn sync_status(&self, lang: &str) -> Option<String> {
     let opened = self.opened.as_ref()?;
-    let status = opened.sync_status()?;
+    let lang = said::language(lang);
+    let Some(status) = opened.sync_status() else {
+      return Some(read_only_sync_json(lang));
+    };
     let header = opened.editor.store().and_then(Store::header_error);
     let none = Default::default();
     let reasons = opened.unreadable().unwrap_or(&none);
-    Some(sync_json(said::language(lang), status, header.as_ref(), reasons))
+    Some(sync_json(lang, status, header.as_ref(), reasons, &self.seen_conflicts))
+  }
+
+  /// The open notebook's stable UUID string (for per-notebook browser storage), `None` for imports or when closed.
+  pub fn notebook_id(&self) -> Option<String> {
+    self
+      .opened
+      .as_ref()
+      .and_then(|o| o.editor.store())
+      .map(|s| s.notebook_id().0.to_string())
+  }
+
+  /// Loads lost conflicts already marked as seen for the open notebook from browser storage JSON.
+  pub fn set_seen_conflicts(&mut self, json: &str) {
+    self.seen_conflicts = oxnote_store::SeenConflicts::parse_json(json);
+  }
+
+  /// Marks every currently active lost conflict as seen and returns the updated JSON to persist.
+  pub fn mark_conflicts_seen(&mut self) -> String {
+    if let Some(status) = self.opened.as_ref().and_then(|o| o.sync_status()) {
+      self.seen_conflicts.mark_seen(&status);
+    }
+    self.seen_conflicts.to_json()
+  }
+
+  /// Touch switch tooltip, active mode and shared menu entries as JSON in `lang`.
+  pub fn touch_menu(&self, lang: &str) -> String {
+    touch_menu_json(said::language(lang), self.router.mode(), self.router.touch_draws())
   }
 
   /// How many operations the open notebook folder has: while that stays, no edit changed the sync status.

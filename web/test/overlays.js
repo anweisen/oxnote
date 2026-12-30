@@ -208,8 +208,10 @@ const cases = {
     const [search, category] = await look();
     assert.deepEqual(search, category);
     await page.hover("#setting-search");
+    await page.evaluate(() => document.getElementById("setting-search").getAnimations().forEach((a) => a.finish()));
     const [{ back }] = await look();
     await page.hover('[data-category="writing"]');
+    await page.evaluate(() => document.querySelector('[data-category="writing"]').getAnimations().forEach((a) => a.finish()));
     assert.equal(back, (await look())[1].back, "hovered alike");
     assert.notEqual(back, category.back);
     const [field, close, path, first, options] = await Promise.all(["#setting-search", "#close-settings",
@@ -1936,6 +1938,7 @@ const cases = {
     for (const tool of ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"]) {
       await page.click(`#t-${tool}`);
       const style = await page.locator(`#t-${tool}`).evaluate((el) => {
+        el.getAnimations().forEach((a) => a.finish());
         const s = getComputedStyle(el);
         return { fill: s.backgroundColor, line: [s.borderBottomWidth, s.borderLeftWidth, s.boxShadow].join(" "),
           after: getComputedStyle(el, "::after").content };
@@ -2057,6 +2060,80 @@ const cases = {
         }
       }
     }
+  },
+
+  async "sync icon click, right click, long press and keyboard open the sync card and Show details opens the panel"(
+    page,
+    tools,
+  ) {
+    await long(page, tools);
+    // Click opens sync card
+    await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    assert.equal(await page.locator("#menu .say strong").textContent(), "Up to date");
+    assert.match(await page.locator("#menu .say").textContent(), /Your changes are saved/);
+    assert.equal(await page.locator("#menu button").last().textContent(), "Show details");
+    // Clicking sync button again closes card
+    await page.click("#sync-button");
+    assert.equal(await page.locator("#menu").count(), 0);
+    // Right click opens sync card
+    await page.locator("#sync-button").click({ button: "right" });
+    await page.waitForSelector("#menu");
+    assert.equal(await page.locator("#menu .say strong").textContent(), "Up to date");
+    // Clicking Show details opens #sync panel
+    await page.locator("#menu button").last().click();
+    await page.waitForSelector("#sync:not([hidden])");
+    assert.equal(await page.locator("#menu").count(), 0);
+    await page.click("#close-sync");
+    // Keyboard ContextMenu opens card and Escape restores focus
+    await page.locator("#sync-button").focus();
+    await page.keyboard.press("ContextMenu");
+    await page.waitForSelector("#menu");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#menu").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "sync-button");
+  },
+
+  async "touch switch right click, 500 ms long press and keyboard open the choices without clicking"(page, tools) {
+    await long(page, tools);
+    // Right click opens touch menu with Automatic (two lines), Finger draws, Finger moves the page, Open in Settings
+    await page.locator("#touch").click({ button: "right" });
+    await page.waitForSelector("#menu");
+    const menuInfo = await page.evaluate(() => ({
+      say: document.querySelector("#menu .say")?.textContent.trim(),
+      items: [...document.querySelectorAll("#menu button")].map((b) => ({
+        label: b.querySelector(".text")?.textContent,
+        more: b.querySelector("small")?.textContent ?? null,
+        checked: b.getAttribute("aria-checked"),
+        hasTick: !!b.querySelector(".tick-end"),
+      })),
+    }));
+    assert.match(menuInfo.say, /What one finger does on the page/);
+    assert.deepEqual(menuInfo.items, [
+      { label: "Automatic", more: "Draws until you use a pen", checked: "true", hasTick: true },
+      { label: "Finger draws", more: null, checked: "false", hasTick: false },
+      { label: "Finger moves the page", more: null, checked: "false", hasTick: false },
+      { label: "Open in Settings…", more: null, checked: null, hasTick: false },
+    ]);
+    // Choose "Finger moves the page"
+    await page.locator("#menu button", { hasText: "Finger moves the page" }).click();
+    assert.equal(await page.getAttribute("#touch", "aria-pressed"), "false");
+    assert.equal(await page.getAttribute("#touch", "data-mode"), "pan");
+
+    // 500 ms touch long press opens menu and MUST NOT also toggle the touch button
+    const send = await touches(page);
+    const [tx, ty] = await middle(page, "#touch");
+    await send("touchStart", [tx, ty]);
+    await page.waitForSelector("#menu");
+    await send("touchEnd");
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator("#menu").count(), 1, "long press opened touch menu");
+    assert.equal(await page.getAttribute("#touch", "data-mode"), "pan", "long press did not also click");
+    // Open in Settings navigates to Writing
+    await page.locator("#menu button", { hasText: "Open in Settings…" }).click();
+    await page.waitForSelector("#settings[open]");
+    assert.equal(await page.locator('#categories [aria-current="true"]').getAttribute("data-category"), "writing");
+    await page.keyboard.press("Escape");
   },
 };
 

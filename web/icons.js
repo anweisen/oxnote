@@ -46,6 +46,203 @@ const paths = {
   warning: "M12 4L2.5 20h19zM12 10v5M12 17.5v.1",
 };
 
+// Shared 24-unit sync and touch paths and motion values; checked against `oxnote_editor::{icons, motion}` by Rust tests.
+const CIRCLE_FRAME = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0";
+const FOLDER_FRAME = "M11 19H2V5h7l3 3h9v2";
+
+// [frame, sign, tone, roundSign, frameless]
+export const SYNC_ICONS = {
+  in_sync: [CIRCLE_FRAME, "M7.5 12.5l3 3 6-6.5", "dim", false, false],
+  waiting: [CIRCLE_FRAME, "M12 7v5l3.5 2.5", "warn", true, false],
+  on_device: [FOLDER_FRAME, "M15 20.3a4 4 0 1 0-.7-3.8M14 13v3.5h3.5", "warn", true, false],
+  browser_only: ["M3 4h18v16H3z", "M3 9h18M9 14.5h6", "accent", false, false],
+  lost_edits: [
+    "M12 21v-7",
+    "M12 14L4 4.5M12 14l8-9.5M4 4.5V10M4 4.5h5.5M20 4.5V10M20 4.5h-5.5",
+    "bad",
+    false,
+    true,
+  ],
+  read_error: ["M12 4L2.5 20h19z", "M12 10v5M12 17.5v.1", "bad", false, false],
+  paused: ["M8.5 3h7L21 8.5v7L15.5 21h-7L3 15.5v-7z", "M10 9v6M14 9v6", "bad", false, false],
+  read_only: ["M4 10.5h16V21H4z", "M7.5 10.5V7.5a4.5 4.5 0 0 1 9 0v3M12 14.5v2.5", "dim", false, false],
+};
+
+const FINGER = "M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-6q0-2.5 2.6-1z";
+export const TOUCH_ICONS = {
+  auto: [FINGER, "M6.2 12a6.5 6.5 0 1 1 11.6 0", "", false, false],
+  draw: [FINGER, "M2.5 7C4 1.5 6.5 1.5 7 4s2.5 3 4 0 4-2 4.5 0 2.5 2 5.5-1.5", "", false, false],
+  pan: [FINGER, "M3 5h18M6 2L3 5l3 3M18 2l3 3-3 3", "", false, false],
+};
+
+export const MOTION = {
+  pressMs: 120,
+  pressScale: 0.92,
+  clickMs: 180,
+  menuOpenMs: 150,
+  menuStartScale: 0.97,
+  tooltipShowMs: 125,
+  confirmMs: 200,
+  confirmScale: 0.86,
+  stateChangeMs: 600,
+  easeOut: "cubic-bezier(.23, 1, .32, 1)",
+  stepCurve: "cubic-bezier(.3, 0, .3, 1)",
+  goneScale: 0.72,
+  goneBlurPx: 1.5,
+  turnEndMs: 300,
+  turnScale: 0.8,
+  turnBlurPx: 0.5,
+  turnDeg: 90,
+  turnRoundDeg: 270,
+  frameOutFrac: 0.55,
+  frameInDelayFrac: 0.1,
+  markBlendDelayFrac: 0.2,
+  signDrawStartMs: 240,
+  signDrawDurationMs: 360,
+  lostStem: [180, 170],
+  lostArms: [290, 190],
+  lostHeads: [420, 180],
+};
+
+const LOST_STEPS = {
+  [SYNC_ICONS.lost_edits[0]]: [MOTION.lostStem],
+  [SYNC_ICONS.lost_edits[1]]: [
+    MOTION.lostArms,
+    MOTION.lostArms,
+    MOTION.lostHeads,
+    MOTION.lostHeads,
+    MOTION.lostHeads,
+    MOTION.lostHeads,
+  ],
+};
+
+const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const GONE = { opacity: 0, transform: `scale(${MOTION.goneScale})`, filter: `blur(${MOTION.goneBlurPx}px)` };
+const HERE = { opacity: 1, transform: "scale(1)", filter: "blur(0)" };
+
+function drawn(d) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("fill", "none");
+  s.setAttribute("stroke", "currentColor");
+  s.setAttribute("stroke-width", "1.7");
+  s.setAttribute("stroke-linecap", "round");
+  s.setAttribute("stroke-linejoin", "round");
+  s.setAttribute("aria-hidden", "true");
+  for (const line of LOST_STEPS[d] ? d.match(/M[^M]+/g) : [d]) {
+    const p = document.createElementNS(s.namespaceURI, "path");
+    p.setAttribute("d", line);
+    p.setAttribute("pathLength", "1");
+    s.append(p);
+  }
+  s.dataset.d = d;
+  return s;
+}
+
+// Morphs a two-layer glyph (`[frame, sign, tone, roundSign, frameless]`) from what is currently on screen.
+// `isStateChange`: 600 ms three-step morph; false: 180 ms blend leaving shared parts (finger) still.
+export function morph(box, [frame, sign, tone, roundSign = false, frameless = false], time = 0, isStateChange = false) {
+  const quick = !time || still() || !box.children.length;
+  box.style.transition = quick ? "" : `color ${time}ms ease`;
+  box.style.color = tone ? `var(--${tone})` : "";
+  const wanted = [frame, sign].filter(Boolean);
+  const live = [...box.children];
+  for (const s of live) {
+    if (wanted.includes(s.dataset.d)) continue;
+    if (!s.dataset.d) {
+      if (quick) {
+        for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
+        s.remove();
+      }
+      continue;
+    }
+    const cs = quick ? null : getComputedStyle(s);
+    const now = cs && {
+      opacity: cs.opacity,
+      transform: cs.transform === "none" ? "scale(1)" : cs.transform,
+      filter: cs.filter === "none" ? "blur(0)" : cs.filter,
+    };
+    for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
+    if (quick) {
+      s.remove();
+      continue;
+    }
+    const open = s.dataset.open === "1";
+    const turns = isStateChange && (s.dataset.part === "sign" || open);
+    const deg = s.dataset.round === "1" ? MOTION.turnRoundDeg : MOTION.turnDeg;
+    const frames = turns
+      ? [
+        now,
+        { opacity: open ? 0.6 : 1, offset: 0.5 },
+        { opacity: 0, transform: `rotate(${deg}deg) scale(${MOTION.turnScale})`, filter: `blur(${MOTION.turnBlurPx}px)` },
+      ]
+      : [now, GONE];
+    const duration = turns ? Math.round(time * (MOTION.turnEndMs / MOTION.stateChangeMs)) : Math.round(time * MOTION.frameOutFrac);
+    s.animate(frames, { duration, easing: "ease-in-out", fill: "forwards" }).onfinish = () => s.remove();
+    s.dataset.d = "";
+  }
+  for (const d of wanted) {
+    if (live.some((s) => s.dataset.d === d)) continue;
+    const s = box.appendChild(drawn(d));
+    s.dataset.part = d === sign ? "sign" : "frame";
+    if (d === sign && roundSign) s.dataset.round = "1";
+    if (frameless) s.dataset.open = "1";
+    if (quick) continue;
+    if (isStateChange && LOST_STEPS[d]) {
+      const scale = time / MOTION.stateChangeMs;
+      LOST_STEPS[d].forEach(([at, dur], i) => {
+        s.children[i].animate(
+          [
+            { strokeDasharray: 1, strokeDashoffset: 1, opacity: 0 },
+            { opacity: 1, offset: 0.1 },
+            { strokeDasharray: 1, strokeDashoffset: 0, opacity: 1 },
+          ],
+          { duration: Math.round(dur * scale), delay: Math.round(at * scale), easing: MOTION.stepCurve, fill: "backwards" },
+        );
+      });
+    } else if (isStateChange && d === sign) {
+      const scale = time / MOTION.stateChangeMs;
+      const opts = {
+        duration: Math.round(MOTION.signDrawDurationMs * scale),
+        delay: Math.round(MOTION.signDrawStartMs * scale),
+        easing: MOTION.easeOut,
+        fill: "backwards",
+      };
+      s.firstChild.animate([{ strokeDasharray: 1, strokeDashoffset: 1 }, { strokeDasharray: 1, strokeDashoffset: 0 }], opts);
+      s.animate([{ opacity: 0 }, { opacity: 1, offset: 0.08 }, { opacity: 1 }], opts);
+    } else {
+      const delayFrac = d === sign && frame ? MOTION.markBlendDelayFrac : MOTION.frameInDelayFrac;
+      s.animate([GONE, HERE], {
+        duration: Math.round(time * (1 - delayFrac)),
+        delay: Math.round(time * delayFrac),
+        easing: MOTION.easeOut,
+        fill: "backwards",
+      });
+    }
+  }
+}
+
+// Finishes any running glyph animations immediately (e.g. when a stroke starts).
+export function finishGlyph(box) {
+  if (!box) return;
+  for (const s of [...box.children]) {
+    const leaving = !s.dataset.d;
+    for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
+    if (leaving) s.remove();
+  }
+  for (const anim of box.getAnimations()) anim.cancel();
+}
+
+// Ctrl+S confirmation: one short press of the sync icon to 0.86 in 200 ms.
+export function confirmPress(box) {
+  if (!box || still()) return;
+  for (const anim of box.getAnimations()) anim.cancel();
+  box.animate(
+    [{ transform: "scale(1)" }, { transform: `scale(${MOTION.confirmScale})` }, { transform: "scale(1)" }],
+    { duration: MOTION.confirmMs, easing: "ease-in-out" },
+  );
+}
+
 // the same drawing as a mask for CSS, `solid`: with its inside
 export const maskOf = (name, solid = false) => {
   const look = `fill='${solid ? "#000" : "none"}' stroke='#000' stroke-width='2'`;

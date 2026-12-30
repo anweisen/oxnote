@@ -5,9 +5,11 @@ import init, { Gpu, Viewer, build_info } from "./pkg/oxnote_web.js";
 import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
+import { MOTION, SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, morph } from "./icons.js";
 import { actionOf, focusedByKey, heldWith, keysReady } from "./keys.js";
+import { closeMenu, menuAnchor, openMenu, renewMenu } from "./menu.js";
 import { ask, modalOpen } from "./modal.js";
-import { hintsInput } from "./hints.js";
+import { dismissHint, hintsInput } from "./hints.js";
 import { holdNotices, notice, noticed, solved, sentence } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
 import { closeSettings, listShortcuts, openSettings, renderPressure, renderTouch, settingsOpen } from "./settings.js";
@@ -561,31 +563,119 @@ function controls() {
 let syncStale = false;
 // the operations the notebook had then
 let syncOps = 0;
+// last resolved sync JSON and state, so animations and live announcements fire only on a real change
+let lastSync = null;
+let lastSyncState = null;
+let lastTouchDraws = null;
+
+function readSeenMap() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("oxnote-seen-conflicts") || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSeenConflicts() {
+  const nb = viewer?.notebook_id();
+  if (!nb) {
+    viewer?.set_seen_conflicts("[]");
+    return;
+  }
+  const map = readSeenMap();
+  const list = Array.isArray(map[nb]) ? map[nb] : [];
+  viewer.set_seen_conflicts(JSON.stringify(list));
+}
+
+function markConflictsSeen() {
+  const nb = viewer?.notebook_id();
+  if (!nb) return;
+  const json = viewer.mark_conflicts_seen();
+  try {
+    const map = readSeenMap();
+    map[nb] = JSON.parse(json);
+    localStorage.setItem("oxnote-seen-conflicts", JSON.stringify(map));
+  } catch (e) {
+    console.warn("seen conflicts not saved", e);
+  }
+  updateSync(true);
+}
+
+function retrySyncNow() {
+  const notebook = opens;
+  if (folder) {
+    saving = saving
+      .then(() => notebook === opens && followFolder(notebook))
+      .then(() => notebook === opens && save(true))
+      .catch(() => {});
+  } else {
+    updateSync(true);
+  }
+}
 
 // the open side panel follows edits and arriving assets with the frame that shows them, but not while a stroke is drawn
 function syncAfterEdits() {
-  if ($("sync").hidden || inking || !(syncStale || viewer.op_count() !== syncOps)) return;
-  updateSync();
+  if (inking || (!syncStale && ($("sync").hidden || viewer.op_count() === syncOps))) return;
+  updateSync(true);
 }
 
-// the sync status of the open notebook folder: the header button's label and, while open, the side panel's lines
-// (none for OneNote files)
-function updateSync() {
+function renderSyncActions(s) {
+  const box = $("sync-actions");
+  const buttons = [];
+  if (s.can_mark_seen) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "plain";
+    b.dataset.syncAction = "mark_seen";
+    b.textContent = t.sync_mark_seen;
+    b.onclick = markConflictsSeen;
+    buttons.push(b);
+  }
+  if (s.state === "paused" || s.state === "on_device") {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "plain";
+    b.dataset.syncAction = "retry";
+    b.textContent = t.sync_retry_now;
+    b.onclick = retrySyncNow;
+    buttons.push(b);
+  }
+  box.hidden = !buttons.length;
+  box.replaceChildren(...buttons);
+}
+
+// the sync status of the open notebook: the header icon, its tooltip, accessible name, and while open, the side panel
+function updateSync(animate = true) {
   const json = viewer?.sync_status(lang());
   syncStale = false;
   syncOps = viewer?.op_count();
   const button = $("sync-button");
   button.hidden = !json;
   if (!json) {
+    lastSync = null;
+    lastSyncState = null;
     button.setAttribute("aria-expanded", "false");
     button.classList.remove("on");
+    delete button.dataset.state;
+    $("sync-glyph").replaceChildren();
     $("sync").hidden = true;
     return;
   }
   const s = JSON.parse(json);
-  button.dataset.hint = $("sync-summary").textContent = t.sync_label(s.summary);
-  button.setAttribute("aria-label", button.dataset.hint);
+  const changed = lastSyncState !== null && lastSyncState !== s.state;
+  const move = animate && changed && !inking;
+  lastSync = s;
+  lastSyncState = s.state;
+  morph($("sync-glyph"), SYNC_ICONS[s.state], move ? MOTION.stateChangeMs : 0, true);
+  button.dataset.state = s.state;
+  button.dataset.hint = s.tooltip;
+  button.setAttribute("aria-label", s.tooltip);
   button.classList.toggle("warn", s.warns);
+  if (changed) $("status").textContent = s.tooltip;
+  if (menuAnchor() === button) renewMenu();
+  $("sync-summary").textContent = s.summary;
+  renderSyncActions(s);
   if ($("sync").hidden) return;
   $("sync-lines").replaceChildren(
     ...s.lines.map((line) => {
@@ -597,12 +687,81 @@ function updateSync() {
   );
 }
 
-function showSync(open) {
+function showSync(open, focusClose = false) {
   $("sync-button").setAttribute("aria-expanded", open);
   $("sync").hidden = !open;
   if (open) panelOpened();
   $("sync-button").classList.toggle("on", open);
-  updateSync();
+  updateSync(false);
+  if (open && focusClose) $("close-sync").focus();
+}
+
+function openSyncCard({ keyboard = false } = {}) {
+  const button = $("sync-button");
+  const json = viewer?.sync_status(lang());
+  if (!json) return;
+  const build = () => {
+    const cur = viewer?.sync_status(lang());
+    if (!cur) return closeMenu();
+    const s = JSON.parse(cur);
+    const items = s.actions.map((a) => ({
+      label: a.label,
+      icon: a.icon,
+      run: () => {
+        if (a.id === "mark_seen") markConflictsSeen();
+        else if (a.id === "retry") retrySyncNow();
+        else if (a.id === "show_details") showSync(true, true);
+      },
+    }));
+    openMenu(items, {
+      anchor: button,
+      label: s.tooltip,
+      say: { glyph: SYNC_ICONS[s.state], name: s.name, lines: [s.means, s.todo] },
+      keyboard,
+      renew: build,
+    });
+  };
+  dismissHint();
+  build();
+}
+
+function openTouchCard({ keyboard = false } = {}) {
+  if (!viewer) return;
+  const button = $("touch");
+  const build = () => {
+    if (!viewer) return closeMenu();
+    const tm = JSON.parse(viewer.touch_menu(lang()));
+    const items = [];
+    for (const entry of tm.entries) {
+      if (entry.kind === "mode") {
+        items.push({
+          label: entry.label,
+          more: entry.why ?? undefined,
+          glyph: TOUCH_ICONS[entry.mode],
+          on: entry.selected,
+          run: () => {
+            viewer.set_touch_mode(entry.mode);
+            saveSettings();
+          },
+        });
+      } else if (entry.kind === "settings") {
+        items.push("-", {
+          label: entry.label,
+          icon: "gear",
+          run: () => showSettings("writing"),
+        });
+      }
+    }
+    openMenu(items, {
+      anchor: button,
+      label: t.touch,
+      say: { lines: [tm.say] },
+      keyboard,
+      renew: build,
+    });
+  };
+  dismissHint();
+  build();
 }
 
 // never under a stroke: once it has ended
@@ -745,6 +904,8 @@ shell({
   fingerPans: () => !!viewer && !inking && pointersDown.size === 0 && (selectedTool() === "hand" || !viewer.touch_draws()),
   letGo: (id) => pointersDown.drop(id),
   closePanels: () => !$("sync").hidden && showSync(false),
+  syncCard: (at) => openSyncCard(at),
+  touchCard: (at) => openTouchCard(at),
   openSettings: showSettings,
   touchMode: () => JSON.parse(viewer?.settings() ?? "{}").touch ?? "auto",
   setTouchMode: (mode) => {
@@ -1294,7 +1455,9 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     status(whyOf(e), "problem", { about: "open" });
   }
   controls();
-  updateSync();
+  lastSyncState = null;
+  loadSeenConflicts();
+  updateSync(false);
   afterEdit();
   if (answered && mayStillWrite()) {
     const notebook = opens;
@@ -2014,7 +2177,10 @@ async function writeBack(notebook, pressed, refused, pending) {
         status(() => t.saved_files(count), pressed ? "result" : "quiet", { shown, about: "saved" });
       } else status(() => t.saved_but_name({ n: count, name: refused }), "problem", { about: "save" });
     } else if (waited) status(() => t.log_back, "result", { about: "right" });
-    updateSync();
+    updateSync(true);
+    if (pressed && refused === null && !moved() && !waitsForLog() && lastSync?.allow_confirm && !inking) {
+      confirmPress($("sync-glyph"));
+    }
   } catch (e) {
     // a new try with nothing to save fails without a word: it was said when writing paused
     const later = right.state === "paused" && !moved();
@@ -2129,7 +2295,7 @@ function storedSettings() {
 function loadSettings() {
   seenSettings = storedSettings();
   viewer.set_settings(seenSettings);
-  touchButton();
+  touchButton(false);
   renderPressure();
 }
 
@@ -2198,11 +2364,21 @@ function writeSettings(leaving = false) {
   if (others) settingsChanged();
 }
 
-function touchButton() {
-  const draws = viewer.touch_draws();
-  $("touch").dataset.hint = draws ? t.touch_draw : t.touch_pan;
-  $("touch").setAttribute("aria-label", $("touch").dataset.hint);
-  $("touch").setAttribute("aria-pressed", draws);
+function touchButton(animate = true) {
+  const tm = JSON.parse(viewer.touch_menu(lang()));
+  const draws = tm.draws;
+  const changed = lastTouchDraws !== null && lastTouchDraws !== draws;
+  const move = animate && changed && !inking;
+  lastTouchDraws = draws;
+  morph($("touch-glyph"), TOUCH_ICONS[draws ? "draw" : "pan"], move ? MOTION.clickMs : 0, false);
+  const button = $("touch");
+  button.dataset.hint = tm.tooltip;
+  button.dataset.mode = tm.mode;
+  button.dataset.draws = String(draws);
+  button.setAttribute("aria-label", tm.tooltip);
+  button.setAttribute("aria-pressed", draws);
+  button.classList.toggle("on", draws);
+  if (menuAnchor() === button) renewMenu();
   renderTouch();
 }
 
@@ -2215,10 +2391,10 @@ window.addEventListener("oxnote-language", () => {
   displayed = null;
   // after a crash of the viewer, what needs it stays as it was
   try {
-    updateSync();
+    updateSync(false);
     saveButton();
     if (viewer) {
-      touchButton();
+      touchButton(false);
       penRow();
       afterEdit();
     }
@@ -2230,6 +2406,8 @@ window.addEventListener("oxnote-language", () => {
 function beginStroke() {
   // The editor takes keyboard input immediately, even before the browser's mousedown moves focus.
   if (document.activeElement.closest("aside, nav")) document.activeElement.blur();
+  finishGlyph($("sync-glyph"));
+  finishGlyph($("touch-glyph"));
   bars.gone();
 }
 
@@ -2260,6 +2438,8 @@ function input() {
   // Assistive activation can send a click without a preceding pointer or key event.
   window.addEventListener("click", own, true);
   $("touch").onclick = () => {
+    closeMenu();
+    dismissHint();
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
     saveSettings();
   };
@@ -2507,8 +2687,13 @@ function input() {
     $("sync-button").focus();
   };
   $("sync-button").onclick = () => {
-    showSync($("sync").hidden);
-    if (!$("sync").hidden) $("close-sync").focus();
+    if (!$("sync").hidden) {
+      showSync(false);
+    } else if (menuAnchor() === $("sync-button")) {
+      closeMenu();
+    } else {
+      openSyncCard();
+    }
   };
   window.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.isComposing) return;
@@ -2602,7 +2787,15 @@ function input() {
     if (running || savingFor || (viewer && !gone() && unsaved())) e.preventDefault();
   });
   window.addEventListener("pagehide", () => (settingsTimer !== null || writeLater) && writeSettings(true));
-  window.addEventListener("storage", (e) => (e.key === "oxnote-settings" || e.key === null) && takeSettings());
+  window.addEventListener("storage", (e) => {
+    if (e.key === "oxnote-settings" || e.key === null) takeSettings();
+    if (e.key === "oxnote-seen-conflicts" || e.key === null) {
+      window.oxLater(() => {
+        loadSeenConflicts();
+        updateSync(true);
+      });
+    }
+  });
   window.addEventListener("focus", takeSettings);
   document.addEventListener("visibilitychange", () => document.hidden || takeSettings());
   new ResizeObserver(() => viewer && resized()).observe(stage);
@@ -2722,6 +2915,18 @@ async function main() {
     wasmBytes: () => wasm.memory.buffer.byteLength,
     assetsFetched: () => assetsFetched,
     assetReadsPeak: () => assetReadsPeak,
+    // preview a sync state icon directly (for tests and visual checks)
+    previewSyncState: (state, animate = true) => {
+      const spec = SYNC_ICONS[state];
+      if (!spec) return false;
+      const move = animate && !inking;
+      morph($("sync-glyph"), spec, move ? MOTION.stateChangeMs : 0, true);
+      $("sync-button").dataset.state = state;
+      return true;
+    },
+    confirmSync: () => {
+      if (lastSync?.allow_confirm !== false && !inking) confirmPress($("sync-glyph"));
+    },
   };
 }
 

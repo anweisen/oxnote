@@ -24,6 +24,13 @@
   --target: 2rem;
   --row: 1.625rem;
   --dock: calc(var(--target) + 8px);
+  /* motion tokens, as `oxnote_editor::motion` has them for every platform */
+  --press: 120ms;
+  --press-scale: 0.92;
+  --click: 180ms;
+  --menu-open: 150ms;
+  --menu-scale: 0.97;
+  --hint-show: 125ms;
   --ease-out: cubic-bezier(.23, 1, .32, 1);
   /* tooltips and key caps, as `oxnote_editor::hint::look` has them for every platform */
   --hint-text: 12px;
@@ -96,7 +103,15 @@ button, header label {
   cursor: pointer;
   touch-action: manipulation;
   user-select: none;
+  -webkit-touch-callout: none;
+  transition: background-color var(--click) ease, color var(--click) ease, border-color var(--click) ease;
 }
+button > svg, button > .glyph, header label > svg { transition: transform var(--press) var(--ease-out); }
+button:enabled:active > svg, button:enabled:active > .glyph, header label:not([aria-disabled="true"]):active > svg {
+  transform: scale(var(--press-scale));
+}
+.glyph { display: block; width: 1.125rem; height: 1.125rem; flex: none; position: relative; pointer-events: none; }
+.glyph svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 svg { flex: none; width: 1.125rem; height: 1.125rem; pointer-events: none; }
 :disabled, [aria-disabled="true"] { opacity: .48; cursor: default; }
 @media (hover: hover) {
@@ -167,9 +182,9 @@ header svg { color: var(--dim); }
   white-space: nowrap;
 }
 #access.warn, .problem { color: var(--warn); }
-#sync-button, #touch { position: relative; width: var(--target); height: var(--target); }
-#sync-button.warn svg { color: var(--warn); }
-#sync-button.warn::after { content: "!"; position: absolute; right: 2px; top: 0; color: var(--warn); }
+#sync-button, #touch { position: relative; width: var(--target); height: var(--target); padding: 0; }
+#sync-button .glyph svg { color: inherit; }
+#touch .glyph svg { color: inherit; }
 
 main {
   flex: 1;
@@ -193,6 +208,7 @@ main {
 #strip > button { color: var(--dim); }
 #strip > button[aria-pressed="true"] { color: var(--on); }
 #strip #t-eraser.temporary { color: var(--warn); outline: 2px dashed currentColor; outline-offset: -3px; }
+#strip .sep { display: block; flex: none; width: 1px; height: 1.25rem; background: var(--line); margin: 0 4px; }
 #previous svg { transform: rotate(180deg); }
 #pen-row { flex: none; gap: 1px; height: var(--target); font-variant-numeric: tabular-nums; }
 #pen-row:not(:empty)::before, #pen-row .group {
@@ -220,6 +236,7 @@ main {
 [data-dock="right"] #dock { box-shadow: inset 1px 0 var(--line) !important; }
 :is([data-dock="left"], [data-dock="right"]) {
   #strip { width: var(--target); overflow-x: hidden; }
+  #strip .sep { width: 1.25rem; height: 1px; margin: 4px 0; }
   #pen-row { height: auto; }
   #pen-row:not(:empty)::before, #pen-row .group { width: 1.25rem; height: 1px; }
   #previous svg { transform: rotate(-90deg); }
@@ -595,6 +612,7 @@ aside h2 {
 }
 aside h2 button { color: var(--dim); }
 #sync-summary { padding-bottom: 10px; }
+#sync-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 10px; }
 #sync-lines { border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line); }
 #sync-lines > div { padding: 8px 12px; }
 #sync-lines > div + div { border-top: 1px solid var(--line); }
@@ -807,14 +825,25 @@ kbd {
   border-radius: 6px;
   cursor: default;
 }
-#menu button svg { width: 1rem; height: 1rem; color: var(--dim); }
+#menu button svg { width: 1.125rem; height: 1.125rem; color: var(--dim); }
+#menu button .glyph { width: 1.125rem; height: 1.125rem; color: var(--dim); }
+#menu button .glyph svg { color: inherit; }
 #menu button:is(:focus, :focus-visible) { outline: none; background: var(--sel); color: var(--on); }
-#menu button:is(:focus, :focus-visible) svg { color: inherit; }
+#menu button:is(:focus, :focus-visible) svg, #menu button:is(:focus, :focus-visible) .glyph { color: inherit; }
 #menu [aria-disabled="true"] { opacity: 1; color: var(--dim); }
 #menu .danger { background: transparent; color: var(--bad); }
 #menu .danger:is(:focus, :focus-visible) { background: var(--bad-fill); color: #fff; }
 #menu .danger svg { color: inherit; }
 #menu .name { padding: 5px 9px; color: var(--dim); overflow-wrap: anywhere; }
+#menu .say { padding: 8px 10px; display: flex; gap: 10px; align-items: start; }
+#menu .say > div { min-width: 0; }
+#menu .say strong { display: block; color: var(--fg); }
+#menu .say p { color: var(--dim); margin-top: 3px; white-space: normal; overflow-wrap: anywhere; }
+#menu .say p:first-child { margin-top: 0; }
+#menu .two { flex: 1; display: grid; text-align: left; line-height: 1.3; padding-block: 5px; min-width: 0; }
+#menu .two small { color: var(--dim); font-size: .75rem; white-space: normal; overflow-wrap: anywhere; }
+#menu button:is(:focus, :focus-visible) .two small { color: inherit; opacity: .85; }
+#menu .tick-end { margin-left: auto; }
 #menu .text { flex: 1; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 #menu .key {
   max-width: 55%;
@@ -891,6 +920,7 @@ kbd {
   #menu button { min-height: 2.5rem; }
 }
 @media (prefers-reduced-motion: reduce) {
+  button, header label, button > svg, button > .glyph, header label > svg,
   .bar, .arrow::before, dialog[open], dialog[open]::backdrop, #resize::after { transition: none; }
   .notice { transition: opacity 200ms ease; @starting-style { transform: none; } }
   #busy::before { animation-duration: 3s; }

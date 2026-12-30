@@ -313,6 +313,8 @@ exports.cases = {
     };
     // sync panel (<aside id="sync">)
     await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
     await page.waitForSelector("#sync:not([hidden])");
     assert.equal(await page.evaluate(() => document.activeElement.id), "close-sync");
     await checkPlace("sync");
@@ -341,6 +343,8 @@ exports.cases = {
     });
     assert.ok(selected, "stroke selected");
     await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
     await page.keyboard.press("Backspace");
     await painted(page);
     assert.equal(await page.evaluate(() => window.oxnote.viewer().has_selection()), true, "sync: Backspace keeps selection");
@@ -616,5 +620,18 @@ exports.cases = {
       return (await tooltip(page))?.name;
     };
     assert.deepEqual([await over("touch"), await over("pen")], [undefined, "Lasso"]);
+  },
+
+  async "sync icon and touch switch show our tooltip in both languages"(page, tools) {
+    await editable(page, tools);
+    await away(page);
+    assert.equal((await point(page, "#sync-button")).name, "Sync: Up to date");
+    assert.equal((await point(page, "#touch")).name, "Finger draws (auto)");
+    // Switch to German
+    await language(page, "de");
+    await away(page);
+    assert.equal((await point(page, "#sync-button")).name, "Synchronisierung: Alles aktuell");
+    assert.equal((await point(page, "#touch")).name, "Finger zeichnet (Auto)");
+    await language(page, "en");
   },
 };

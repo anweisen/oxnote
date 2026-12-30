@@ -68,8 +68,11 @@ mod page {
 #[cfg(test)]
 mod tests {
   use oxnote_editor::hint::look::*;
+  use oxnote_editor::icons::{self, sync_icon};
+  use oxnote_editor::motion;
+  use oxnote_store::SyncState;
 
-  /// The page draws tooltips and key caps with the measures of the desktop.
+  /// The page draws tooltips, key caps and motion with the measures of the desktop.
   #[test]
   fn the_style_sheet_has_the_shared_measures() {
     let css = include_str!("../../../web/shell.css");
@@ -90,6 +93,82 @@ mod tests {
     ] {
       assert!(css.contains(&format!("--{name}: {px}px;")), "{name}: {px}");
       assert!(css.contains(&format!("var(--{name})")), "{name} is not used");
+    }
+    for (name, ms) in [
+      ("press", motion::PRESS_MS),
+      ("click", motion::CLICK_MS),
+      ("menu-open", motion::MENU_OPEN_MS),
+      ("hint-show", motion::TOOLTIP_SHOW_MS),
+    ] {
+      assert!(css.contains(&format!("--{name}: {ms}ms;")), "{name}: {ms}ms");
+    }
+    assert!(css.contains(&format!("--press-scale: {};", motion::PRESS_SCALE)));
+    assert!(css.contains(&format!("--menu-scale: {};", motion::MENU_START_SCALE)));
+    assert!(css.contains(&format!("--ease-out: {};", motion::EASE_OUT_CSS)));
+  }
+
+  /// Web icon paths and motion timings match the shared Rust manifest verbatim.
+  #[test]
+  fn web_icons_and_motion_match_shared_rust() {
+    let js = include_str!("../../../web/icons.js");
+    let menu_js = include_str!("../../../web/menu.js");
+    assert!(menu_js.contains(&format!("const LONG_PRESS_MS = {};", motion::LONG_PRESS_MS)));
+    assert!(js.contains(&format!("const CIRCLE_FRAME = \"{}\";", icons::CIRCLE_FRAME)));
+    assert!(js.contains(&format!("const FOLDER_FRAME = \"{}\";", icons::FOLDER_FRAME)));
+    assert!(js.contains(&format!("const FINGER = \"{}\";", icons::FINGER)));
+    for state in SyncState::ALL {
+      let icon = sync_icon(state);
+      assert!(js.contains(icon.frame), "{state:?} frame missing in web/icons.js");
+      assert!(js.contains(icon.sign), "{state:?} sign missing in web/icons.js");
+      assert!(
+        js.contains(&format!("\"{}\"", icon.tone.as_str())),
+        "{state:?} tone missing in web/icons.js"
+      );
+    }
+    for path in [icons::TOUCH_AUTO_SIGN, icons::TOUCH_DRAW_SIGN, icons::TOUCH_PAN_SIGN] {
+      assert!(js.contains(path), "touch path missing in web/icons.js: {path}");
+    }
+    for line in [
+      format!("pressMs: {},", motion::PRESS_MS),
+      format!("pressScale: {},", motion::PRESS_SCALE),
+      format!("clickMs: {},", motion::CLICK_MS),
+      format!("menuOpenMs: {},", motion::MENU_OPEN_MS),
+      format!("menuStartScale: {},", motion::MENU_START_SCALE),
+      format!("tooltipShowMs: {},", motion::TOOLTIP_SHOW_MS),
+      format!("confirmMs: {},", motion::CONFIRM_MS),
+      format!("confirmScale: {},", motion::CONFIRM_SCALE),
+      format!("stateChangeMs: {},", motion::STATE_CHANGE_MS),
+      format!("easeOut: \"{}\",", motion::EASE_OUT_CSS),
+      format!("stepCurve: \"{}\",", motion::STEP_CURVE_CSS),
+      format!("goneScale: {},", motion::morph::GONE_SCALE),
+      format!("goneBlurPx: {},", motion::morph::GONE_BLUR_PX),
+      format!("turnEndMs: {},", motion::morph::TURN_END_MS),
+      format!("turnScale: {},", motion::morph::TURN_SCALE),
+      format!("turnBlurPx: {},", motion::morph::TURN_BLUR_PX),
+      format!("turnDeg: {},", motion::morph::TURN_DEG),
+      format!("turnRoundDeg: {},", motion::morph::TURN_ROUND_DEG),
+      format!("frameOutFrac: {},", motion::morph::FRAME_OUT_FRAC),
+      format!("frameInDelayFrac: {},", motion::morph::FRAME_IN_DELAY_FRAC),
+      format!("markBlendDelayFrac: {},", motion::morph::MARK_BLEND_DELAY_FRAC),
+      format!("signDrawStartMs: {},", motion::morph::SIGN_DRAW_START_MS),
+      format!("signDrawDurationMs: {},", motion::morph::SIGN_DRAW_DURATION_MS),
+      format!(
+        "lostStem: [{}, {}],",
+        motion::morph::LOST_STEM.0,
+        motion::morph::LOST_STEM.1
+      ),
+      format!(
+        "lostArms: [{}, {}],",
+        motion::morph::LOST_ARMS.0,
+        motion::morph::LOST_ARMS.1
+      ),
+      format!(
+        "lostHeads: [{}, {}],",
+        motion::morph::LOST_HEADS.0,
+        motion::morph::LOST_HEADS.1
+      ),
+    ] {
+      assert!(js.contains(&line), "motion mismatch in web/icons.js: {line}");
     }
   }
 }

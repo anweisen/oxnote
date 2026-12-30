@@ -2,6 +2,7 @@
 // element is cut off, and `data-action` the shortcut it shows with that. When and where one shows is in `hint.rs`, as on
 // the desktop. Nothing here hears of a pointer that moves over the page.
 import { Tooltips, tooltip_place } from "./pkg/oxnote_web.js";
+import { MOTION } from "./icons.js";
 import { capsOf, keysOf } from "./keys.js";
 
 const BY = { mouse: 0, pen: 1, touch: 2 };
@@ -52,12 +53,13 @@ function hide() {
 // names of colours stand in the middle of sentences elsewhere
 const sentence = (text) => text.replace(/^./u, (c) => c.toUpperCase());
 
-function draw() {
+function draw(fade = false) {
   const says = on?.isConnected && saysOf(on);
   if (!says) return hide();
   box.replaceChildren(Object.assign(document.createElement("span"), { textContent: sentence(says) }));
   if (keysOf(on.dataset.action)) box.append(capsOf(on.dataset.action));
-  if (!shown) {
+  const opening = !shown;
+  if (opening) {
     shown = true;
     box.showPopover();
     watch.observe(on, { attributeFilter: ["data-hint", "data-hint-cut", "data-action"] });
@@ -69,6 +71,9 @@ function draw() {
   const at = tooltip_place(c.x, c.y, c.width, c.height, size.width, size.height, clientWidth, clientHeight, side);
   if (!at) return hide();
   [box.style.left, box.style.top] = [`${at[0]}px`, `${at[1]}px`];
+  if (opening && fade && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOTION.tooltipShowMs, easing: MOTION.easeOut });
+  }
 }
 
 function noteMove(e) {
@@ -93,7 +98,7 @@ function ask(e) {
   const dueAt = Math.trunc(now) + wait;
   const fire = () => {
     const t = performance.now();
-    if (tips.due(t)) return draw();
+    if (tips.due(t)) return draw(true);
     const left = dueAt - t;
     if (left > 0) timer = setTimeout(fire, Math.ceil(left) + 1);
   };
