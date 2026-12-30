@@ -1,11 +1,11 @@
 // The web viewer's page: file picking, the tree, input on the canvas. Rendering and notebooks live in the wasm
 // module (crates/oxnote-web), built into ./pkg by scripts/build-web.sh.
-import init, { Gpu, Viewer, build_info } from "./pkg/oxnote_web.js";
+import init, { Gpu, Viewer, build_info, glyph_manifest } from "./pkg/oxnote_web.js";
 
 import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
-import { MOTION, SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, morph } from "./icons.js";
+import { MOTION, SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, installGlyphs, morph } from "./icons.js";
 import { actionOf, focusedByKey, heldWith, keysReady, mac } from "./keys.js";
 import { closeMenu, menuAnchor, openMenu, renewMenu } from "./menu.js";
 import { ask, modalOpen } from "./modal.js";
@@ -671,7 +671,7 @@ function syncAfterEdits() {
 function renderSyncActions(s) {
   const box = $("sync-actions");
   const buttons = [];
-  if (s.can_mark_seen) {
+  if (s.actions.some((a) => a.id === "mark_seen")) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "plain";
@@ -2528,7 +2528,7 @@ function input() {
   $("touch").onclick = () => {
     closeMenu();
     dismissHint();
-    viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
+    viewer.toggle_touch();
     saveSettings();
   };
   // the tip of a pen or mouse that hovers over the page, where it would draw (the viewer knows); none for a finger,
@@ -2943,6 +2943,7 @@ async function main() {
   const early = presenter.early();
   const wasm = await init({ module_or_path: window.wasmModule });
   memory = wasm.memory;
+  installGlyphs(glyph_manifest());
   keysReady();
   listShortcuts();
   hintsInput({ stage: $("stage"), drags: () => pointersDown.size > 0 || bars.dragging() });

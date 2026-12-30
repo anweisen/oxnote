@@ -1,5 +1,27 @@
 //! The rules for tooltips (`oxnote_editor::hint`) for `web/hints.js`. The measures are in `web/shell.css`.
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn glyph_manifest() -> String {
+  use oxnote_editor::{icons, route::TouchMode};
+  use oxnote_store::SyncState;
+  let mut sync = serde_json::Map::new();
+  for state in SyncState::ALL {
+    let i = icons::sync_icon(state);
+    sync.insert(
+      state.as_str().into(),
+      serde_json::json!([i.frame, i.sign, i.tone.as_str(), i.round_sign, i.frameless]),
+    );
+  }
+  let mut touch = serde_json::Map::new();
+  for mode in [TouchMode::Auto, TouchMode::Draw, TouchMode::Pan] {
+    touch.insert(
+      mode.name().into(),
+      serde_json::json!([icons::FINGER, icons::touch_mode_sign(mode), "", false, false]),
+    );
+  }
+  serde_json::json!({"sync":sync,"touch":touch}).to_string()
+}
+
 #[cfg(target_arch = "wasm32")]
 mod page {
   use oxnote_editor::hint::{By, Hints, Side, place};
@@ -113,21 +135,23 @@ mod tests {
     let js = include_str!("../../../web/icons.js");
     let menu_js = include_str!("../../../web/menu.js");
     assert!(menu_js.contains(&format!("const LONG_PRESS_MS = {};", motion::LONG_PRESS_MS)));
-    assert!(js.contains(&format!("const CIRCLE_FRAME = \"{}\";", icons::CIRCLE_FRAME)));
-    assert!(js.contains(&format!("const FOLDER_FRAME = \"{}\";", icons::FOLDER_FRAME)));
-    assert!(js.contains(&format!("const FINGER = \"{}\";", icons::FINGER)));
+    let manifest: serde_json::Value = serde_json::from_str(&super::glyph_manifest()).unwrap();
+    assert_eq!(manifest["sync"].as_object().unwrap().len(), SyncState::ALL.len());
     for state in SyncState::ALL {
-      let icon = sync_icon(state);
-      assert!(js.contains(icon.frame), "{state:?} frame missing in web/icons.js");
-      assert!(js.contains(icon.sign), "{state:?} sign missing in web/icons.js");
-      assert!(
-        js.contains(&format!("\"{}\"", icon.tone.as_str())),
-        "{state:?} tone missing in web/icons.js"
+      let i = sync_icon(state);
+      assert_eq!(
+        manifest["sync"][state.as_str()],
+        serde_json::json!([i.frame, i.sign, i.tone.as_str(), i.round_sign, i.frameless])
       );
     }
-    for path in [icons::TOUCH_AUTO_SIGN, icons::TOUCH_DRAW_SIGN, icons::TOUCH_PAN_SIGN] {
-      assert!(js.contains(path), "touch path missing in web/icons.js: {path}");
-    }
+    assert_eq!(
+      manifest["touch"],
+      serde_json::json!({
+        "auto":[icons::FINGER,icons::TOUCH_AUTO_SIGN,"",false,false],
+        "draw":[icons::FINGER,icons::TOUCH_DRAW_SIGN,"",false,false],
+        "pan":[icons::FINGER,icons::TOUCH_PAN_SIGN,"",false,false],
+      })
+    );
     for line in [
       format!("pressMs: {},", motion::PRESS_MS),
       format!("pressScale: {},", motion::PRESS_SCALE),

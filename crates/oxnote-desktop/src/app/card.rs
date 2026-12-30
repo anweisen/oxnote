@@ -119,7 +119,7 @@ fn action_svg(action: SyncAction) -> &'static str {
 }
 
 fn card_row(
-  p: Palette,
+  (p, scale): (Palette, f32),
   [id, key]: [&'static str; 2],
   leading: AnyElement,
   label: &'static str,
@@ -127,18 +127,19 @@ fn card_row(
   ticked: bool,
   items: Rc<RefCell<NamedBounds>>,
 ) -> gpui::Stateful<gpui::Div> {
+  let scaled = move |v: f32| px(v * scale);
   div()
     .id(id)
     .role(gpui::Role::Button)
     .aria_label(label)
     .flex()
     .items_center()
-    .gap(px(9.0))
+    .gap(scaled(9.0))
     .w_full()
-    .min_h(px(32.0))
-    .px(px(9.0))
-    .py(px(if more.is_some() { 5.0 } else { 4.0 }))
-    .rounded(px(6.0))
+    .min_h(scaled(32.0))
+    .px(scaled(9.0))
+    .py(scaled(if more.is_some() { 5.0 } else { 4.0 }))
+    .rounded(scaled(6.0))
     .cursor_pointer()
     .text_color(rgb(p.text))
     .focus_visible(move |d| d.bg(rgb(p.selected)))
@@ -165,14 +166,14 @@ fn card_row(
         .flex_col()
         .child(div().child(label))
         .when_some(more, |d, why| {
-          d.child(div().text_size(px(12.0)).text_color(rgb(p.muted)).child(why))
+          d.child(div().text_size(scaled(12.0)).text_color(rgb(p.muted)).child(why))
         }),
     )
     .when(ticked, |d| {
       d.child(
         svg()
           .data(TICK_SVG.as_bytes())
-          .size(px(16.0))
+          .size(scaled(16.0))
           .text_color(rgb(p.accent))
           .flex_none(),
       )
@@ -211,6 +212,10 @@ impl Viewer {
   ) {
     self.card.long_press = None;
     self.card.long_pressed = false;
+    if !self.inking && !self.glyphs.reduced_motion() {
+      self.glyphs.press(kind, Instant::now());
+      cx.notify();
+    }
     if crate::pen::pointed_by() != oxnote_editor::hint::By::Finger {
       return;
     }
@@ -229,6 +234,13 @@ impl Viewer {
         }
       });
     }));
+  }
+
+  pub(super) fn end_card_press(&mut self, cx: &mut Context<Self>) {
+    self.cancel_card_long_press();
+    if self.glyphs.release(Instant::now()) {
+      cx.notify();
+    }
   }
 
   pub(super) fn cancel_card_long_press(&mut self) {
@@ -272,10 +284,8 @@ impl Viewer {
     }
   }
 
-  fn build_sync_card(&self, lang: Lang, p: Palette, cx: &Context<Self>) -> AnyElement {
+  pub(super) fn sync_actions(&self) -> Vec<SyncAction> {
     let state = self.shown_sync_state();
-    let failure = self.waiting.as_ref().map(|(why, _)| why.get(lang));
-    let copy = format::sync_copy(lang, state, self.sync_label.write, failure.as_deref(), None);
     let caps = SyncMenuCaps {
       can_mark_seen: self.sync_label.can_mark_seen,
       can_retry: self.doc.as_ref().is_some_and(|d| d.editor.store().is_some())
@@ -283,29 +293,40 @@ impl Viewer {
       can_folder: false,
       can_export: false,
     };
-    let actions = sync_menu_actions(state, caps);
+    sync_menu_actions(state, caps)
+  }
+
+  fn build_sync_card(&self, lang: Lang, p: Palette, scale: f32, cx: &Context<Self>) -> AnyElement {
+    let state = self.shown_sync_state();
+    let failure = self.waiting.as_ref().map(|(why, _)| why.get(lang));
+    let mut copy = format::sync_copy(lang, state, self.sync_label.write, failure.as_deref(), None);
+    let actions = self.sync_actions();
+    if state == oxnote_store::SyncState::LostEdits && !actions.contains(&SyncAction::MarkSeen) {
+      copy.todo = None;
+    }
+    let scaled = move |v: f32| px(v * scale);
     let items = self.card.items.clone();
     div()
       .id("sync-card")
-      .w(px(CARD_WIDTH))
-      .p(px(4.0))
-      .rounded(px(9.0))
+      .w(scaled(CARD_WIDTH))
+      .p(scaled(4.0))
+      .rounded(scaled(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.panel))
       .font_family("Noto Sans")
-      .text_size(px(13.0))
+      .text_size(scaled(13.0))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
       .flex_col()
       .child(
         div()
-          .px(px(10.0))
-          .py(px(8.0))
+          .px(scaled(10.0))
+          .py(scaled(8.0))
           .flex()
           .items_start()
-          .gap(px(10.0))
+          .gap(scaled(10.0))
           .child(static_sync_glyph(state, p))
           .child(
             div()
@@ -313,13 +334,13 @@ impl Viewer {
               .min_w_0()
               .flex()
               .flex_col()
-              .gap(px(3.0))
+              .gap(scaled(3.0))
               .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(copy.name))
               .child(div().text_color(rgb(p.muted)).child(copy.means))
               .when_some(copy.todo, |d, todo| d.child(div().text_color(rgb(p.muted)).child(todo))),
           ),
       )
-      .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))
+      .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)))
       .children(actions.into_iter().enumerate().map(|(i, action)| {
         let (id, key) = match action {
           SyncAction::MarkSeen => ("card-mark-seen", "mark_seen"),
@@ -330,12 +351,12 @@ impl Viewer {
         };
         let icon = svg()
           .data(action_svg(action).as_bytes())
-          .size(px(18.0))
+          .size(scaled(18.0))
           .text_color(rgb(p.muted))
           .flex_none()
           .into_any_element();
         card_row(
-          p,
+          (p, scale),
           [id, key],
           icon,
           format::sync_action(lang, action),
@@ -358,35 +379,36 @@ impl Viewer {
       .into_any_element()
   }
 
-  fn build_touch_card(&self, lang: Lang, p: Palette, cx: &Context<Self>) -> AnyElement {
+  fn build_touch_card(&self, lang: Lang, p: Palette, scale: f32, cx: &Context<Self>) -> AnyElement {
     let mode = self
       .host
       .pen_input()
       .map_or(self.settings.touch, |pen| pen.router.borrow().mode());
     let entries = touch_menu_entries(mode);
+    let scaled = move |v: f32| px(v * scale);
     let items = self.card.items.clone();
     let mut box_el = div()
       .id("touch-card")
-      .w(px(CARD_WIDTH))
-      .p(px(4.0))
-      .rounded(px(9.0))
+      .w(scaled(CARD_WIDTH))
+      .p(scaled(4.0))
+      .rounded(scaled(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.panel))
       .font_family("Noto Sans")
-      .text_size(px(13.0))
+      .text_size(scaled(13.0))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
       .flex_col()
       .child(
         div()
-          .px(px(10.0))
-          .py(px(8.0))
+          .px(scaled(10.0))
+          .py(scaled(8.0))
           .text_color(rgb(p.muted))
           .child(format::touch_menu_say(lang)),
       )
-      .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)));
+      .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)));
 
     for (i, entry) in entries.into_iter().enumerate() {
       match entry {
@@ -404,7 +426,7 @@ impl Viewer {
           let why = has_description.then(|| format::touch_mode_why(lang, choice)).flatten();
           box_el = box_el.child(
             card_row(
-              p,
+              (p, scale),
               [id, key],
               glyph,
               format::touch_mode_label(lang, choice),
@@ -424,15 +446,15 @@ impl Viewer {
         TouchMenuEntry::OpenSettings => {
           let gear = svg()
             .data(MENU_GEAR_SVG.as_bytes())
-            .size(px(18.0))
+            .size(scaled(18.0))
             .text_color(rgb(p.muted))
             .flex_none()
             .into_any_element();
           box_el = box_el
-            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(rgb(p.line)))
+            .child(div().h(scaled(1.0)).mx(scaled(8.0)).my(scaled(4.0)).bg(rgb(p.line)))
             .child(
               card_row(
-                p,
+                (p, scale),
                 ["card-touch-settings", "settings"],
                 gear,
                 format::open_in_settings(lang),
@@ -480,14 +502,15 @@ impl Viewer {
     };
     let now = Instant::now();
     let alpha = self.card.opening_alpha(self.glyphs.reduced_motion(), now);
+    let scale = motion::MENU_START_SCALE + (1. - motion::MENU_START_SCALE) * alpha.unwrap_or(1.);
     if alpha.is_some() {
       window.request_animation_frame();
     }
     self.card.items.borrow_mut().clear();
     let p = self.palette();
     let mut element = match kind {
-      CardKind::Sync => self.build_sync_card(self.lang, p, cx),
-      CardKind::Touch => self.build_touch_card(self.lang, p, cx),
+      CardKind::Sync => self.build_sync_card(self.lang, p, scale, cx),
+      CardKind::Touch => self.build_touch_card(self.lang, p, scale, cx),
       CardKind::None => unreachable!(),
     };
     if let Some(a) = alpha {
@@ -504,7 +527,10 @@ impl Viewer {
     canvas(
       move |_, window, cx| {
         let all = window.viewport_size();
-        let free = gpui::size(AvailableSpace::Definite(px(CARD_WIDTH)), AvailableSpace::MaxContent);
+        let free = gpui::size(
+          AvailableSpace::Definite(px(CARD_WIDTH * scale)),
+          AvailableSpace::MaxContent,
+        );
         let sz = element.layout_as_root(free, window, cx);
         let w = f32::from(all.width);
         let h = f32::from(all.height);

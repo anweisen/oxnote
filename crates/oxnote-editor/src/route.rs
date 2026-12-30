@@ -211,6 +211,14 @@ impl InputRouter {
     }
   }
 
+  pub fn toggled_touch(&self) -> TouchMode {
+    if self.touch_draws() {
+      TouchMode::Pan
+    } else {
+      TouchMode::Draw
+    }
+  }
+
   /// Whether fingers pan and zoom instead of drawing (`!touch_draws()`).
   pub fn pen_mode(&self) -> bool {
     !self.touch_draws()

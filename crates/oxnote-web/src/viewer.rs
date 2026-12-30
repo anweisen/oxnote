@@ -1669,6 +1669,10 @@ impl Viewer {
     }
   }
 
+  pub fn toggle_touch(&mut self) {
+    self.router.set_mode(self.router.toggled_touch());
+  }
+
   pub fn set_touch_mode(&mut self, mode: &str) {
     self.router.set_mode(TouchMode::parse(mode).unwrap_or_default());
   }

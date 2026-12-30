@@ -46,34 +46,8 @@ const paths = {
   warning: "M12 4L2.5 20h19zM12 10v5M12 17.5v.1",
 };
 
-// Shared 24-unit sync and touch paths and motion values; checked against `oxnote_editor::{icons, motion}` by Rust tests.
-const CIRCLE_FRAME = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0";
-const FOLDER_FRAME = "M11 19H2V5h7l3 3h9v2";
-
-// [frame, sign, tone, roundSign, frameless]
-export const SYNC_ICONS = {
-  in_sync: [CIRCLE_FRAME, "M7.5 12.5l3 3 6-6.5", "dim", false, false],
-  waiting: [CIRCLE_FRAME, "M12 7v5l3.5 2.5", "warn", true, false],
-  on_device: [FOLDER_FRAME, "M15 20.3a4 4 0 1 0-.7-3.8M14 13v3.5h3.5", "warn", true, false],
-  browser_only: ["M3 4h18v16H3z", "M3 9h18M9 14.5h6", "accent", false, false],
-  lost_edits: [
-    "M12 21v-7",
-    "M12 14L4 4.5M12 14l8-9.5M4 4.5V10M4 4.5h5.5M20 4.5V10M20 4.5h-5.5",
-    "bad",
-    false,
-    true,
-  ],
-  read_error: ["M12 4L2.5 20h19z", "M12 10v5M12 17.5v.1", "bad", false, false],
-  paused: ["M8.5 3h7L21 8.5v7L15.5 21h-7L3 15.5v-7z", "M10 9v6M14 9v6", "bad", false, false],
-  read_only: ["M4 10.5h16V21H4z", "M7.5 10.5V7.5a4.5 4.5 0 0 1 9 0v3M12 14.5v2.5", "dim", false, false],
-};
-
-const FINGER = "M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-6q0-2.5 2.6-1z";
-export const TOUCH_ICONS = {
-  auto: [FINGER, "M6.2 12a6.5 6.5 0 1 1 11.6 0", "", false, false],
-  draw: [FINGER, "M2.5 7C4 1.5 6.5 1.5 7 4s2.5 3 4 0 4-2 4.5 0 2.5 2 5.5-1.5", "", false, false],
-  pan: [FINGER, "M3 5h18M6 2L3 5l3 3M18 2l3 3-3 3", "", false, false],
-};
+export let SYNC_ICONS, TOUCH_ICONS;
+let LOST_STEPS;
 
 export const MOTION = {
   pressMs: 120,
@@ -104,17 +78,15 @@ export const MOTION = {
   lostHeads: [420, 180],
 };
 
-const LOST_STEPS = {
-  [SYNC_ICONS.lost_edits[0]]: [MOTION.lostStem],
-  [SYNC_ICONS.lost_edits[1]]: [
-    MOTION.lostArms,
-    MOTION.lostArms,
-    MOTION.lostHeads,
-    MOTION.lostHeads,
-    MOTION.lostHeads,
-    MOTION.lostHeads,
-  ],
-};
+export function installGlyphs(manifest) {
+  ({ sync: SYNC_ICONS, touch: TOUCH_ICONS } = JSON.parse(manifest));
+  LOST_STEPS = {
+    [SYNC_ICONS.lost_edits[0]]: [MOTION.lostStem],
+    [SYNC_ICONS.lost_edits[1]]: [
+      MOTION.lostArms, MOTION.lostArms, MOTION.lostHeads, MOTION.lostHeads, MOTION.lostHeads, MOTION.lostHeads,
+    ],
+  };
+}
 
 const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 const GONE = { opacity: 0, transform: `scale(${MOTION.goneScale})`, filter: `blur(${MOTION.goneBlurPx}px)` };
@@ -159,7 +131,7 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
   }
   box.dataset.target = target;
   const quick = !time || quiet || !box.children.length;
-  box.style.transition = quick ? "" : `color ${time}ms ease`;
+  box.style.transition = quick ? "" : `transform var(--press) var(--ease-out), color ${time}ms ease`;
   box.style.color = tone ? `var(--${tone})` : "";
   const wanted = [frame, sign].filter(Boolean);
   const live = [...box.children];

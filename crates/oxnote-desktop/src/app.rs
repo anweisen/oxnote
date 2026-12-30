@@ -2123,7 +2123,7 @@ impl Viewer {
   /// releases may go elsewhere. A pen or finger ends by itself.
   fn activation_changed(&mut self, active: bool, window: &Window, cx: &mut Context<Self>) {
     if !active {
-      self.cancel_card_long_press();
+      self.end_card_press(cx);
       self.close_card(cx);
       if let Some(id) = self.mouse {
         self.mouse_up(id, cx);
@@ -2617,8 +2617,7 @@ impl Viewer {
   /// Flips between touch drawing and touch panning, remembered on this device.
   fn toggle_touch(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
-    let old_draws = pen.router.borrow().touch_draws();
-    let mode = if old_draws { TouchMode::Pan } else { TouchMode::Draw };
+    let mode = pen.router.borrow().toggled_touch();
     self.set_touch_mode(mode, cx);
   }
 
@@ -3575,12 +3574,9 @@ impl Viewer {
     } else {
       summary
     };
-    let show_seen = self.sync_label.can_mark_seen;
-    let show_retry = self.sync_label.write == oxnote_store::WriteState::Failed
-      || matches!(
-        state,
-        oxnote_store::SyncState::Paused | oxnote_store::SyncState::OnDevice
-      ) && self.doc.as_ref().is_some_and(|d| d.editor.store().is_some());
+    let actions = self.sync_actions();
+    let show_seen = actions.contains(&oxnote_editor::menus::SyncAction::MarkSeen);
+    let show_retry = actions.contains(&oxnote_editor::menus::SyncAction::Retry);
     div()
       .id("sync-panel")
       .w(self.panel_width(window))
@@ -4451,7 +4447,13 @@ impl Viewer {
             let auto = matches!(mode, TouchMode::Auto);
             let label = format::touch_tooltip(s.lang, draws, auto);
             let color = if draws { p.accent } else { p.muted };
-            let glyph = glyph::touch_glyph(draws, self.glyphs.touch_morph.as_ref(), color, now);
+            let glyph = glyph::touch_glyph(
+              draws,
+              self.glyphs.touch_morph.as_ref(),
+              color,
+              self.glyphs.press_scale(card::CardKind::Touch, now),
+              now,
+            );
             let [base, hover] = p.fills(draws);
             let sep = if side {
               div().w(px(20.)).h(px(1.)).my(px(4.)).bg(rgb(p.line)).flex_none()
@@ -4472,14 +4474,8 @@ impl Viewer {
                   this.begin_card_long_press(card::CardKind::Touch, e.position, cx);
                 }),
               )
-              .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.cancel_card_long_press()),
-              )
-              .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.cancel_card_long_press()),
-              )
+              .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
+              .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
               .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {

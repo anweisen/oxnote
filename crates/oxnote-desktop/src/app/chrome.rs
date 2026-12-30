@@ -460,7 +460,10 @@ impl Viewer {
       sync,
       sync_open: self.sync_open,
       sync_card_open: self.card.kind == card::CardKind::Sync,
-      sync_anim_tick: if self.glyphs.sync_morph.is_some() || self.glyphs.sync_confirm.is_some() {
+      sync_anim_tick: if self.glyphs.sync_morph.is_some()
+        || self.glyphs.sync_confirm.is_some()
+        || self.glyphs.pressing(card::CardKind::Sync)
+      {
         self.glyphs.frame
       } else {
         0
@@ -507,7 +510,7 @@ impl Viewer {
       shown: self.shown_tool(),
       pen: pen.map(|t| (t, *self.settings.tool(t))),
       touch,
-      touch_anim_tick: if self.glyphs.touch_morph.is_some() {
+      touch_anim_tick: if self.glyphs.touch_morph.is_some() || self.glyphs.pressing(card::CardKind::Touch) {
         self.glyphs.frame
       } else {
         0
@@ -567,6 +570,7 @@ impl Viewer {
           sync.state,
           self.glyphs.sync_morph.as_ref(),
           self.glyphs.sync_confirm,
+          self.glyphs.press_scale(card::CardKind::Sync, now),
           p,
           now,
         );
@@ -584,14 +588,8 @@ impl Viewer {
               this.begin_card_long_press(card::CardKind::Sync, e.position, cx);
             }),
           )
-          .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _| this.cancel_card_long_press()),
-          )
-          .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _| this.cancel_card_long_press()),
-          )
+          .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
+          .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
           .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {

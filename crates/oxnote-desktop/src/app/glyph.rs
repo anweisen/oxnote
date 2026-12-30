@@ -144,9 +144,28 @@ pub(super) fn parse_sync_state(name: &str) -> Option<SyncState> {
   }
 }
 
+#[derive(Clone, Copy)]
+struct Press {
+  kind: super::card::CardKind,
+  start: Instant,
+  from: f32,
+  down: bool,
+}
+
+impl Press {
+  fn progress(self, now: Instant) -> f32 {
+    (now.saturating_duration_since(self.start).as_secs_f32() * 1000. / motion::PRESS_MS as f32).min(1.)
+  }
+  fn scale(self, now: Instant) -> f32 {
+    let to = if self.down { motion::PRESS_SCALE } else { 1. };
+    self.from + (to - self.from) * motion::ease_out(self.progress(now))
+  }
+}
+
 /// Active icon animations on the desktop window. Idle = all `None` -> zero repaints and zero frame requests.
 #[derive(Default)]
 pub(super) struct Glyphs {
+  press: Option<Press>,
   pub sync_morph: Option<SyncMorph>,
   pub sync_confirm: Option<Instant>,
   pub touch_morph: Option<TouchMorph>,
@@ -160,6 +179,35 @@ pub(super) struct Glyphs {
 }
 
 impl Glyphs {
+  pub fn press(&mut self, kind: super::card::CardKind, now: Instant) {
+    self.press = Some(Press {
+      kind,
+      start: now,
+      from: self.press_scale(kind, now),
+      down: true,
+    });
+  }
+  pub fn release(&mut self, now: Instant) -> bool {
+    if let Some(p) = self.press
+      && p.down
+    {
+      self.press = Some(Press {
+        from: p.scale(now),
+        start: now,
+        down: false,
+        ..p
+      });
+      return true;
+    }
+    false
+  }
+  pub fn pressing(&self, kind: super::card::CardKind) -> bool {
+    self.press.is_some_and(|p| p.kind == kind)
+  }
+  pub fn press_scale(&self, kind: super::card::CardKind, now: Instant) -> f32 {
+    self.press.filter(|p| p.kind == kind).map_or(1., |p| p.scale(now))
+  }
+
   pub fn reduced_motion(&self) -> bool {
     #[cfg(gui_test)]
     if let Some(v) = self.reduced_motion_override {
@@ -281,7 +329,8 @@ impl Glyphs {
 
   /// Cancels any active icon animation when a stroke begins so nothing animates during inking.
   pub fn cancel_for_stroke(&mut self) -> bool {
-    let had = self.sync_morph.is_some() || self.sync_confirm.is_some() || self.touch_morph.is_some();
+    let had = self.is_animating() || self.press.is_some();
+    self.press = None;
     self.sync_morph = None;
     self.sync_confirm = None;
     self.touch_morph = None;
@@ -301,6 +350,15 @@ impl Glyphs {
     }
     if self.touch_morph.as_ref().is_some_and(|m| m.done(now)) {
       self.touch_morph = None;
+    }
+    if let Some(p) = self.press {
+      if p.progress(now) < 1. {
+        self.frame = self.frame.wrapping_add(1).max(1);
+        return true;
+      }
+      if !p.down {
+        self.press = None;
+      }
     }
     if self.is_animating() {
       self.frame = self.frame.wrapping_add(1).max(1);
@@ -388,10 +446,11 @@ pub(super) fn sync_glyph(
   state: SyncState,
   morph_state: Option<&SyncMorph>,
   confirm: Option<Instant>,
+  press: f32,
   p: Palette,
   now: Instant,
 ) -> AnyElement {
-  let press_s = confirm_scale(confirm, now);
+  let press_s = press * confirm_scale(confirm, now);
   let Some(m) = morph_state.filter(|m| !m.done(now)) else {
     let icon = icons::sync_icon(state);
     let color = tone_rgb(p, icon.tone);
@@ -469,24 +528,28 @@ pub(super) fn sync_glyph(
 }
 
 /// Live 18 px touch switch glyph: finger stays completely still, sign blends in 180 ms.
-pub(super) fn touch_glyph(draws: bool, morph_state: Option<&TouchMorph>, color: u32, now: Instant) -> AnyElement {
+pub(super) fn touch_glyph(
+  draws: bool,
+  morph_state: Option<&TouchMorph>,
+  color: u32,
+  press: f32,
+  now: Instant,
+) -> AnyElement {
   let Some(m) = morph_state.filter(|m| !m.done(now)) else {
     return div()
       .relative()
       .size(px(SIZE))
       .flex_none()
-      .child(
-        div()
-          .absolute()
-          .inset_0()
-          .child(layer_svg(icons::FINGER, color, Transformation::default())),
-      )
-      .child(
-        div()
-          .absolute()
-          .inset_0()
-          .child(layer_svg(icons::touch_sign(draws), color, Transformation::default())),
-      )
+      .child(div().absolute().inset_0().child(layer_svg(
+        icons::FINGER,
+        color,
+        Transformation::scale(size(press, press)),
+      )))
+      .child(div().absolute().inset_0().child(layer_svg(
+        icons::touch_sign(draws),
+        color,
+        Transformation::scale(size(press, press)),
+      )))
       .into_any_element();
   };
 
@@ -495,16 +558,15 @@ pub(super) fn touch_glyph(draws: bool, morph_state: Option<&TouchMorph>, color: 
     .relative()
     .size(px(SIZE))
     .flex_none()
-    .child(
-      div()
-        .absolute()
-        .inset_0()
-        .child(layer_svg(icons::FINGER, color, Transformation::default())),
-    );
+    .child(div().absolute().inset_0().child(layer_svg(
+      icons::FINGER,
+      color,
+      Transformation::scale(size(press, press)),
+    )));
 
   for (draws, alpha) in [(m.from_draws, outgoing), (m.to_draws, incoming)] {
     if alpha > 0. {
-      let sc = morph::GONE_SCALE + (1. - morph::GONE_SCALE) * alpha;
+      let sc = press * (morph::GONE_SCALE + (1. - morph::GONE_SCALE) * alpha);
       let tr = Transformation::scale(size(sc, sc)).with_alpha(alpha);
       box_el = box_el.child(
         div()
@@ -517,37 +579,87 @@ pub(super) fn touch_glyph(draws: bool, morph_state: Option<&TouchMorph>, color: 
   box_el.into_any_element()
 }
 
-/// Polylines in 24-unit icon space for exact partial pen-stroke draw-in of each sync sign.
-fn sign_polylines(state: SyncState) -> Vec<Vec<[f32; 2]>> {
-  match state {
-    SyncState::InSync => vec![vec![[7.5, 12.5], [10.5, 15.5], [16.5, 9.0]]],
-    SyncState::Waiting => vec![vec![[12.0, 7.0], [12.0, 12.0], [15.5, 14.5]]],
-    SyncState::OnDevice => {
-      // Arc M15 20.3a4 4 0 1 0-.7-3.8 (center ~17.4, 17.1, r=4) + arrowhead M14 13v3.5h3.5
-      let mut arc = Vec::with_capacity(17);
-      let (cx, cy, r) = (17.5f32, 17.15f32, 4.0f32);
-      let a0 = (20.3 - cy).atan2(15.0 - cx);
-      let a1 = a0 - 1.52 * PI;
-      for i in 0..=16 {
-        let a = a0 + (a1 - a0) * (i as f32 / 16.0);
-        arc.push([cx + r * a.cos(), cy + r * a.sin()]);
-      }
-      vec![arc, vec![[14.0, 13.0], [14.0, 16.5], [17.5, 16.5]]]
+type Strokes = Vec<Vec<[f32; 2]>>;
+
+// Flatten only the line and circular arc commands used by the compiled-in signs, once per state.
+fn sign_polylines(state: SyncState) -> &'static Strokes {
+  static CACHE: [OnceLock<Strokes>; SyncState::ALL.len()] = [const { OnceLock::new() }; SyncState::ALL.len()];
+  CACHE[state as usize].get_or_init(|| {
+    let icon = icons::sync_icon(state);
+    let mut paths = Vec::new();
+    if icon.frameless {
+      flatten(icon.frame, &mut paths);
     }
-    SyncState::BrowserOnly => vec![vec![[3.0, 9.0], [21.0, 9.0]], vec![[9.0, 14.5], [15.0, 14.5]]],
-    SyncState::LostEdits => vec![],
-    SyncState::ReadError => vec![vec![[12.0, 10.0], [12.0, 15.0]], vec![[12.0, 17.5], [12.0, 17.6]]],
-    SyncState::Paused => vec![vec![[10.0, 9.0], [10.0, 15.0]], vec![[14.0, 9.0], [14.0, 15.0]]],
-    SyncState::ReadOnly => {
-      // Shackle M7.5 10.5V7.5a4.5 4.5 0 0 1 9 0v3 + keyhole M12 14.5v2.5
-      let mut shackle = vec![[7.5, 10.5], [7.5, 7.5]];
-      for i in 1..=12 {
-        let a = PI + PI * (i as f32 / 12.0);
-        shackle.push([12.0 + 4.5 * a.cos(), 7.5 + 4.5 * a.sin()]);
-      }
-      shackle.push([16.5, 10.5]);
-      vec![shackle, vec![[12.0, 14.5], [12.0, 17.0]]]
+    flatten(icon.sign, &mut paths);
+    paths
+  })
+}
+
+fn flatten(mut data: &str, paths: &mut Strokes) {
+  fn number(s: &mut &str) -> f32 {
+    *s = s.trim_start();
+    let end = s
+      .char_indices()
+      .skip(1)
+      .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
+      .map_or(s.len(), |(i, _)| i);
+    let (n, rest) = s.split_at(end);
+    *s = rest;
+    n.parse().expect("number in icon")
+  }
+  let (mut x, mut y) = (0., 0.);
+  let mut cmd = b'M';
+  while !data.trim_start().is_empty() {
+    data = data.trim_start();
+    if data.as_bytes()[0].is_ascii_alphabetic() {
+      cmd = data.as_bytes()[0];
+      data = &data[1..];
     }
+    let mut n = || number(&mut data);
+    match cmd {
+      b'M' => {
+        paths.push(vec![]);
+        x = n();
+        y = n();
+      }
+      b'L' => {
+        x = n();
+        y = n();
+      }
+      b'l' => {
+        x += n();
+        y += n();
+      }
+      b'v' => y += n(),
+      b'V' => y = n(),
+      b'h' => x += n(),
+      b'a' => {
+        let r = n();
+        assert_eq!((n(), n()), (r, 0.));
+        let (large, sweep) = (n() != 0., n() != 0.);
+        let (dx, dy) = (n(), n());
+        let k = (r * r / (dx * dx + dy * dy) - 0.25).max(0.).sqrt() * if large == sweep { -1. } else { 1. };
+        let (cx, cy) = (x + dx * 0.5 - dy * k, y + dy * 0.5 + dx * k);
+        let start = (y - cy).atan2(x - cx);
+        x += dx;
+        y += dy;
+        let mut delta = (y - cy).atan2(x - cx) - start;
+        if sweep && delta < 0. {
+          delta += 2. * PI;
+        } else if !sweep && delta > 0. {
+          delta -= 2. * PI;
+        }
+        for i in 1..16 {
+          let angle = start + delta * i as f32 / 16.;
+          paths
+            .last_mut()
+            .unwrap()
+            .push([cx + r * angle.cos(), cy + r * angle.sin()]);
+        }
+      }
+      _ => unreachable!("unsupported icon command"),
+    }
+    paths.last_mut().unwrap().push([x, y]);
   }
 }
 
@@ -635,7 +747,7 @@ fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: 
         if u > 0. {
           paint_partial_polylines(
             bounds,
-            &sign_polylines(state),
+            sign_polylines(state),
             motion::ease_out(u),
             opacity * (u / 0.08).min(1.),
             color,
@@ -645,16 +757,12 @@ fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: 
         }
         return;
       }
-      let steps: &[(u32, u32, &[[f32; 2]])] = &[
-        (morph::LOST_STEM.0, morph::LOST_STEM.1, &[[12.0, 21.0], [12.0, 14.0]]),
-        (morph::LOST_ARMS.0, morph::LOST_ARMS.1, &[[12.0, 14.0], [4.0, 4.5]]),
-        (morph::LOST_ARMS.0, morph::LOST_ARMS.1, &[[12.0, 14.0], [20.0, 4.5]]),
-        (morph::LOST_HEADS.0, morph::LOST_HEADS.1, &[[4.0, 4.5], [4.0, 10.0]]),
-        (morph::LOST_HEADS.0, morph::LOST_HEADS.1, &[[4.0, 4.5], [9.5, 4.5]]),
-        (morph::LOST_HEADS.0, morph::LOST_HEADS.1, &[[20.0, 4.5], [20.0, 10.0]]),
-        (morph::LOST_HEADS.0, morph::LOST_HEADS.1, &[[20.0, 4.5], [14.5, 4.5]]),
-      ];
-      for &(start, dur, pts) in steps {
+      for (i, pts) in sign_polylines(state).iter().enumerate() {
+        let (start, dur) = match i {
+          0 => morph::LOST_STEM,
+          1 | 2 => morph::LOST_ARMS,
+          _ => morph::LOST_HEADS,
+        };
         let u = ((elapsed_ms - start as f32) / dur as f32).clamp(0.0, 1.0);
         if u <= 0.0 {
           continue;
@@ -663,7 +771,7 @@ fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: 
         let alpha = (u / 0.1).min(1.0);
         paint_partial_polylines(
           bounds,
-          &[pts.to_vec()],
+          std::slice::from_ref(pts),
           frac,
           alpha * opacity,
           color,
@@ -681,6 +789,41 @@ fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn press_reverses_at_the_visible_scale_and_stops() {
+    let kind = super::super::card::CardKind::Touch;
+    let mut g = Glyphs::default();
+    let now = Instant::now();
+    g.press(kind, now);
+    let at = now + Duration::from_millis(45);
+    let mid = g.press_scale(kind, at);
+    assert!(mid > motion::PRESS_SCALE && mid < 1.);
+    assert!(g.release(at));
+    assert_eq!(g.press_scale(kind, at), mid);
+    let end = at + Duration::from_millis(motion::PRESS_MS.into());
+    assert!(!g.tick(end));
+    assert_eq!(g.press_scale(kind, end), 1.);
+  }
+
+  #[test]
+  fn partial_strokes_use_the_static_icon_geometry() {
+    for state in SyncState::ALL {
+      let paths = sign_polylines(state);
+      let icon = icons::sync_icon(state);
+      assert_eq!(
+        paths.len(),
+        icons::split_subpaths(icon.sign).len() + usize::from(icon.frameless)
+      );
+      assert!(
+        paths
+          .iter()
+          .all(|p| p.len() >= 2 && p.iter().flatten().all(|x| (0.0..=24.).contains(x)))
+      );
+    }
+    assert_eq!(sign_polylines(SyncState::InSync)[0][2], [16.5, 9.]);
+    assert_eq!(sign_polylines(SyncState::ReadOnly)[0].last(), Some(&[16.5, 10.5]));
+  }
 
   #[test]
   fn glyphs_skip_when_reduced_motion_or_inking_and_settle_at_deadline() {
