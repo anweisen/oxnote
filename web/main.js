@@ -406,6 +406,7 @@ async function readAsset(path) {
   assetReads--;
   if (notebook === opens) {
     syncStale = true;
+    silentSync ||= inking || document.hidden;
     redraw();
   }
   fetchAssets();
@@ -563,6 +564,7 @@ function controls() {
 
 // an asset arrived since the sync status was read
 let syncStale = false;
+let silentSync = false;
 // the operations the notebook had then
 let syncOps = 0;
 // last resolved sync JSON and state, so animations and live announcements fire only on a real change
@@ -684,7 +686,8 @@ function renderSyncActions(s) {
 // the sync status of the open notebook: the header icon, its tooltip, accessible name, and while open, the side panel
 function updateSync(animate = true) {
   const json = readSync();
-  syncStale = false;
+  animate &&= !silentSync;
+  silentSync = syncStale = false;
   syncOps = viewer?.op_count();
   const button = $("sync-button");
   button.hidden = !json;
@@ -1103,7 +1106,11 @@ function tryAgain() {
 }
 
 function shownOrHidden() {
-  if (document.hidden) return awaitTurn();
+  if (document.hidden) {
+    finishGlyph($("sync-glyph"));
+    finishGlyph($("touch-glyph"));
+    return awaitTurn();
+  }
   pause = firstPause;
   if (retries[right.state]) tryAgain();
   else awaitTurn();

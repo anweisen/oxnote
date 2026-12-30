@@ -429,8 +429,19 @@ const cases = {
     });
     assert.ok(animCount > 0, "state change starts animations");
     // Interrupt mid-flight to another state and wait for completion
-    await page.waitForTimeout(120);
-    await page.evaluate(() => window.oxnote.previewSyncState("waiting", true));
+    const opacity = await page.evaluate(() => {
+      const glyph = document.getElementById("sync-glyph");
+      const arms = glyph.lastChild;
+      for (const a of arms.getAnimations({ subtree: true })) {
+        a.pause();
+        a.currentTime = 100;
+      }
+      window.oxnote.previewSyncState("lost_edits", true);
+      const before = getComputedStyle(arms.firstChild).opacity;
+      window.oxnote.previewSyncState("waiting", true);
+      return [before, getComputedStyle(arms.firstChild).opacity];
+    });
+    assert.deepEqual(opacity, ["0", "0"], "interrupting does not reveal strokes that have not started");
     await page.waitForFunction(
       () => document.getElementById("sync-glyph").getAnimations({ subtree: true }).length === 0,
       null,

@@ -139,10 +139,26 @@ function drawn(d) {
   return s;
 }
 
+const moving = new WeakSet();
+function watch(box) {
+  moving.add(box);
+  const animations = box.getAnimations({ subtree: true });
+  Promise.allSettled(animations.map(a => a.finished)).then(() => {
+    if (!box.getAnimations({ subtree: true }).length) moving.delete(box);
+  });
+}
+
 // Morphs a two-layer glyph (`[frame, sign, tone, roundSign, frameless]`) from what is currently on screen.
 // `isStateChange`: 600 ms three-step morph; false: 180 ms blend leaving shared parts (finger) still.
 export function morph(box, [frame, sign, tone, roundSign = false, frameless = false], time = 0, isStateChange = false) {
-  const quick = !time || still() || !box.children.length;
+  const quiet = still() || document.hidden;
+  const target = [frame, sign, tone, roundSign, frameless].join("|");
+  if (box.children.length && box.dataset.target === target) {
+    if (quiet) finishGlyph(box);
+    return;
+  }
+  box.dataset.target = target;
+  const quick = !time || quiet || !box.children.length;
   box.style.transition = quick ? "" : `color ${time}ms ease`;
   box.style.color = tone ? `var(--${tone})` : "";
   const wanted = [frame, sign].filter(Boolean);
@@ -162,6 +178,12 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
       transform: cs.transform === "none" ? "scale(1)" : cs.transform,
       filter: cs.filter === "none" ? "blur(0)" : cs.filter,
     };
+    if (!quick) {
+      for (const path of s.children) {
+        const { opacity, strokeDasharray, strokeDashoffset } = getComputedStyle(path);
+        Object.assign(path.style, { opacity, strokeDasharray, strokeDashoffset });
+      }
+    }
     for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
     if (quick) {
       s.remove();
@@ -173,7 +195,7 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
     const frames = turns
       ? [
         now,
-        { opacity: open ? 0.6 : 1, offset: 0.5 },
+        { opacity: Number(now.opacity) * (open ? 0.6 : 1), offset: 0.5 },
         { opacity: 0, transform: `rotate(${deg}deg) scale(${MOTION.turnScale})`, filter: `blur(${MOTION.turnBlurPx}px)` },
       ]
       : [now, GONE];
@@ -220,11 +242,12 @@ export function morph(box, [frame, sign, tone, roundSign = false, frameless = fa
       });
     }
   }
+  if (!quick) watch(box);
 }
 
 // Finishes any running glyph animations immediately (e.g. when a stroke starts).
 export function finishGlyph(box) {
-  if (!box) return;
+  if (!box || !moving.delete(box)) return;
   for (const s of [...box.children]) {
     const leaving = !s.dataset.d;
     for (const anim of s.getAnimations({ subtree: true })) anim.cancel();
@@ -235,12 +258,14 @@ export function finishGlyph(box) {
 
 // Ctrl+S confirmation: one short press of the sync icon to 0.86 in 200 ms.
 export function confirmPress(box) {
-  if (!box || still()) return;
-  for (const anim of box.getAnimations()) anim.cancel();
+  if (!box || still() || document.hidden) return;
+  const start = getComputedStyle(box).transform;
+  for (const anim of box.getAnimations()) if (anim.id === "confirm") anim.cancel();
   box.animate(
-    [{ transform: "scale(1)" }, { transform: `scale(${MOTION.confirmScale})` }, { transform: "scale(1)" }],
-    { duration: MOTION.confirmMs, easing: "ease-in-out" },
+    [{ transform: start }, { transform: `scale(${MOTION.confirmScale})` }, { transform: "scale(1)" }],
+    { id: "confirm", duration: MOTION.confirmMs, easing: "ease-in-out" },
   );
+  watch(box);
 }
 
 // the same drawing as a mask for CSS, `solid`: with its inside

@@ -62,21 +62,31 @@ struct LeavingLayer {
   open: bool,
   start_opacity: f32,
   start_scale: f32,
-  start_deg: f32,
+  started: Instant,
+  partial: Option<(SyncState, f32)>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct SyncMorph {
-  pub from: SyncState,
+  frame_started: Option<Instant>,
   pub to: SyncState,
   pub started: Instant,
   pub duration: Duration,
-  from_tone: Tone,
+  from_color: u32,
   to_tone: Tone,
   leaving: Vec<LeavingLayer>,
 }
 
 impl SyncMorph {
+  fn frame_alpha(&self, now: Instant) -> f32 {
+    let Some(started) = self.frame_started else {
+      return 1.;
+    };
+    let t = (now.saturating_duration_since(started).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
+    let delay = morph::FRAME_IN_DELAY_FRAC;
+    motion::ease_out(((t - delay) / (1. - delay)).max(0.))
+  }
+
   fn progress(&self, now: Instant) -> f32 {
     let dur = self.duration.as_secs_f32().max(1e-3);
     (now.saturating_duration_since(self.started).as_secs_f32() / dur).clamp(0.0, 1.0)
@@ -93,11 +103,22 @@ pub(super) struct TouchMorph {
   pub to_draws: bool,
   pub started: Instant,
   pub duration: Duration,
-  start_out_opacity: f32,
-  start_out_scale: f32,
+  start_out: f32,
+  start_in: f32,
 }
 
 impl TouchMorph {
+  fn visible(&self, now: Instant) -> (f32, f32) {
+    let t = self.progress(now);
+    let out = motion::ease_in_out((t / morph::FRAME_OUT_FRAC).min(1.));
+    let delay = morph::MARK_BLEND_DELAY_FRAC;
+    let incoming = motion::ease_out(((t - delay) / (1. - delay)).max(0.));
+    (
+      self.start_out * (1. - out),
+      self.start_in + (1. - self.start_in) * incoming,
+    )
+  }
+
   fn progress(&self, now: Instant) -> f32 {
     let dur = self.duration.as_secs_f32().max(1e-3);
     (now.saturating_duration_since(self.started).as_secs_f32() / dur).clamp(0.0, 1.0)
@@ -158,68 +179,70 @@ impl Glyphs {
     }
     let next = icons::sync_icon(to);
     let prev = icons::sync_icon(from);
-    let mut leaving = Vec::new();
-    let prev_color = self
-      .sync_morph
-      .as_ref()
-      .map(|m| {
-        let p = motion::ease(m.progress(now));
-        lerp_rgb(tone_rgb(palette, m.from_tone), tone_rgb(palette, m.to_tone), p)
-      })
-      .unwrap_or_else(|| tone_rgb(palette, prev.tone));
-
-    // Sample current visual state of outgoing layers when interrupting an active morph.
-    let (frame_opacity, frame_scale, sign_opacity) = match &self.sync_morph {
-      Some(m) => {
-        let t = m.progress(now);
-        let f_in = if icons::sync_icon(m.from).frame == prev.frame {
-          (1.0, 1.0)
-        } else {
-          let local = ((t - morph::FRAME_IN_DELAY_FRAC) / (1.0 - morph::FRAME_IN_DELAY_FRAC)).clamp(0.0, 1.0);
-          let e = motion::ease_out(local);
-          (e, morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e)
-        };
-        let s_in = if prev.frameless {
-          ((t * motion::STATE_CHANGE_MS as f32 - morph::LOST_STEM.0 as f32) / morph::LOST_STEM.1 as f32).clamp(0.0, 1.0)
-        } else {
-          let s0 = morph::SIGN_DRAW_START_MS as f32 / motion::STATE_CHANGE_MS as f32;
-          ((t - s0) / (1.0 - s0)).clamp(0.0, 1.0)
-        };
-        (f_in.0, f_in.1, s_in)
-      }
-      None => (1.0, 1.0, 1.0),
+    let old = self.sync_morph.take();
+    let frame_started = if prev.frame == next.frame {
+      old.as_ref().and_then(|m| m.frame_started)
+    } else {
+      Some(now)
     };
-
-    if prev.frame != next.frame && frame_opacity > 0.02 {
-      leaving.push(LeavingLayer {
-        path: prev.frame,
-        color: prev_color,
-        turns: prev.frameless,
-        round: false,
-        open: prev.frameless,
-        start_opacity: frame_opacity,
-        start_scale: frame_scale,
-        start_deg: 0.0,
-      });
-    }
-    if prev.sign != next.sign && sign_opacity > 0.02 {
-      leaving.push(LeavingLayer {
-        path: prev.sign,
-        color: prev_color,
-        turns: true,
-        round: prev.round_sign,
-        open: prev.frameless,
-        start_opacity: sign_opacity,
-        start_scale: 1.0,
-        start_deg: 0.0,
-      });
+    let color = old.as_ref().map_or_else(
+      || tone_rgb(palette, prev.tone),
+      |m| {
+        lerp_rgb(
+          m.from_color,
+          tone_rgb(palette, m.to_tone),
+          motion::ease(m.progress(now)),
+        )
+      },
+    );
+    let frame = old.as_ref().map_or(1., |m| m.frame_alpha(now));
+    let elapsed = old.as_ref().map(|m| m.progress(now) * motion::STATE_CHANGE_MS as f32);
+    let mut leaving = old.map(|m| m.leaving).unwrap_or_default();
+    leaving.retain(|l| now.saturating_duration_since(l.started).as_millis() < morph::TURN_END_MS.into());
+    let layer = LeavingLayer {
+      started: now,
+      path: prev.frame,
+      color,
+      turns: prev.frameless,
+      round: false,
+      open: prev.frameless,
+      start_opacity: 1.,
+      start_scale: 1.,
+      partial: None,
+    };
+    if prev.frameless
+      && let Some(ms) = elapsed
+    {
+      if ms > morph::LOST_STEM.0 as f32 {
+        leaving.push(LeavingLayer {
+          partial: Some((from, ms)),
+          ..layer
+        });
+      }
+    } else {
+      if prev.frame != next.frame && frame > 0. {
+        leaving.push(LeavingLayer {
+          start_opacity: frame,
+          start_scale: morph::GONE_SCALE + (1. - morph::GONE_SCALE) * frame,
+          ..layer
+        });
+      }
+      if prev.sign != next.sign && elapsed.is_none_or(|ms| ms > morph::SIGN_DRAW_START_MS as f32) {
+        leaving.push(LeavingLayer {
+          path: prev.sign,
+          turns: true,
+          round: prev.round_sign,
+          partial: elapsed.map(|ms| (from, ms)),
+          ..layer
+        });
+      }
     }
     self.sync_morph = Some(SyncMorph {
-      from,
+      frame_started,
       to,
       started: now,
       duration: Duration::from_millis(u64::from(motion::STATE_CHANGE_MS)),
-      from_tone: prev.tone,
+      from_color: color,
       to_tone: next.tone,
       leaving,
     });
@@ -244,22 +267,14 @@ impl Glyphs {
       self.touch_morph = None;
       return;
     }
-    let (start_out_opacity, start_out_scale) = match &self.touch_morph {
-      Some(m) => {
-        let local =
-          ((m.progress(now) - morph::MARK_BLEND_DELAY_FRAC) / (1.0 - morph::MARK_BLEND_DELAY_FRAC)).clamp(0.0, 1.0);
-        let e = motion::ease_out(local);
-        (e.max(0.05), morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e)
-      }
-      None => (1.0, 1.0),
-    };
+    let (start_in, start_out) = self.touch_morph.as_ref().map_or((0., 1.), |m| m.visible(now));
     self.touch_morph = Some(TouchMorph {
       from_draws,
       to_draws,
       started: now,
       duration: Duration::from_millis(u64::from(motion::CLICK_MS)),
-      start_out_opacity,
-      start_out_scale,
+      start_out,
+      start_in,
     });
     self.frame = self.frame.wrapping_add(1).max(1);
   }
@@ -393,8 +408,7 @@ pub(super) fn sync_glyph(
   let t = m.progress(now);
   let elapsed_ms = t * motion::STATE_CHANGE_MS as f32;
   let to_icon = icons::sync_icon(m.to);
-  let from_icon = icons::sync_icon(m.from);
-  let color = lerp_rgb(tone_rgb(p, m.from_tone), tone_rgb(p, m.to_tone), motion::ease(t));
+  let color = lerp_rgb(m.from_color, tone_rgb(p, m.to_tone), motion::ease(t));
 
   let mut box_el = div().relative().size(px(SIZE)).flex_none();
 
@@ -405,7 +419,7 @@ pub(super) fn sync_glyph(
     } else {
       motion::STATE_CHANGE_MS as f32 * morph::FRAME_OUT_FRAC
     };
-    let u = (elapsed_ms / dur).clamp(0.0, 1.0);
+    let u = (now.saturating_duration_since(layer.started).as_secs_f32() * 1000. / dur).clamp(0.0, 1.0);
     if u >= 1.0 {
       continue;
     }
@@ -424,7 +438,7 @@ pub(super) fn sync_glyph(
         mid_op * (1.0 - (u - 0.5) * 2.0)
       };
       let sc = layer.start_scale + (morph::TURN_SCALE - layer.start_scale) * e;
-      let deg = layer.start_deg + (far - layer.start_deg) * e;
+      let deg = far * e;
       (op, sc, deg)
     } else {
       let op = layer.start_opacity * (1.0 - e);
@@ -432,6 +446,10 @@ pub(super) fn sync_glyph(
       (op, sc, 0.0)
     };
     if opacity > 0.01 {
+      if let Some((state, ms)) = layer.partial {
+        box_el = box_el.child(draw_ink(state, ms, layer.color, sc * press_s, opacity, deg));
+        continue;
+      }
       let tr = Transformation::rotate(radians(deg * PI / 180.0))
         .with_scaling(size(sc * press_s, sc * press_s))
         .with_alpha(opacity);
@@ -440,31 +458,13 @@ pub(super) fn sync_glyph(
   }
 
   // 2. Incoming frame: stays if shared, blends in if framed, or drawn in order if frameless (LostEdits).
-  if to_icon.frameless {
-    box_el = box_el.child(draw_lost_strokes(elapsed_ms, color, press_s));
-  } else {
-    if from_icon.frame == to_icon.frame {
-      let tr = Transformation::scale(size(press_s, press_s));
-      box_el = box_el.child(div().absolute().inset_0().child(layer_svg(to_icon.frame, color, tr)));
-    } else {
-      let local = ((t - morph::FRAME_IN_DELAY_FRAC) / (1.0 - morph::FRAME_IN_DELAY_FRAC)).clamp(0.0, 1.0);
-      if local > 0.0 {
-        let e = motion::ease_out(local);
-        let sc = (morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e) * press_s;
-        let tr = Transformation::scale(size(sc, sc)).with_alpha(e);
-        box_el = box_el.child(div().absolute().inset_0().child(layer_svg(to_icon.frame, color, tr)));
-      }
-    }
-    // 3. Incoming sign: drawn like a pen stroke from 240 ms to 600 ms.
-    let draw_u =
-      ((elapsed_ms - morph::SIGN_DRAW_START_MS as f32) / morph::SIGN_DRAW_DURATION_MS as f32).clamp(0.0, 1.0);
-    if draw_u > 0.0 {
-      let frac = motion::ease_out(draw_u);
-      let alpha = (draw_u / 0.08).min(1.0);
-      box_el = box_el.child(draw_sign_stroke(m.to, frac, alpha, color, press_s));
-    }
+  if !to_icon.frameless {
+    let e = m.frame_alpha(now);
+    let sc = (morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e) * press_s;
+    let tr = Transformation::scale(size(sc, sc)).with_alpha(e);
+    box_el = box_el.child(div().absolute().inset_0().child(layer_svg(to_icon.frame, color, tr)));
   }
-
+  box_el = box_el.child(draw_ink(m.to, elapsed_ms, color, press_s, 1., 0.));
   box_el.into_any_element()
 }
 
@@ -490,7 +490,7 @@ pub(super) fn touch_glyph(draws: bool, morph_state: Option<&TouchMorph>, color: 
       .into_any_element();
   };
 
-  let t = m.progress(now);
+  let (outgoing, incoming) = m.visible(now);
   let mut box_el = div()
     .relative()
     .size(px(SIZE))
@@ -502,37 +502,18 @@ pub(super) fn touch_glyph(draws: bool, morph_state: Option<&TouchMorph>, color: 
         .child(layer_svg(icons::FINGER, color, Transformation::default())),
     );
 
-  // Outgoing sign blends out.
-  let out_u = (t / morph::FRAME_OUT_FRAC).clamp(0.0, 1.0);
-  if out_u < 1.0 {
-    let e = motion::ease_in_out(out_u);
-    let op = m.start_out_opacity * (1.0 - e);
-    let sc = m.start_out_scale + (morph::GONE_SCALE - m.start_out_scale) * e;
-    if op > 0.01 {
-      let tr = Transformation::scale(size(sc, sc)).with_alpha(op);
+  for (draws, alpha) in [(m.from_draws, outgoing), (m.to_draws, incoming)] {
+    if alpha > 0. {
+      let sc = morph::GONE_SCALE + (1. - morph::GONE_SCALE) * alpha;
+      let tr = Transformation::scale(size(sc, sc)).with_alpha(alpha);
       box_el = box_el.child(
         div()
           .absolute()
           .inset_0()
-          .child(layer_svg(icons::touch_sign(m.from_draws), color, tr)),
+          .child(layer_svg(icons::touch_sign(draws), color, tr)),
       );
     }
   }
-
-  // Incoming sign blends in.
-  let in_u = ((t - morph::MARK_BLEND_DELAY_FRAC) / (1.0 - morph::MARK_BLEND_DELAY_FRAC)).clamp(0.0, 1.0);
-  if in_u > 0.0 {
-    let e = motion::ease_out(in_u);
-    let sc = morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e;
-    let tr = Transformation::scale(size(sc, sc)).with_alpha(e);
-    box_el = box_el.child(
-      div()
-        .absolute()
-        .inset_0()
-        .child(layer_svg(icons::touch_sign(m.to_draws), color, tr)),
-    );
-  }
-
   box_el.into_any_element()
 }
 
@@ -576,7 +557,7 @@ fn paint_partial_polylines(
   frac: f32,
   alpha: f32,
   color: u32,
-  scale_around_center: f32,
+  (scale_around_center, deg): (f32, f32),
   window: &mut gpui::Window,
 ) {
   if frac <= 0.0 || alpha <= 0.01 {
@@ -597,9 +578,11 @@ fn paint_partial_polylines(
   let mut remaining = total * frac.clamp(0.0, 1.0);
   let ox = f32::from(bounds.origin.x);
   let oy = f32::from(bounds.origin.y);
+  let (sin, cos) = deg.to_radians().sin_cos();
   let map = |pt: [f32; 2]| {
-    let x = (pt[0] - 12.0) * scale_around_center + 12.0;
-    let y = (pt[1] - 12.0) * scale_around_center + 12.0;
+    let (dx, dy) = (pt[0] - 12., pt[1] - 12.);
+    let x = (dx * cos - dy * sin) * scale_around_center + 12.;
+    let y = (dx * sin + dy * cos) * scale_around_center + 12.;
     point(px(ox + x * SCALE), px(oy + y * SCALE))
   };
   let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
@@ -643,24 +626,25 @@ fn paint_partial_polylines(
   }
 }
 
-fn draw_sign_stroke(state: SyncState, frac: f32, alpha: f32, color: u32, press_s: f32) -> AnyElement {
-  let polylines = sign_polylines(state);
+fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: f32, deg: f32) -> AnyElement {
   canvas(
     |_, _, _| {},
     move |bounds, (), window, _| {
-      paint_partial_polylines(bounds, &polylines, frac, alpha, color, press_s, window);
-    },
-  )
-  .absolute()
-  .inset_0()
-  .into_any_element()
-}
-
-/// Ordered 3-step pen-stroke draw for `LostEdits`: stem 180..350 ms, arms 290..480 ms, arrowheads 420..600 ms.
-fn draw_lost_strokes(elapsed_ms: f32, color: u32, press_s: f32) -> AnyElement {
-  canvas(
-    |_, _, _| {},
-    move |bounds, (), window, _| {
+      if state != SyncState::LostEdits {
+        let u = ((elapsed_ms - morph::SIGN_DRAW_START_MS as f32) / morph::SIGN_DRAW_DURATION_MS as f32).clamp(0., 1.);
+        if u > 0. {
+          paint_partial_polylines(
+            bounds,
+            &sign_polylines(state),
+            motion::ease_out(u),
+            opacity * (u / 0.08).min(1.),
+            color,
+            (scale, deg),
+            window,
+          );
+        }
+        return;
+      }
       let steps: &[(u32, u32, &[[f32; 2]])] = &[
         (morph::LOST_STEM.0, morph::LOST_STEM.1, &[[12.0, 21.0], [12.0, 14.0]]),
         (morph::LOST_ARMS.0, morph::LOST_ARMS.1, &[[12.0, 14.0], [4.0, 4.5]]),
@@ -677,7 +661,15 @@ fn draw_lost_strokes(elapsed_ms: f32, color: u32, press_s: f32) -> AnyElement {
         }
         let frac = motion::step_curve(u);
         let alpha = (u / 0.1).min(1.0);
-        paint_partial_polylines(bounds, &[pts.to_vec()], frac, alpha, color, press_s, window);
+        paint_partial_polylines(
+          bounds,
+          &[pts.to_vec()],
+          frac,
+          alpha * opacity,
+          color,
+          (scale, deg),
+          window,
+        );
       }
     },
   )
@@ -716,13 +708,29 @@ mod tests {
       t0 + Duration::from_millis(120),
     );
     assert_eq!(g.sync_morph.as_ref().unwrap().to, SyncState::Waiting);
+    let layers = &g.sync_morph.as_ref().unwrap().leaving;
+    assert!(
+      layers
+        .iter()
+        .any(|l| l.path == icons::sync_icon(SyncState::InSync).sign)
+    );
+    assert!(
+      !layers
+        .iter()
+        .any(|l| l.path == icons::sync_icon(SyncState::LostEdits).frame)
+    );
     assert!(g.cancel_for_stroke());
     assert!(!g.is_animating());
 
     // Touch switch morph runs for 180 ms
     g.start_touch(true, false, false, t0);
+    let at = t0 + Duration::from_millis(18);
+    let (outgoing, incoming) = g.touch_morph.as_ref().unwrap().visible(at);
+    g.start_touch(false, true, false, at);
+    assert_eq!(g.touch_morph.as_ref().unwrap().visible(at), (incoming, outgoing));
+    assert!(outgoing > 0. && incoming == 0.);
     assert!(g.tick(t0 + Duration::from_millis(90)));
-    assert!(!g.tick(t0 + Duration::from_millis(motion::CLICK_MS.into())));
+    assert!(!g.tick(at + Duration::from_millis(motion::CLICK_MS.into())));
 
     // Confirm press respects allows_save_confirm
     g.start_confirm(SyncState::Paused, false, t0);
