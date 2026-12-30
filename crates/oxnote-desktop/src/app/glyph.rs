@@ -171,6 +171,8 @@ pub(super) struct Glyphs {
   pub touch_morph: Option<TouchMorph>,
   /// Monotonic frame counter while an animation is active so cached chrome parts rebuild per animation frame.
   pub frame: u64,
+  /// Reduced-motion flag reported by GPUI (`App::reduce_motion`).
+  gpui_reduce_motion: bool,
   /// Optional override for automation tests and screenshots.
   #[cfg(gui_test)]
   pub reduced_motion_override: Option<bool>,
@@ -208,12 +210,16 @@ impl Glyphs {
     self.press.filter(|p| p.kind == kind).map_or(1., |p| p.scale(now))
   }
 
+  pub fn set_gpui_reduce_motion(&mut self, value: bool) {
+    self.gpui_reduce_motion = value;
+  }
+
   pub fn reduced_motion(&self) -> bool {
     #[cfg(gui_test)]
     if let Some(v) = self.reduced_motion_override {
       return v;
     }
-    crate::pen::reduced_motion()
+    crate::pen::reduced_motion() || self.gpui_reduce_motion
   }
 
   /// Starts or interrupts a sync state transition. Never starts while reduced motion is on or a stroke is active.
@@ -883,5 +889,13 @@ mod tests {
     g.start_confirm(SyncState::InSync, false, t0);
     assert!(g.is_animating());
     assert!(!g.tick(t0 + Duration::from_millis(motion::CONFIRM_MS.into())));
+
+    // GPUI reduced-motion preference suppresses all icon animations
+    g.set_gpui_reduce_motion(true);
+    assert!(g.reduced_motion());
+    g.start_sync(SyncState::InSync, SyncState::LostEdits, p, false, t0);
+    g.start_touch(true, false, false, t0);
+    g.start_confirm(SyncState::InSync, false, t0);
+    assert!(!g.is_animating());
   }
 }

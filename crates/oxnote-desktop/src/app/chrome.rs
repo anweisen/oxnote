@@ -585,7 +585,7 @@ impl Viewer {
             MouseButton::Left,
             cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
               window.prevent_default();
-              this.begin_card_long_press(card::CardKind::Sync, e.position, cx);
+              this.begin_card_long_press(card::CardKind::Sync, e.position, window, cx);
             }),
           )
           .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))

@@ -267,21 +267,21 @@ impl Viewer {
         Some(element)
       },
       move |_, element, window, cx| {
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, _| {
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
           if phase == DispatchPhase::Capture {
             let last = pointer.get();
             pointer.set(Pointed {
               at: e.position,
               moves: last.moves.wrapping_add(u32::from(last.at != e.position)),
-              by: crate::pen::pointed_by(),
+              by: super::pointed_by(window),
               pressed: e.pressed_button.is_some(),
             });
           }
         });
         // a finger that touches where the mouse is moves nothing
-        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
           if phase == DispatchPhase::Capture {
-            let by = crate::pen::pointed_by();
+            let by = super::pointed_by(window);
             pressed.set(Pointed { by, ..pressed.get() });
           }
         });

@@ -208,15 +208,17 @@ impl Viewer {
     &mut self,
     kind: CardKind,
     position: gpui::Point<Pixels>,
+    window: &Window,
     cx: &mut Context<Self>,
   ) {
     self.card.long_press = None;
     self.card.long_pressed = false;
+    self.glyphs.set_gpui_reduce_motion(cx.reduce_motion());
     if !self.inking && !self.glyphs.reduced_motion() {
       self.glyphs.press(kind, Instant::now());
       cx.notify();
     }
-    if crate::pen::pointed_by() != oxnote_editor::hint::By::Finger {
+    if super::pointed_by(window) != oxnote_editor::hint::By::Finger {
       return;
     }
     self.card.origin = Some(position);

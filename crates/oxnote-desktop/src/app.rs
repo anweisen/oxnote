@@ -501,6 +501,15 @@ fn mods_of(e: &KeyDownEvent) -> u8 {
   shortcuts::mods(m.control, m.platform, m.alt, m.shift, types)
 }
 
+/// What the current input event came from: Windows `GetMessageExtraInfo` (or test override), else GPUI's
+/// touch modality when the platform backend reports `PlatformInput::Touch`.
+pub(super) fn pointed_by(window: &Window) -> oxnote_editor::hint::By {
+  match crate::pen::pointed_by() {
+    oxnote_editor::hint::By::Mouse if window.last_input_was_touch() => oxnote_editor::hint::By::Finger,
+    other => other,
+  }
+}
+
 /// What the table of shortcuts has for a key at `place`.
 fn choice_index(key: &str, at: usize, n: usize) -> Option<usize> {
   match key {
@@ -4474,7 +4483,7 @@ impl Viewer {
                 MouseButton::Left,
                 cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
                   window.prevent_default();
-                  this.begin_card_long_press(card::CardKind::Touch, e.position, cx);
+                  this.begin_card_long_press(card::CardKind::Touch, e.position, window, cx);
                 }),
               )
               .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
@@ -4851,6 +4860,8 @@ impl Render for Viewer {
     self.narrow = width < 820.;
     self.give_tool_back(cx);
     self.settle(window, cx);
+    self.glyphs.set_gpui_reduce_motion(cx.reduce_motion());
+    self.nav.set_reduced_motion(self.glyphs.reduced_motion());
     if self.glyphs.tick(Instant::now()) {
       window.request_animation_frame();
     }
@@ -5405,7 +5416,8 @@ pub fn run(mut opts: Options) {
             }
             let (mode, pen_seen) = (settings.touch, settings.pen_seen);
             let expected = crate::pen::pen_expected();
-            v.nav.set_reduced_motion(crate::pen::reduced_motion());
+            v.glyphs.set_gpui_reduce_motion(cx.reduce_motion());
+            v.nav.set_reduced_motion(v.glyphs.reduced_motion());
             v.pen_state().set_touch(mode, pen_seen);
             v.pen_state().router.borrow_mut().set_pen_expected(expected);
             v.sync_pen();
