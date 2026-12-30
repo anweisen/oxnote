@@ -183,3 +183,14 @@ Order: the pen (with M18-13), then touch, mouse and keys, then the rest of the l
 
 Verify: undoing the rule of M18-13 on one host turns the check red; adding a capability without an answer from every host
 does not build.
+
+### M11-9 Two browser cases failed once on a busy machine
+
+Status: open (2026-12-30). Each passed in every other run, three of them beside other parts.
+
+- `tabs`: after a tab took over a notebook whose log could not be read for a while, the sync status still named a problem
+  after 10 seconds ("without a problem", one of the three cases with that text).
+- `overlays`: "the click of a long touch does not open the row, however late it comes". The row was opened. Either the test
+  found the menu of the button before it, or a late click does get through.
+
+Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
