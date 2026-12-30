@@ -127,33 +127,56 @@ Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design
 
 ### M20-12 The sync button is an icon that shows the state
 
-Status: open, design approved by the user on a prototype (2026-12-30).
+Status: built 2026-12-30 (web and Linux desktop verified; Windows cross-checked; macOS and real Windows hardware checks
+pending; M24 states `on_device` and `browser_only` stay unwired until M24-3 can prove them; iPad shell open in M7).
 
 The button in the title bar has no text any more, on every platform and at every width: each state has its own icon, and
 the change from one state to the next is animated in a way that fits it (a file arrived, all is well again, an edit was
 lost). The words stay in the tooltip, the accessible name and the panel. This settles "Sync" or "Synchronisierung" for
 the button, and its width never changes, so the canvas below never moves.
 
-- One rule in `oxnote-store` turns a `SyncStatus` into the state; web (`problems > 0`) and desktop (`SyncButton::of`)
-  each have their own now. Candidates: in sync, waiting for files that are still arriving, edits lost, something cannot
-  be read, edits paused, read-only import.
+- One rule in `oxnote-store` (`SyncState::resolve`) turns a `SyncStatus` into the state in strict priority order:
+  `ReadOnly`, `Paused`, `OnDevice`, `ReadError`, `LostEdits`, `Waiting`, `BrowserOnly`, `InSync`.
+- Unbounded `ConflictId`s track lost edits (`SNAPSHOT_FORMAT = 22`; `FOLDER_FORMAT` unchanged). "Mark as seen" stores
+  seen IDs per device and notebook (`seen-conflicts/<notebook>.json` on desktop, `localStorage` on web) and lifts back
+  to `LostEdits` whenever a new unseen conflict arrives.
+- Shared 24-unit icon paths, motion timings and curves, and card/menu action lists live in `oxnote-editor`
+  (`icons.rs`, `motion.rs`, `menus.rs`); English and German texts live in `oxnote-i18n`.
 - Only what oxnote knows: another program carries the files, so no icon says that something was uploaded.
 - States differ in shape, not only in colour. Reduced motion shows the new icon at once.
 - An animation runs once per change and ends; nothing repaints while the state stays, and none starts during a stroke.
-  Frame rate and input delay before and after.
+  Ctrl+S triggers the 200 ms confirmation press on both web and desktop (`Action::Save` enabled on every host) when the
+  state allows it (never on `ReadOnly` or `Paused`).
+- Desktop note: GPUI `Svg` has no Gaussian blur filter, so the 1.5 px blur of the web spec is omitted on desktop in
+  favour of the same scale and opacity crossfade plus `PathBuilder::stroke` draw-in.
+- Interleaved measurements (`d1980b90` -> `5c3cacd3`):
+  - Web static assets (excl. tests): 307,258 -> 326,159 B raw (+18.9 KB), 90,938 -> 96,350 B gzip (+5.4 KB); wasm
+    14,815,358 B. Zero layout reads during `pointermove` (0). Interleaved `beat` (2 rounds): switch to direct
+    25.7/24.8 ms vs 28.0/26.3 ms, switch to worker 27.4/31.2 ms vs 30.2/28.1 ms, worker frames in step 59/59 vs 56/58,
+    zero worker wake-ups when idle.
+  - Desktop Linux Xvfb (2 rounds): small page `frame_p50` 17.9/18.1 ms vs 17.7/17.6 ms (with sync change 18.0/17.7 ms),
+    large page `frame_p50` 18.1/18.3 ms vs 18.1/18.1 ms (with sync change 17.9/18.5 ms), large page `input_p50`
+    33.5/33.7 ms vs 23.0/30.4 ms (with sync change 32.9/33.6 ms), idle refreshes 0 on every run.
 
-The icon also tells when a change is kept only in this browser or cannot reach its folder yet (M24-3).
-
-Web, Windows, Linux and macOS together; the iPad shell (M7) takes the same states.
+Platforms: Web (done), Linux (done), Windows (done in shared GPUI shell, cross-checked via `win.sh`, real hardware check
+open), macOS (done in shared GPUI shell, real hardware build/check open), iPad shell (open in M7, shares `SyncState`,
+icons, motion, menus and texts).
 
 Icons, texts of hover and menu, and the one pattern all changes follow: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).
 
 ### M20-13 The switch for what a finger does shows it as a picture
 
-Status: open, design approved by the user on a prototype (2026-12-30).
+Status: built 2026-12-30 (web and Linux desktop verified; Windows cross-checked; macOS and real Windows hardware checks
+pending; iPad shell open in M7).
 
-"Touch: draw" and "Touch: pan" in the tool bar become an icon without text that shows at a glance which of the two is
-on, with a transition between them. The words stay in the tooltip and the accessible name. Web and desktop.
+"Touch: draw" and "Touch: pan" in the tool bar become a 32 x 32 icon toggle without text, separated from the tool group
+by a hairline, showing at a glance which of the two is on (wave for draw, double arrow for pan, finger still across the
+180 ms sign blend). The words stay in the tooltip and the accessible name. Left click or tap toggles draw/pan; right
+click or a 500 ms touch press opens the shared mode menu (`Auto`, `Always draw`, `Always pan`, `Open in Settings...`)
+without also toggling on long press.
 
-A toggle whose icon stays in its place and changes; its right click opens the choices and the way to Settings. All
-controls follow the same rules: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).
+Platforms: Web (done), Linux (done), Windows (done in shared GPUI shell, cross-checked via `win.sh`, real hardware check
+open), macOS (done in shared GPUI shell, real hardware build/check open), iPad shell (open in M7, shares icons, motion,
+menus and texts).
+
+All controls follow the same rules: [Motion, hover and right click](../specs/2026-12-30-m20-motion-and-hints-design.md).
