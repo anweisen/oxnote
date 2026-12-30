@@ -76,7 +76,7 @@ Without a file system (the web target) the same rules apply to files held in mem
 file outside it. `onenote_parser`'s native file system (`native-fs`) is enabled on Unix and Windows only.
 
 Known gaps:
-- No ink pressure, tilt or timing: `onenote_parser` exposes only x and y per point.
+- No tilt or timing of ink. Pressure is imported, except for strokes that OneNote marks as ignoring it.
 - Highlighter detection relies on OneNote's rectangular pen tip; it matches the yellow marker strokes in onenote.rs's
   `Schnelle Notizen.one` and Joplin's `aaa` fixture, no other highlighter colours were seen.
 - Z-order is OneNote's page content order; ink drawn next to an image can end up below it.
