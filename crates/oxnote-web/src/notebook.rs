@@ -676,8 +676,12 @@ impl Opened {
   /// What is missing, unreadable or merged in a notebook folder; `None` for OneNote files, which have no folder to
   /// sync. Files the browser could not read are listed even where the store never looks.
   pub fn sync_status(&self) -> Option<SyncStatus> {
+    self.sync_report(true)
+  }
+
+  pub fn sync_report(&self, details: bool) -> Option<SyncStatus> {
     let store = self.editor.store()?;
-    let mut status = store.sync_status();
+    let mut status = store.sync_report(details);
     for (path, error) in store.storage().unreadable() {
       let listed =
         status.unreadable.iter().any(|u| u.path == *path) || status.missing_assets.iter().any(|a| a.path == *path);

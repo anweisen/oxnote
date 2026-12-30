@@ -156,7 +156,7 @@ const pointersDown = contacts({
     if (c.state === SILENT) {
       const seen = viewer.pen_seen();
       const route = viewer.route_on(c.id, deviceOf(e), at[0], at[1], e.timeStamp, e.width, e.height);
-      if (seen !== viewer.pen_seen()) saveSettings();
+      if (seen !== viewer.pen_seen()) saveSettings(true);
       if (route === GESTURE) return RESTS;
       if (route === IGNORED) return null;
       try {
@@ -371,7 +371,7 @@ function draw(waited = 0) {
     sendTiles();
   }
   fetchAssets();
-  syncAfterEdits();
+  if (syncStale || panelOpen) syncAfterEdits();
   frameDrawn();
   // a queued key may have changed what needs the page laid out again
   prepareMore();
@@ -395,18 +395,23 @@ async function readAsset(path) {
   const notebook = opens;
   assetsFetched++;
   assetReads++;
+  let failed = false;
   assetReadsPeak = Math.max(assetReadsPeak, assetReads);
   try {
     const bytes = file && new Uint8Array(await file.arrayBuffer());
+    failed = !bytes;
     // none: it is not in the folder
     if (notebook === opens) bytes ? viewer.provide_asset(path, bytes) : viewer.asset_unavailable(path);
   } catch (e) {
+    failed = true;
     if (notebook === opens) viewer.asset_unavailable(path, e?.message || String(e));
   }
   assetReads--;
   if (notebook === opens) {
-    syncStale = true;
-    silentSync ||= inking || document.hidden;
+    if (failed) {
+      syncStale = true;
+      silentSync ||= inking || document.hidden;
+    }
     redraw();
   }
   fetchAssets();
@@ -564,6 +569,7 @@ function controls() {
 
 // an asset arrived since the sync status was read
 let syncStale = false;
+let panelOpen = false;
 let silentSync = false;
 // the operations the notebook had then
 let syncOps = 0;
@@ -573,9 +579,9 @@ let pendingSince = null;
 let writeDeadline = null;
 let writeFailure = null;
 
-function readSync() {
+function readSync(compact = false) {
   const age = pendingSince === null ? undefined : Math.min(0xffffffff, performance.now() - pendingSince);
-  return viewer?.sync_status(lang(), !folder, !!folder && !mayStillWrite(), age, say(writeFailure), mac);
+  return viewer?.sync_status(lang(), !folder, !!folder && !mayStillWrite(), age, say(writeFailure), mac, compact);
 }
 
 function trackWrites(dirty) {
@@ -694,7 +700,7 @@ function renderSyncActions(s) {
 
 // the sync status of the open notebook: the header icon, its tooltip, accessible name, and while open, the side panel
 function updateSync(animate = true) {
-  const json = readSync();
+  const json = readSync(!panelOpen);
   animate &&= !silentSync;
   silentSync = syncStale = false;
   syncOps = viewer?.op_count();
@@ -707,10 +713,15 @@ function updateSync(animate = true) {
     button.classList.remove("on");
     delete button.dataset.state;
     $("sync-glyph").replaceChildren();
+    panelOpen = false;
     $("sync").hidden = true;
     return;
   }
   const s = JSON.parse(json);
+  if (!panelOpen && !menuAnchor() && lastSync?.tooltip === s.tooltip && lastSyncState === s.state) {
+    lastSync = s;
+    return;
+  }
   const changed = lastSyncState !== null && lastSyncState !== s.state;
   const move = animate && changed && !inking;
   lastSync = s;
@@ -722,8 +733,8 @@ function updateSync(animate = true) {
   button.classList.toggle("warn", s.warns);
   if (changed) $("sync-live").textContent = s.tooltip;
   if (menuAnchor() === button) renewMenu();
+  if (!panelOpen) return;
   $("sync-summary").textContent = s.summary;
-  if ($("sync").hidden) return;
   renderSyncActions(s);
   $("sync-lines").replaceChildren(
     ...s.lines.map((line) => {
@@ -739,6 +750,7 @@ let panelSeen = null;
 function showSync(open, focusClose = false) {
   panelSeen = null;
   $("sync-button").setAttribute("aria-expanded", open);
+  panelOpen = open;
   $("sync").hidden = !open;
   if (open) panelOpened();
   $("sync-button").classList.toggle("on", open);
@@ -2243,9 +2255,11 @@ async function writeBack(notebook, pressed, refused, pending) {
       } else status(() => t.saved_but_name({ n: count, name: refused }), "problem", { about: "save" });
     } else if (waited) status(() => t.log_back, "result", { about: "right" });
     if (!moved()) {
+      const retry = !!writeFailure;
       writeFailure = null;
+      const before = pendingSince;
       saveButton();
-      updateSync(true);
+      if (retry && before === pendingSince) updateSync(true);
     }
     if (pressed && refused === null && !moved() && !unsaved() && lastSync?.allow_confirm && !inking) {
       confirmPress($("sync-glyph"));
@@ -2411,8 +2425,9 @@ function setLanguage(tag) {
 let settingsTimer = null;
 
 // written after the input event that changed them
-function saveSettings() {
-  touchButton();
+function saveSettings(firstPen = false) {
+  if (firstPen === true) setTimeout(() => touchButton(false));
+  else touchButton();
   settingsTimer ??= setTimeout(writeSettings);
 }
 
@@ -2583,7 +2598,7 @@ function input() {
     const [x, y] = at;
     const ctrl = e.ctrlKey || e.metaKey;
     const route = viewer.route_down(e.pointerId, deviceOf(e), x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
-    if (seen !== viewer.pen_seen()) saveSettings();
+    if (seen !== viewer.pen_seen()) saveSettings(true);
     if (route === IGNORED) return;
     stage.setPointerCapture(e.pointerId);
     // a read-only notebook takes no edits (the pen does nothing there)

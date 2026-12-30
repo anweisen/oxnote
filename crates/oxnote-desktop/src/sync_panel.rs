@@ -64,7 +64,7 @@ mod tests {
       conflicts: Vec::new(),
       conflict_count: 0,
       merged_count: 0,
-      lost_ids: Vec::new(),
+      lost_ids: Default::default(),
       warnings: Vec::new(),
       writable: true,
     }

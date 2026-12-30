@@ -147,6 +147,7 @@ fn tag(lang: Lang) -> &'static str {
 #[derive(Default)]
 pub struct Access<'a> {
   pub host: SyncHost,
+  pub compact: bool,
   pub failure: Option<&'a str>,
   pub mac: bool,
 }
@@ -161,6 +162,22 @@ pub fn sync_json(
   seen: &SeenConflicts,
   access: Access<'_>,
 ) -> String {
+  let has_unseen_lost = status.has_unseen_lost(seen);
+  let host = SyncHost {
+    lost_seen: !has_unseen_lost,
+    ..access.host
+  };
+  let state = status.state(host);
+  let copy = format::sync_copy(lang, state, host.write, access.failure, Some(access.mac));
+  if access.compact {
+    return serde_json::json!({
+      "state": state.as_str(),
+      "tooltip": copy.tooltip,
+      "warns": !matches!(state, SyncState::InSync | SyncState::ReadOnly),
+      "allow_confirm": state.allows_save_confirm() && host.write == oxnote_store::WriteState::Saved,
+    })
+    .to_string();
+  }
   let said = |path: &str, error: &mut String| {
     if let Some(reason) = reasons.get(path) {
       *error = reason.text(lang);
@@ -174,13 +191,6 @@ pub fn sync_json(
       said(&asset.path, error);
     }
   }
-  let has_unseen_lost = status.has_unseen_lost(seen);
-  let host = SyncHost {
-    lost_seen: !has_unseen_lost,
-    ..access.host
-  };
-  let state = status.state(host);
-  let copy = format::sync_copy(lang, state, host.write, access.failure, Some(access.mac));
   let caps = SyncMenuCaps {
     can_mark_seen: has_unseen_lost,
     can_retry: !host.no_destination && (state != SyncState::Waiting || access.failure.is_some()),
@@ -317,7 +327,7 @@ mod tests {
       conflicts: Vec::new(),
       conflict_count: 0,
       merged_count: 0,
-      lost_ids: Vec::new(),
+      lost_ids: Default::default(),
       warnings: Vec::new(),
       writable: true,
     };

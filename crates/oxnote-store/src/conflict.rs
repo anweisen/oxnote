@@ -711,6 +711,7 @@ pub(crate) struct ConflictTracker {
   count: u64,
   merged: u64,
   /// Stable identity of every active `Overwritten` conflict, unbounded (not capped at [`KEPT`]).
+  active_ids: std::sync::OnceLock<std::sync::Arc<Vec<ConflictId>>>,
   overwritten: BTreeMap<(Uuid, Field, Uuid, Uuid), ConflictId>,
   lost: AllLost,
   /// The list for the status: `conflicts` and `lost`, newest first, at most [`KEPT`].
@@ -1138,28 +1139,41 @@ impl ConflictTracker {
   /// Newest first, at most [`KEPT`]; how many edits were merged, and how many conflicts there are in all. As of the last
   /// [`Self::finish`].
   pub(crate) fn list(&self) -> (Vec<Conflict>, u64, u64) {
-    let all = self.count + self.lost.listed.len() as u64;
+    let all = self.total();
     let (newer, older) = self.list.as_slices();
     ([newer, older].concat(), self.merged, all)
   }
 
+  pub(crate) fn total(&self) -> u64 {
+    self.count + self.lost.listed.len() as u64
+  }
+
+  pub(crate) fn merged_count(&self) -> u64 {
+    self.merged
+  }
+
   /// Stable identities of every active lost conflict (Overwritten, DeleteWon, TextReplaced), unbounded.
-  pub(crate) fn lost_ids(&self) -> Vec<ConflictId> {
-    let mut ids: Vec<ConflictId> = self
-      .overwritten
-      .values()
-      .copied()
-      .chain(
-        self
-          .lost
-          .listed
+  pub(crate) fn lost_ids(&self) -> std::sync::Arc<Vec<ConflictId>> {
+    self
+      .active_ids
+      .get_or_init(|| {
+        let mut ids: Vec<ConflictId> = self
+          .overwritten
           .values()
-          .map(|l| ConflictId::of_conflict(&l.conflict())),
-      )
-      .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+          .copied()
+          .chain(
+            self
+              .lost
+              .listed
+              .values()
+              .map(|l| ConflictId::of_conflict(&l.conflict())),
+          )
+          .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        std::sync::Arc::new(ids)
+      })
+      .clone()
   }
 
   /// Brings the list up to date, after each batch of operations: reading it is on the way of input.
@@ -1187,6 +1201,7 @@ impl ConflictTracker {
     if !self.stale {
       return;
     }
+    self.active_ids.take();
     self.stale = false;
     self.list.clear();
     let mut lost = self.lost.listed.values().peekable();
@@ -1563,6 +1578,7 @@ impl ConflictTracker {
     }
     if let Some(field) = o.field {
       let (a, b) = (o.winner.device, o.loser.device);
+      self.active_ids.take();
       self.overwritten.remove(&(id.0, field, a.min(b), a.max(b)));
     }
     self.count = self.count.saturating_sub(1);
@@ -1803,6 +1819,7 @@ impl ConflictTracker {
       && let Some(f) = field
     {
       let (a, b) = (winner.device, loser.device);
+      self.active_ids.take();
       self
         .overwritten
         .insert((item, f, a.min(b), a.max(b)), ConflictId::of_conflict(&conflict));
@@ -2143,6 +2160,31 @@ mod tests {
 
   use super::*;
   use crate::{MemoryStorage, Store};
+
+  #[test]
+  fn many_losses_are_collected_once_until_the_next_conflict() {
+    let mut t = ConflictTracker::default();
+    let add = |t: &mut ConflictTracker, i| {
+      t.report(
+        ConflictKind::Overwritten,
+        Uuid::from_u128(i),
+        Some(Field::Title),
+        key(2, 1, 1),
+        key(1, 2, 1),
+        true,
+      )
+    };
+    for i in 0..4096 {
+      add(&mut t, i);
+    }
+    let ids = t.lost_ids();
+    assert_eq!(ids.len(), 4096);
+    for _ in 0..100 {
+      assert!(std::ptr::eq(ids.as_ptr(), t.lost_ids().as_ptr()));
+    }
+    add(&mut t, 4096);
+    assert_eq!(t.lost_ids().len(), 4097);
+  }
 
   fn key(clock: u64, device: u128, seq: u64) -> OrderKey {
     OrderKey {

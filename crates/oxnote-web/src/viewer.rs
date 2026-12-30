@@ -1185,6 +1185,7 @@ impl Viewer {
   }
 
   /// Resolved state, copy, shared actions and details, or None without a notebook.
+  #[allow(clippy::too_many_arguments)]
   pub fn sync_status(
     &self,
     lang: &str,
@@ -1193,10 +1194,11 @@ impl Viewer {
     pending_ms: Option<u32>,
     failure: Option<String>,
     mac: bool,
+    compact: bool,
   ) -> Option<String> {
     let opened = self.opened.as_ref()?;
     let lang = said::language(lang);
-    let Some(status) = opened.sync_status() else {
+    let Some(status) = opened.sync_report(!compact) else {
       return Some(read_only_sync_json(lang));
     };
     let header = opened.editor.store().and_then(Store::header_error);
@@ -1208,6 +1210,7 @@ impl Viewer {
       ..Default::default()
     };
     let access = said::Access {
+      compact,
       host,
       failure: failure.as_deref(),
       mac,

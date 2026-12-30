@@ -1056,7 +1056,7 @@ mod tests {
       key(2, 1),
     );
     status.conflict_count = 3;
-    status.lost_ids = vec![cid];
+    status.lost_ids = vec![cid].into();
     assert_eq!(state(&status, &empty), SyncState::LostEdits);
     let mut seen = SeenConflicts::default();
     seen.join(&oxnote_store::SeenConflicts::presented(&status));

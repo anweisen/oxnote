@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, Weak};
 
 use oxnote_core::hash::sha256;
 use oxnote_core::{Asset, AssetId};
@@ -103,11 +104,26 @@ impl<'de> Deserialize<'de> for ConflictId {
 }
 
 /// Lost conflicts that the user has marked as seen on this device for one notebook.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SeenConflicts {
+  #[serde(skip)]
+  checked: Arc<Mutex<Option<CheckedLosses>>>,
   ids: BTreeSet<ConflictId>,
   newest: BTreeMap<ConflictId, (OrderKey, OrderKey, ConflictId)>,
 }
+
+#[derive(Debug)]
+struct CheckedLosses {
+  ids: Weak<Vec<ConflictId>>,
+  unseen: bool,
+}
+
+impl PartialEq for SeenConflicts {
+  fn eq(&self, other: &Self) -> bool {
+    self.ids == other.ids && self.newest == other.newest
+  }
+}
+impl Eq for SeenConflicts {}
 
 impl SeenConflicts {
   pub fn parse_json(json: &str) -> Self {
@@ -131,6 +147,7 @@ impl SeenConflicts {
   }
 
   pub fn insert(&mut self, id: ConflictId) -> bool {
+    self.checked = Default::default();
     self.ids.insert(id)
   }
 
@@ -159,6 +176,7 @@ impl SeenConflicts {
   }
 
   pub fn join(&mut self, presented: &Self) -> bool {
+    self.checked = Default::default();
     let changed = !presented.ids.is_subset(&self.ids);
     self.ids.extend(presented.ids.iter().copied());
     for (&group, &incoming) in &presented.newest {
@@ -294,8 +312,8 @@ pub struct SyncStatus {
   /// Of `conflict_count` those where nothing was lost: typing that was merged.
   pub merged_count: u64,
   /// Stable identities of every active lost conflict (unbounded, not capped at 200).
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub lost_ids: Vec<ConflictId>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty", serialize_with = "serialize_ids")]
+  pub lost_ids: Arc<Vec<ConflictId>>,
   pub warnings: Vec<Warning>,
   /// [`Store::writable`]: false while this device's own log cannot be read or the folder's header is not right.
   pub writable: bool,
@@ -383,6 +401,10 @@ fn short(device: Uuid) -> String {
   device.simple().to_string()[..8].to_string()
 }
 
+fn serialize_ids<S: Serializer>(ids: &[ConflictId], serializer: S) -> Result<S::Ok, S::Error> {
+  ids.serialize(serializer)
+}
+
 impl SyncStatus {
   /// Missing assets, unreadable files, placeholders, sequence gaps, torn and broken segments, devices with
   /// skipped operations or whose id is used twice, and paused edits.
@@ -416,7 +438,21 @@ impl SyncStatus {
   }
 
   pub fn has_unseen_lost(&self, seen: &SeenConflicts) -> bool {
-    self.unseen_lost_edits(seen) > 0
+    if self.lost_ids.is_empty() {
+      return self.lost_edits() > 0;
+    }
+    let mut checked = seen.checked.lock().unwrap();
+    if let Some(last) = &*checked
+      && std::ptr::eq(last.ids.as_ptr(), Arc::as_ptr(&self.lost_ids))
+    {
+      return last.unseen;
+    }
+    let unseen = self.lost_ids.iter().any(|id| !seen.contains(id));
+    *checked = Some(CheckedLosses {
+      ids: Arc::downgrade(&self.lost_ids),
+      unseen,
+    });
+    unseen
   }
 
   /// Whether any file, asset or device log cannot be safely read or applied.
@@ -633,6 +669,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Per-device progress and everything missing, incomplete or unreadable right now. Assets are checked by
   /// length only, never hashed, and with checks apart ([`Store::set_checks_apart`]) not in here.
   pub fn sync_status(&self) -> SyncStatus {
+    self.sync_report(true)
+  }
+
+  /// Omit the list of conflicts when only the indicator is visible.
+  pub fn sync_report(&self, details: bool) -> SyncStatus {
     let mut devices: BTreeMap<Uuid, DeviceStatus> = BTreeMap::new();
     let mut skipped: BTreeMap<Uuid, SeqSet> = BTreeMap::new();
     let this = self.device;
@@ -681,7 +722,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut devices: Vec<DeviceStatus> = devices.into_values().collect();
     devices.sort_by_key(|d| !d.this_device);
 
-    let (conflicts, merged_count, conflict_count) = self.conflicts.list();
+    let (conflicts, merged_count, conflict_count) = if details {
+      self.conflicts.list()
+    } else {
+      (Vec::new(), self.conflicts.merged_count(), self.conflicts.total())
+    };
     let lost_ids = self.conflicts.lost_ids();
     SyncStatus {
       devices,
@@ -841,7 +886,7 @@ mod tests {
       ],
       conflict_count: 250,
       merged_count: 249,
-      lost_ids: Vec::new(),
+      lost_ids: Default::default(),
       warnings: Vec::new(),
       writable: true,
     };
@@ -889,7 +934,7 @@ mod tests {
       conflicts: Vec::new(),
       conflict_count: 0,
       merged_count: 0,
-      lost_ids: Vec::new(),
+      lost_ids: Default::default(),
       warnings: Vec::new(),
       writable: true,
     }
@@ -1106,7 +1151,7 @@ mod tests {
 
     let mut status = clean_status();
     status.conflict_count = 1;
-    status.lost_ids = vec![id_a];
+    status.lost_ids = vec![id_a].into();
     let mut seen = SeenConflicts::default();
     assert!(status.has_unseen_lost(&seen));
     assert!(seen.join(&SeenConflicts::presented(&status)));
@@ -1124,7 +1169,7 @@ mod tests {
     });
     let older = SeenConflicts::presented(&current);
     current.conflicts[0].winner = key(1, 5);
-    current.lost_ids = vec![ConflictId::of_conflict(&current.conflicts[0])];
+    current.lost_ids = vec![ConflictId::of_conflict(&current.conflicts[0])].into();
     let mut newest = SeenConflicts::presented(&current);
     newest.join(&older);
     assert_eq!(newest.len(), 1);
@@ -1135,7 +1180,7 @@ mod tests {
     assert!(!status.has_unseen_lost(&seen));
 
     // Same count (1), different conflict identity: unseen again
-    status.lost_ids = vec![id_b];
+    status.lost_ids = vec![id_b].into();
     assert!(status.has_unseen_lost(&seen));
 
     // Seen {A, B}, then A withdrawn leaving {B}: stays seen
