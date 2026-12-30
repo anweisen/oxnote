@@ -4159,14 +4159,21 @@ fn settings_close_restores_viewer_focus_and_shortcuts() {
   assert_eq!(state(&mut c)["settings_open"], false, "touch pan closes settings");
   assert_eq!(state(&mut c)["focus"], "viewer", "touch pan restores viewer focus");
 
-  // 5. Clicking Sync button closes Settings (mutual exclusion) and keeps viewer focus
+  // 5. Clicking Sync button closes Settings (mutual exclusion), its card takes the keys and gives them to the viewer
   click_settings_button(&mut c);
   assert_eq!(state(&mut c)["settings_open"], true);
   let (sx, sy) = centre(&state(&mut c)["sync_button"]);
   c.ok(json!({"cmd": "click", "x": sx, "y": sy}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["settings_open"], false, "Sync closes Settings");
-  assert_eq!(state(&mut c)["focus"], "viewer", "Sync click keeps viewer focus");
+  assert_eq!(state(&mut c)["focus"], "card", "the card takes the keys");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(
+    state(&mut c)["focus"],
+    "viewer",
+    "the closed card gives the viewer the focus"
+  );
 
   // 6. Changing pressure while Hand is selected applies to Pencil strokes
   c.ok(json!({"cmd": "tool", "name": "hand"}));
@@ -6261,8 +6268,8 @@ fn a_lost_edit_shows_in_the_closed_sync_button() {
 
   let (app, mut c) = start_fixture(&dir, &ours);
   let title = state(&mut c)["title_bar"].as_str().unwrap().to_string();
-  assert!(title.contains("label: \"Sync: lost edits\""), "{title}");
-  assert!(title.contains("warns: true"), "{title}");
+  assert!(title.contains("state: LostEdits"), "{title}");
+  assert!(title.contains("tooltip: \"Sync: A change was replaced\""), "{title}");
   stop(app, c);
 }
 
@@ -6865,7 +6872,7 @@ fn a_header_that_does_not_fit_pauses_edits_and_is_no_failure() {
     (Some(&good[..good.len() / 2]), "oxnote.json"),
   ] {
     let (label, before) = (
-      |s: &Value| s["title_bar"].as_str().unwrap().contains("Sync !"),
+      |s: &Value| s["title_bar"].as_str().unwrap().contains("state: Paused"),
       state(&mut c),
     );
     assert!(!label(&before));

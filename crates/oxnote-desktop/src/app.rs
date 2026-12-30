@@ -3107,6 +3107,9 @@ impl Viewer {
     if self.touch_focus.is_focused(window) {
       return Some("touch");
     }
+    if self.card_focus.iter().any(|f| f.is_focused(window)) {
+      return Some("card");
+    }
     if self.tree_focus.is_focused(window) {
       return Some("tree");
     }
