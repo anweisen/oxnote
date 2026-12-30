@@ -8,4 +8,5 @@
 /spikes/*/build.log
 /web/pkg/
 /web/test/node_modules/
+/web/test/types/
 /.private-names

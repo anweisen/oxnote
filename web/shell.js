@@ -10,6 +10,7 @@ import {
   pathOf, writeOpen,
 } from "./tree.js";
 
+/** @returns {any} */
 const $ = (id) => document.getElementById(id);
 const { t, lang } = window.oxLang;
 const say = (text) => (typeof text === "function" ? text() : text);
@@ -136,7 +137,7 @@ async function remove(item, changed = false) {
   if (!facts) return;
   // the page itself is one of them
   const pages = item.kind === "page" ? facts.pages - 1 : facts.pages;
-  const sections = facts.sections - (item.kind === "section");
+  const sections = facts.sections - /** @type {any} */ (item.kind === "section");
   const { strokes } = facts;
   const goes = () => {
     const [a, b, c] = [
@@ -361,6 +362,9 @@ function menuFor(target, at) {
   const nb = app.notebook();
   const field = target.closest("input:is([type=text]), #text-input");
   const fullName = (item) => [pathOf(item), item.name].filter(Boolean).join(" / ");
+  /** @param {Function} label
+   * @param {Function} itemsOf
+   * @param {{onClose?: Function, name?: () => string}} [options] */
   const keep = (label, itemsOf, { onClose, name } = {}) => {
     const go = () => {
       const items = itemsOf();
@@ -573,7 +577,9 @@ export function shell(actions) {
   });
   for (const id of ["dock", "pen-row", "touch"]) resize.observe($(id));
   for (const [id, sign] of [["previous", -1], ["next", 1]]) {
+    /** @ts-expect-error The second column is always a number. */
     $(id).onclick = () => strip.scrollBy(horizontal() ? strip.clientWidth * sign : 0,
+      /** @ts-expect-error The same column for the vertical strip. */
       horizontal() ? 0 : strip.clientHeight * sign);
   }
 }

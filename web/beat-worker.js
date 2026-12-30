@@ -1,9 +1,11 @@
 // Has all animation frames where the page has only half of them, and shows the pictures the page draws.
 // Each message {id, type, ...} is answered with {id, value} or {id, error}; without one it does nothing.
+/** @type {ImageBitmapRenderingContext} */
 let shown = null;
 
 const frame = () => new Promise((done) => requestAnimationFrame(done));
 
+/** @type {Record<BeatMessage["type"], (data: BeatMessage) => Promise<number[] | void> | void>} */
 const answers = {
   // the times between animation frames
   async frames({ count }) {

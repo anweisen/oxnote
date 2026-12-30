@@ -9,6 +9,7 @@
 import init, { PdfRenderer } from "./pkg/oxnote_web.js";
 
 const wasm = new URL("./pkg/oxnote_web_bg.wasm", import.meta.url);
+/** @type {Promise<PdfRenderer>} */
 const ready = init({ module_or_path: fetch(wasm, { cache: "no-cache" }) }).then(
   () => new PdfRenderer(),
   (e) => {
@@ -22,6 +23,8 @@ const ready = init({ module_or_path: fetch(wasm, { cache: "no-cache" }) }).then(
 
 let trapped = false;
 
+/** @param {PdfRenderer} renderer
+ * @param {PdfRequest} data */
 function handle(renderer, data) {
   if (data.type === "open") {
     renderer.open(data.asset, data.bytes);
@@ -39,6 +42,7 @@ function handle(renderer, data) {
     return;
   }
   if (data.type !== "render") return;
+  /** @type {import("./pkg/oxnote_web.js").RenderedTile} */
   let tile;
   try {
     tile = renderer.render(data.asset, data.index, data.scale, data.x, data.y, data.w, data.h);

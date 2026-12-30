@@ -3,6 +3,7 @@
 import { dismissHint } from "./hints.js";
 import { closeMenu } from "./menu.js";
 
+/** @returns {any} */
 const $ = (id) => document.getElementById(id);
 const { t, live } = window.oxLang;
 
@@ -68,6 +69,10 @@ let decide = () => {};
 // asks before something that cannot be taken back; resolves to "yes", "other" or "" (Cancel, Escape, the backdrop), for
 // a button before any other input comes.
 // `other`: a third answer. All texts are functions that give them in the language shown. `withdrawn`: gets a function that takes the question back, which is Cancel too
+/** @param {Function} title
+ * @param {Function} text
+ * @param {Function} action
+ * @param {{cancel?: () => string, other?: string | (() => string), withdrawn?: Function}} [options] */
 export async function ask(title, text, action, { cancel = () => t.cancel, other = "", withdrawn } = {}) {
   let answer;
   const mine = { answered: new Promise((go) => (answer = go)), back: false, shown: false };
@@ -94,7 +99,7 @@ export async function ask(title, text, action, { cancel = () => t.cancel, other 
   showModal(dialog);
   mine.shown = true;
   no.focus();
-  await new Promise((go) => {
+  await new Promise(/** @param {(value?: unknown) => void} go */ (go) => {
     decide = go;
     // it comes in a task of its own, when the next question may be there already
     dialog.onclose = () => dialog.open || go();

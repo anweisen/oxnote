@@ -106,6 +106,7 @@ export function pageFrames(stop, frames = PROBE_FRAMES) {
 }
 
 // app: see main.js. `?beat=worker` and `?beat=direct` force a side, `?beattimes` shows what a switch took
+/** @param {PresenterApp} app */
 export function createPresenter(app) {
   const params = new URLSearchParams(location.search);
   const policy = params.get("beat") ?? "auto";
@@ -124,6 +125,7 @@ export function createPresenter(app) {
   let drawnAt = 0;
   let looksTimer = 0;
 
+  /** @returns {[number, number, number]} */
   const size = () => {
     const dpr = window.devicePixelRatio || 1;
     const r = app.stage.getBoundingClientRect();
@@ -137,6 +139,7 @@ export function createPresenter(app) {
   function load() {
     if (loading) return loading;
     // like index.html does for the scripts of the start
+    /** @type {RequestInit} */
     const fresh = { cache: "no-cache", signal: AbortSignal.timeout(LOAD_MS) };
     loading = fetch(new URL("beat-worker.js", import.meta.url), fresh)
       .then((r) => r.arrayBuffer())

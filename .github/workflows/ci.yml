@@ -243,6 +243,11 @@ jobs:
           cargo install wasm-bindgen-cli --version "$v" --locked
       # with the pseudo-language, which the language part of the browser test reads
       - run: PSEUDO=1 PROFILE=release sh scripts/build-web.sh
+      - name: types
+        working-directory: web/test
+        run: |
+          npm ci --ignore-scripts
+          npm run types
       # what a release ships: it compiles without the pseudo-language, and its texts have none
       - run: |
           cargo check --locked -p oxnote-web --target wasm32-unknown-unknown

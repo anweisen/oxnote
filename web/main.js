@@ -16,6 +16,7 @@ import { closeSettings, listShortcuts, openSettings, renderPressure, renderTouch
 import { newPage, newSubpage, panelOpened, preview, rowsChanged, shell, showEditable } from "./shell.js";
 import { currentItem, itemOf, markPage, newName, outline, reveal, settleName } from "./tree.js";
 
+/** @returns {any} */
 const $ = (id) => document.getElementById(id);
 let canvas = $("canvas");
 
@@ -34,6 +35,9 @@ const failure = (text) => Object.assign(new Error(), { say: text });
 
 // says what happened (`text`: see `say`) to screen readers. `kind`: "result" and "problem" are also shown as a notice (`shown`: in other
 // words; `about`, `again`, `action`: see `notice`), "busy" on the page until the next word, "quiet" not at all
+/** @param {unknown} text
+ * @param {string} [kind]
+ * @param {{shown?: unknown, about?: string, again?: boolean, action?: object}} [options] */
 function status(text, kind = "problem", { shown = text, about, again, action } = {}) {
   live($("status"), () => say(text));
   $("busy").hidden = kind !== "busy";
@@ -41,6 +45,7 @@ function status(text, kind = "problem", { shown = text, about, again, action } =
   if (kind === "result" || kind === "problem") notice(shown, { problem: kind === "problem", about, again, action });
 }
 
+/** @type {import("./pkg/oxnote_web.js").Viewer | null} */
 let viewer = null;
 // the index of the open page, -1 without one
 let selected = -1;
@@ -62,8 +67,11 @@ let header = null;
 // notebooks opened so far: a save in progress stops when this changes
 let opens = 0;
 // renders PDF tiles off this thread (null: inline in frame()); assets it has for the open notebook; tickets sent
+/** @type {Channel<PdfRequest, PdfReply>} */
 let worker = null;
+/** @type {Set<string>} */
 const workerAssets = new Set();
+/** @type {Map<number, string>} */
 const workerTickets = new Map();
 // PDFs whose rendering trapped the worker's wasm: their tiles fail from now on, they are never sent again
 const failedAssets = new Set();
@@ -77,6 +85,7 @@ let assetsFetched = 0;
 // reads run at most this many at once, the rest wait in assetQueue: the bytes of one image page never pile up in
 // the JS heap at once
 const MAX_ASSET_READS = 4;
+/** @type {string[]} */
 let assetQueue = [];
 let assetReads = 0;
 let assetReadsPeak = 0;
@@ -150,6 +159,7 @@ const pointersDown = contacts({
   },
   // what moved the view while a page opens is done once it is open
   moved: (c) => viewer.opening() || c.how?.view !== viewer.view_state(),
+  /** @param {Sample} at */
   go(c, at, e) {
     if (selected < 0 || !viewer.editable() || paused()) return null;
     viewer.stop_motion();
@@ -304,7 +314,7 @@ window.addEventListener("oxnote-device-lost", () => {
 // after a crash of the viewer every call fails, before a frame or a move could give the cursor back; after any other
 // error the next one hides it again
 for (const type of ["error", "unhandledrejection"]) {
-  window.addEventListener(type, (e) => {
+  window.addEventListener(type, /** @param {{error?: Error, reason?: Error} & Event} e */ (e) => {
     $("stage").style.cursor = shownCursor = toolCursor;
     const why = e.error ?? e.reason;
     // a call from within another one says that too, and does no harm
@@ -363,7 +373,8 @@ function draw(waited = 0) {
   clearTimeout(restTimer);
   const start = performance.now();
   try {
-    more = viewer.frame((presenter.far() ? null : document.timeline.currentTime) ?? start, waited);
+    more = viewer.frame(/** @type {number}
+     */ (presenter.far() ? null : document.timeline.currentTime) ?? start, waited);
     presenter.present();
   } catch (e) {
     // the page stops drawing: the cursor must not stay hidden
@@ -427,6 +438,7 @@ async function readAsset(path) {
 }
 
 // hands a PDF to the worker once per notebook; false while its bytes are not here
+/** @param {string} asset */
 function openInWorker(asset) {
   if (workerAssets.has(asset)) return true;
   const bytes = viewer.pdf_bytes(asset);
@@ -445,6 +457,7 @@ function sendLineRequests() {
   }
 }
 
+/** @param {ReceivedPdf} result */
 function linesDone({ lines, asset, index, error }) {
   if (error === "not open") { // i18n-ok: worker protocol
     workerAssets.delete(asset);
@@ -456,6 +469,7 @@ function linesDone({ lines, asset, index, error }) {
 // keeps the worker busy with the most urgent tiles the last frame was missing, with each PDF once per notebook
 function sendTiles() {
   for (;;) {
+    /** @type {TileRequest[]} */
     const jobs = requests(viewer.take_tile_requests());
     if (jobs.length === 0) return;
     for (const job of jobs) {
@@ -475,6 +489,7 @@ function sendTiles() {
   }
 }
 
+/** @param {MessageEvent<ReceivedPdf>} event */
 function tileDone({ data }) {
   if (data.fatal) return workerTrapped(data.asset);
   if (data.lines !== undefined) return linesDone(data);
@@ -1412,6 +1427,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     } else listed.push({ path, file, handle, error });
   }
   // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
+  /** @param {{path?: string, file?: File, handle?: FileSystemFileHandle, error?: string}} [entry] */
   const read = async ({ path, file, handle, error } = {}) => {
     try {
       if (error) throw new Error(error);
@@ -1730,6 +1746,8 @@ function read(e, to, at = 0) {
   to[at + 5] = e.timeStamp;
   return to;
 }
+/** @typedef {[number, number, number, number, number, number]} Sample */
+/** @returns {Sample} */
 const sample = (e) => read(e, new Array(SAMPLE));
 // for what is looked at once and not kept
 const here = new Array(SAMPLE);
@@ -1737,6 +1755,7 @@ const here = new Array(SAMPLE);
 // the memory of the module, and in it the place where the viewer reads the samples of a move
 let memory = null;
 let sampled = null;
+/** @type {Viewer | null} */
 let sampledOf = null;
 function samplePlace() {
   // memory that has grown is another one
@@ -2167,6 +2186,7 @@ const openAgain = () =>
     : null;
 
 // saves run one after the other
+/** @type {Promise<void | (() => string)>} */
 let saving = Promise.resolve();
 // the one that runs, with the lock it writes under: {notebook, lock, wrote}
 let running = null;
@@ -2737,7 +2757,7 @@ function input() {
   // a touchpad pinch is a wheel event with ctrlKey set and no Ctrl key held
   let ctrlHeld = false;
   for (const type of ["keydown", "keyup"]) {
-    window.addEventListener(type, (e) => (ctrlHeld = e.ctrlKey), true);
+    window.addEventListener(type, /** @param {KeyboardEvent} e */ (e) => (ctrlHeld = e.ctrlKey), true);
   }
   window.addEventListener("blur", () => (ctrlHeld = false));
   // Shift and Ctrl change what the wheel does; any other key stops a glide or fling
@@ -2759,7 +2779,8 @@ function input() {
   );
   // a file dropped beside the page, or on a dialog, would take the browser away from here
   for (const type of ["dragover", "drop"]) {
-    window.addEventListener(type, (e) => e.dataTransfer?.types.includes("Files") && e.preventDefault());
+    window.addEventListener(type, /** @param {DragEvent} e
+     */ (e) => e.dataTransfer?.types.includes("Files") && e.preventDefault());
   }
   stage.addEventListener("dragover", (e) => e.preventDefault());
   stage.addEventListener("drop", async (e) => {
@@ -2832,7 +2853,7 @@ function input() {
       openSyncCard({ keyboard: e.detail === 0 });
     }
   };
-  window.addEventListener("keydown", (e) => {
+  window.addEventListener("keydown", /** @param {KeyboardEvent & {target: HTMLElement}} e */ (e) => {
     if (e.defaultPrevented || e.isComposing) return;
     const everywhere = actionOf(e, "");
     if (everywhere === "Save") {

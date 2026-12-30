@@ -3,6 +3,10 @@
   "private": true,
   "description": "Browser smoke test of the web viewer (test tooling, not shipped)",
   "devDependencies": {
-    "playwright": "1.65.0"
+    "playwright": "1.65.0",
+    "typescript": "7.1.2"
+  },
+  "scripts": {
+    "types": "node types.js"
   }
 }

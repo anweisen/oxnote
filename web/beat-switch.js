@@ -55,6 +55,7 @@ function fenceOf(gl, limit) {
 }
 
 // `ms`, less if the user does something
+/** @returns {Promise<void>} */
 function pause(ms) {
   return new Promise((done) => {
     const over = new AbortController();
@@ -70,7 +71,9 @@ function pause(ms) {
 }
 
 // `stopped`: called once with the reason when it can no longer be used
+/** @returns {BeatClient} */
 function startWorker(stopped) {
+  /** @type {Channel<BeatMessage, BeatReply>} */
   const worker = new Worker(new URL("./beat-worker.js", import.meta.url), { type: "module" });
   const open = new Map();
   let last = 0;
@@ -103,6 +106,10 @@ function startWorker(stopped) {
   return {
     stop: () => stop(new Error("stopped")),
     waiting: () => open.size,
+    /** @param {BeatMessage["type"]} type
+     * @param {Omit<BeatMessage, "type" | "id">} [data]
+     * @param {Transferable[]} [transfer]
+     * @returns {Promise<number[] | undefined>} */
     ask(type, data = {}, transfer = []) {
       const id = ++last;
       return new Promise((resolve, reject) => {
@@ -171,9 +178,15 @@ function timesOverlay() {
   };
 }
 
+/** @typedef {{element: HTMLCanvasElement, drawn: any, worker: ReturnType<typeof startWorker>, dead: boolean}} Side */
+/** @typedef {{to: string, next: Side, watch: ReturnType<typeof stopwatch>, from: number, stop: unknown,
+ * laid?: boolean, shows?: boolean, halt?: (why: unknown) => void, over?: Promise<boolean>}} SwitchRun */
+
+/** @param {PresenterApp} app */
 export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame }) {
   // {element, drawn, worker, dead} of the canvas on the page: `drawn` is what the viewer draws into, the element itself
   // without a worker. `dead`: nothing drawn into it shows any more (`rescue`)
+  /** @type {Side} */
   let here = { element: app.canvas(), drawn: app.canvas(), worker: null, dead: false };
   // the switch that runs: {to, next, watch, from, stop, halt, over}
   let run = null;
@@ -310,6 +323,7 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
       return Promise.resolve(false);
     }
     const next = { element: document.createElement("canvas"), drawn: null, worker: known, dead: false };
+    /** @type {SwitchRun} */
     const me = (run = { to, next, watch: stopwatch(name(), to, since), from: performance.now(), stop: null });
     const halted = new Promise((_, stop) => (me.halt = (why) => stop((me.stop ??= why))));
     last = me.watch;
@@ -355,6 +369,7 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
     return here === next && !next.dead;
   }
 
+  /** @param {SwitchRun} me */
   async function prepare(me) {
     const { next, watch } = me;
     const viewer = app.viewer();

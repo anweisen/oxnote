@@ -87,7 +87,7 @@ export function contacts(page) {
   function put(c, state) {
     const [had, was] = [c.state, size];
     if (had === state) return;
-    size += (state && state !== SILENT) - (had && had !== SILENT);
+    size += /** @type {any} */ (state && state !== SILENT) - /** @type {any} */ (had && had !== SILENT);
     c.state = state;
     if (state) all.set(c.id, c);
     else if (all.get(c.id) === c) all.delete(c.id);

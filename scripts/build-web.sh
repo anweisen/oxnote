@@ -12,7 +12,15 @@ cargo build --locked -p oxnote-web --target wasm32-unknown-unknown --profile "$p
 dir=$profile
 [ "$profile" = dev ] && dir=debug
 wasm=${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/$dir/oxnote_web.wasm
-wasm-bindgen --target web --no-typescript --out-dir web/pkg "$wasm"
+wasm-bindgen --target web --out-dir web/pkg "$wasm"
+mkdir -p web/test/types
+mv web/pkg/*.d.ts web/test/types/
+# The declaration moved out of the bundle. Drop wasm-bindgen's link to it and the following blank line.
+js=web/pkg/oxnote_web.js
+if [ "$(head -n 1 "$js")" = '/* @ts-self-types="./oxnote_web.d.ts" */' ]; then
+  tail -n +3 "$js" > "$js.tmp"
+  mv "$js.tmp" "$js"
+fi
 cargo run --locked -q -p xtask -- web-texts web/pkg/texts.js ${pseudo:+--pseudo}
 (cd tools/icons/generated && cp favicon-light.svg favicon-dark.svg favicon-32.png apple-touch-icon.png ../../../web/pkg/)
 cp crates/oxnote-canvas/fonts/NotoSans-Regular.ttf crates/oxnote-canvas/fonts/OFL.txt web/pkg/

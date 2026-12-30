@@ -3,6 +3,7 @@
 import { maskOf } from "./icons.js";
 import { actionOf, focusedByKey, keyFocused } from "./keys.js";
 
+/** @returns {any} */
 const $ = (id) => document.getElementById(id);
 const { t } = window.oxLang;
 const say = (text) => (typeof text === "function" ? text() : text);
@@ -172,6 +173,10 @@ function writeNotebook() {
 // the branch of page `open` is expanded and what was expanded in this `id` before, and the notebook has this `name`.
 // `gone(id)`: whether a row that is
 // missing was deleted, and is not only away
+/** @param {{id: string, kind: string, depth: number, label: string,
+ *   page: number, color: string, away?: boolean}[]} rows
+ * @param {Function} select
+ * @param {{refresh?: boolean, open?: number, id?: string, name?: string, gone?: (id: string) => boolean}} [options] */
 export function outline(rows, select,
   { refresh = false, open = null, id = null, name = "", gone = () => false } = {}) {
   choose = select;
@@ -201,6 +206,9 @@ export function outline(rows, select,
   const focused = tree.contains(document.activeElement);
   const top = scrolled();
   const known = new Map(refresh ? items.map((item) => [item.id, item]) : []);
+  /** @typedef {{depth: number, size?: number, kind?: string, under?: number, parent?: Branch, pages?: number,
+   * shown?: boolean}} Branch */
+  /** @type {Branch[]} */
   const branch = [{ depth: -1, size: 0, shown: true }];
   pages = [];
   items = rows.map(({ id, kind, depth, label, page, color, away }) => {

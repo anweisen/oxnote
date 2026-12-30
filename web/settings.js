@@ -4,6 +4,7 @@ import { icon } from "./icons.js";
 import { actionOf, caps, shortcutGroups } from "./keys.js";
 import { modal, showModal } from "./modal.js";
 
+/** @returns {any} */
 const $ = (id) => document.getElementById(id);
 const { t, live, lang, choice, languages, english, apply } = window.oxLang;
 const dialog = $("settings");

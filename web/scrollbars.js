@@ -9,6 +9,7 @@ const HIT = 14;
 
 // `app`: {version, extent, opening, rect, scrollTo}; `version`: another number whenever `extent` is another one
 export function scrollBars(app) {
+  /** @type {any} */
   const over = document.getElementById("over");
   const bars = {
     down: { el: over.querySelector(".down"), at: "y", size: "h", move: "translateY" },

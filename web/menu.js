@@ -30,6 +30,10 @@ export const menuAnchor = () => (menu ? anchorEl : null);
 
 // items: {label, icon, glyph, more, key, run, off, why, reason, danger, on} (`on`: chosen or not, for choices), "-",
 // or {icons: [...]}; (x, y) in the window, or `anchor` element to open beside it; `say`: {glyph, name, lines}.
+/** @param {any[]} items
+ * @param {{x?: number, y?: number, anchor?: Element, label?: string, name?: string,
+ *   say?: {glyph?: Parameters<typeof morph>[1], name?: string, lines: string[]},
+ *   keyboard?: boolean, onClose?: Function, renew?: Function}} options */
 export function openMenu(items, { x, y, anchor = null, label, name, say = null, keyboard = false, onClose, renew: nextRenew }) {
   // two lines never meet, nor does one start or end the menu
   const kept = items.filter(Boolean)

@@ -42,6 +42,7 @@
   const say = (el) => (el.textContent = typeof el.say === "function" ? el.say() : el.say); // i18n-ok: type name
 
   // every element of `root` that names a text gets it
+  /** @param {any} [root] */
   function apply(root = document) {
     // no texts: the page says that they did not load
     if (!window.oxText) return;
