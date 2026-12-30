@@ -142,6 +142,8 @@ the button, and its width never changes, so the canvas below never moves.
 - An animation runs once per change and ends; nothing repaints while the state stays, and none starts during a stroke.
   Frame rate and input delay before and after.
 
+The icon also tells when a change is kept only in this browser or cannot reach its folder yet (M24-3).
+
 Web, Windows, Linux and macOS together; the iPad shell (M7) takes the same states.
 
 ### M20-13 The switch for what a finger does shows it as a picture

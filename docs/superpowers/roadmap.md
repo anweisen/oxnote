@@ -59,6 +59,7 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M21 | Languages | in progress (desktop and web in German and English) | [m21](milestones/m21-languages.md) | [spec](specs/2026-12-29-m21-languages-design.md) | in the spec |
 | M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
 | M23 | First release | open (after the design is final) | [m23](milestones/m23-first-release.md) | none | none |
+| M24 | Always saved | open (before the design is final) | [m24](milestones/m24-always-saved.md) | none | none |
 
 Suggested order (2026-12-22): M19 first (user reports), then M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
 M16, M18 (after M10-6 and M16-2), M12, M13; M7 when a Mac is available.
