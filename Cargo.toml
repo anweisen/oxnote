@@ -10,11 +10,6 @@ rust-version = "1.95"
 publish = false
 license = "MIT OR Apache-2.0"
 
-[patch.crates-io]
-# RUSTSEC-2026-0724 backport until the Linux desktop dependency graph can use zbus >= 6.9.0.
-# Remove the pinned-source audit exception in xtask/src/pins.rs when dropping this patch.
-zbus = { git = "https://github.com/anweisen/zbus", rev = "87275be0c91cdc1ed0e2082fb90287d5cd13a4da" }
-
 [workspace.lints.rust]
 unsafe_code = "deny"
 
