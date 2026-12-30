@@ -2676,6 +2676,7 @@ fn wet_of(finished: &Finished, style: InkStyle) -> WetStroke {
       ..style
     },
     committed: points.len(),
+    curve: shown.fit_to_curve,
     points,
   }
 }

@@ -126,6 +126,7 @@ impl InkGesture {
     Some(WetStroke {
       style,
       committed: points.len(),
+      curve: false,
       points,
     })
   }

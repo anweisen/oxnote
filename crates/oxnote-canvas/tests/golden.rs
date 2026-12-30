@@ -8941,6 +8941,84 @@ fn flat_marks_beside_curves_match_on_texture_and_buffer() {
   assert!(reference != draw(&device, &queue, true, false));
 }
 
+/// Ink of a fast finger while it writes: curves, the same as if drawn at once whatever changed since the last sample
+/// (also predicted ones taken back, another stroke, a snapped shape), with storage buffers and textures, and the same as
+/// the stored stroke after the lift.
+#[test]
+fn wet_curves_grow_and_stay_at_the_lift() {
+  let Some(gpu) = gpu() else { return };
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let textures = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  }))
+  .unwrap();
+  let mut finger = oxnote_ink::StrokeBuilder::new(oxnote_ink::InkStyle::pen(), oxnote_ink::PointerKind::Pen);
+  let samples = (0..60).map(|i| {
+    let t = i as f32 * 0.45;
+    oxnote_ink::Sample::new(14.0 + t * 3.2 + 9.0 * t.cos(), 30.0 + 20.0 * t.sin(), i * 16)
+  });
+  finger.push(&samples.collect::<Vec<_>>());
+  let (points, stored) = (finger.wet().points.clone(), finger.finish(StrokeId::new()).unwrap());
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+  let v = view((480, 260), 3.0, Point::ZERO);
+  let empty = page(vec![]);
+  for color in [Color::BLACK, Color::rgba(0, 0, 0, 128)] {
+    let wet = |n: usize, curved: bool| Stroke {
+      fit_to_curve: curved,
+      ..stroke(InkTool::Pen, color, 1.0, points[..n].to_vec())
+    };
+    for (d, q) in [(&gpu.device, &gpu.queue), (&textures.0, &textures.1)] {
+      let canvas = |p: &Page| {
+        let options = CanvasOptions {
+          system_fonts: false,
+          force_curves: true,
+          ..Default::default()
+        };
+        let mut c = Canvas::with_options(d, q, FORMAT, options);
+        c.set_page(d, q, p, &nb, &store);
+        c
+      };
+      let mut live = canvas(&empty);
+      let mut last = Vec::new();
+      for (n, curved) in [
+        (1, true),
+        (2, true),
+        (3, true),
+        (20, true),
+        (21, true),
+        (18, true),
+        (30, false),
+        (60, true),
+      ] {
+        live.set_wet(d, q, &[wet(n, curved)]);
+        last = render_to_rgba(d, q, &mut live, &v);
+        let mut fresh = canvas(&empty);
+        fresh.set_wet(d, q, &[wet(n, curved)]);
+        assert!(last == render_to_rgba(d, q, &mut fresh, &v), "{n} points");
+      }
+      let dry = Stroke {
+        color,
+        width: 1.0,
+        ..stored.clone()
+      };
+      let ink = InkContent { strokes: vec![dry] };
+      let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+      let dry = render_to_rgba(d, q, &mut canvas(&p), &v);
+      // 0.1 pt are 0.4 pixels here
+      let off = last.iter().zip(&dry).filter(|(a, b)| a.abs_diff(**b) > 110).count();
+      assert!(off == 0, "{off} channels jump at the lift");
+      live.set_wet(d, q, &[wet(60, false)]);
+      let lines = render_to_rgba(d, q, &mut live, &v);
+      let off = lines.iter().zip(&dry).filter(|(a, b)| a.abs_diff(**b) > 110).count();
+      assert!(off > 500, "as lines only {off} channels differ");
+    }
+  }
+}
+
 /// A device whose fragment shaders cannot read storage buffers, as WebGL2 has none.
 fn without_storage(gpu: &Gpu) -> (wgpu::Device, wgpu::Queue) {
   let mut limits = gpu.adapter.limits();
@@ -9020,10 +9098,12 @@ fn curves_without_visible_bends_look_the_same() {
   ];
   for (d, q) in [(&gpu.device, &gpu.queue), (&textures.0, &textures.1)] {
     for (color, width, pressure) in strokes {
-      let s = Stroke {
+      let mut s = Stroke {
         fit_to_curve: true,
         ..stroke(InkTool::Pen, color, width, points(pressure))
       };
+      // Compare all five paths at the positions the wet curve actually displays.
+      s.canonicalize();
       let mut off = 0.0f32;
       s.pieces(|p| off = off.max(0.5 * p.bend[0].hypot(p.bend[1])));
       let [ways @ .., full] = &mut five_ways(d, q, &s, 42.0);

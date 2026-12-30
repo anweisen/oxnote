@@ -86,7 +86,8 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 - (2026-12-21) M15-6 stores the diameter of each point relative to stroke width. Sources resolve `width_factor` once. Rendering, export, bounds and hits use `point_factor`. Keep the legacy response frozen for unresolved points, even when changing pen presets. Snapshot format 5 rebuilds older caches.
 
 - (2026-12-25) Strokes written here are curves (M18-8): `fit` stores the points for the spline through them, not for lines
-  between them, and `oxnote_core::curve` is the only definition of a stroke's shape (canvas, bounds, hits, eraser, SVG).
+  between them, and `oxnote_core::curve` is the only definition of a stroke's shape (canvas, bounds, hits, eraser,
+  SVG); wet ink is that curve through all samples.
   A bent piece is one instance, evaluated in the shader; do not cut curves into lines on the CPU (2.5 times the
   instances for the same look at 400 %). Changing the shape or its constants there moves all stored ink.
 - (2026-12-22) Breaking changes are allowed, the storage format included, until real oxnote notebooks exist (user): prefer the simple current format over readers for old ones. Test notebooks are imported again. A break still bumps the format number, so old files are refused with a clear message instead of being misread.

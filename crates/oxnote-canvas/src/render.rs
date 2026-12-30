@@ -178,6 +178,10 @@ pub struct Renderer {
   dirty: Option<Rect>,
   /// The wet highlighter ink as uploaded.
   wet_highlighter: Vec<Shape>,
+  /// Previous instances for mixed overlays. A single wet curve keeps its own prefix.
+  wet_ink: Vec<Shape>,
+  /// The largest [`Shape::off_chord`] of it up to each instance.
+  wet_off_chord: Vec<f32>,
   /// Bounds of the highlighter ink added since the upload, and of all that this wet ink covered so far.
   delta_bounds: Option<Rect>,
   wet_bounds: Option<Rect>,
@@ -790,8 +794,20 @@ struct Strokes {
 impl Strokes {
   fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &mut [Shape]) {
     owners::link_strokes(ink);
-    self.len = ink.len() as u32;
     self.off_chord = shape::off_chord(ink);
+    self.write_from(device, queue, owners, ink, 0);
+  }
+
+  /// `ink`, linked, whose first `same` instances are there already.
+  fn write_from(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    owners: Option<&Owners>,
+    ink: &[Shape],
+    mut same: usize,
+  ) {
+    self.len = ink.len() as u32;
     if ink.is_empty() {
       return;
     }
@@ -800,8 +816,15 @@ impl Strokes {
       let room = Instances::new(device, owners, (bytes / SHAPE_BYTES) as u32);
       self.windows = owners.and_then(|o| o.windows(device, &room));
       self.room = Some(room);
+      same = 0;
     }
-    self.room.as_ref().expect("room").write(queue, 0, ink);
+    if same < ink.len() {
+      self
+        .room
+        .as_ref()
+        .expect("room")
+        .write(queue, same as u32, &ink[same..]);
+    }
   }
 
   fn bytes(&self) -> u64 {
@@ -2106,6 +2129,8 @@ impl RendererBuilder {
       scrolling: false,
       dirty: None,
       wet_highlighter: Vec::new(),
+      wet_ink: Vec::new(),
+      wet_off_chord: Vec::new(),
       delta_bounds: None,
       wet_bounds: None,
       lifted_bounds: None,
@@ -2916,8 +2941,36 @@ impl Renderer {
     }
   }
 
-  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
-    self.overlay.wet.write(device, queue, self.owners.as_ref(), ink);
+  /// Leaves other instances in `ink`: its room is used again.
+  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut Vec<Shape>, highlighter: &[Shape]) {
+    owners::link_strokes(ink);
+    let same = self.wet_ink.iter().zip(&*ink).take_while(|(a, b)| a == b).count();
+    self.upload_wet(device, queue, ink, same, highlighter);
+    std::mem::swap(&mut self.wet_ink, ink);
+  }
+
+  pub fn set_wet_curve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, (ink, same): (&[Shape], usize)) {
+    self.wet_ink.clear();
+    self.upload_wet(device, queue, ink, same, &[]);
+  }
+
+  fn upload_wet(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ink: &[Shape],
+    same: usize,
+    highlighter: &[Shape],
+  ) {
+    let owners = self.owners.as_ref();
+    self.wet_off_chord.truncate(same);
+    let mut far = self.wet_off_chord.last().copied().unwrap_or(0.0);
+    self.wet_off_chord.extend(ink[same..].iter().map(|s| {
+      far = far.max(s.off_chord());
+      far
+    }));
+    self.overlay.wet.off_chord = far;
+    self.overlay.wet.write_from(device, queue, owners, ink, same);
     self.overlay.wet_highlighter.write(device, queue, highlighter);
     let old = &mut self.wet_highlighter;
     let same = old.iter().zip(highlighter).take_while(|(a, b)| a == b).count();
@@ -4211,6 +4264,26 @@ mod tests {
       "OXNOTE_REQUIRE_GPU=1 but no llvmpipe adapter"
     );
     pollster::block_on(adapter?.request_device(&wgpu::DeviceDescriptor::default())).ok()
+  }
+
+  #[test]
+  fn growing_ink_does_not_copy_the_whole_stroke_for_ranking() {
+    let Some((d, q)) = gpu() else { return };
+    let mut canvas = Canvas::new(&d, &q, wgpu::TextureFormat::Rgba8Unorm);
+    let mut s = Stroke {
+      id: Default::default(),
+      tool: InkTool::Pen,
+      color: oxnote_core::Color::BLACK,
+      width: 1.,
+      fit_to_curve: true,
+      flat_ends: false,
+      points: (0..500).map(|i| InkPoint::new(i as f32, 0.)).collect(),
+    };
+    canvas.set_wet(&d, &q, std::slice::from_ref(&s));
+    s.points.push(InkPoint::new(500., 1.));
+    canvas.set_wet(&d, &q, &[s]);
+    assert!(canvas.renderer.wet_ink.is_empty());
+    assert!(canvas.renderer.overlay.wet.len >= 500);
   }
 
   #[test]

@@ -576,6 +576,7 @@ impl App {
         tool: w.style.tool,
         color: w.style.color,
         width: w.style.width,
+        fit_to_curve: w.curve,
         points: w.points.as_slice().into(),
         ..guide(Vec::new())
       });

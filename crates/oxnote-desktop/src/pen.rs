@@ -553,7 +553,7 @@ impl PenInput {
               tool: style.tool,
               color: style.color,
               width: style.width,
-              fit_to_curve: false,
+              fit_to_curve: true,
               flat_ends: false,
               points: vec![point(s, style.response)].into(),
             },

@@ -32,7 +32,7 @@ path.
 #### Implemented (2026-12-04)
 
 - `StrokeBuilder::new(style, pointer_kind)`, `push(&[Sample])` per input event (coalesced samples in order, predicted
-  ones last; predictions of the previous event are dropped), `wet() -> &WetStroke { style, points, committed }`
+  ones last; predictions of the previous event are dropped), `wet() -> &WetStroke { style, points, committed, curve }`
   (`points[..committed]` will be stored, the rest are predictions), `finish(id) -> Option<Stroke>`. Consecutive
   duplicate samples are skipped, non-finite values become 0 or `None`, coordinates are clamped to the grid range.
 - Lag bound: every smoothed point lies at most as far from its raw sample as that sample is from the previous one,
@@ -200,8 +200,9 @@ reports.
   `WetStroke` points into a core `Stroke`), drawn above everything and replaced on every call; only these instances are
   written (one growable buffer, doubled on growth), the uploaded page is untouched. Highlighter wet strokes go into
   the highlighter layer like dry ones. Since M18-8 (2026-12-29) wet ink is the curve through its samples (`WetCurve` in
-  `wet.rs`): it ends at the last sample as the lines did, a new sample bends the two spans before it, and only those are
-  worked out and sent again, however long the stroke is.
+  `wet.rs`). Wet knots use the same 1/256 pt grid as stored knots. The canvas compares positions and factors to
+  find the unchanged prefix. A single growing pen stroke keeps its instances and neighbour links. Only the tail
+  and up to eight earlier links need updating unless the GPU buffer grows. Mixed overlays use the general path.
 - Incremental dry updates (done 2026-12-04), fed from `PageDelta`:
   - `remove_strokes(device, queue, &[(BlockId, StrokeId)])` overwrites the stroke's instances in the page buffer with
     empty ones (the scene records each stroke's instance range per top-level ink block).

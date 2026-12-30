@@ -3367,7 +3367,7 @@ fn overlay(editor: &mut Editor<PageStorage>) -> Vec<Stroke> {
       tool: w.style.tool,
       color: w.style.color,
       width: w.style.width,
-      fit_to_curve: false,
+      fit_to_curve: w.curve,
       flat_ends: false,
       points: w.points.as_slice().into(),
     });

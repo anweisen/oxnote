@@ -339,6 +339,61 @@ fn a_page_of_letters_is_no_more_to_draw_than_before() {
   assert!(drawn <= BEFORE, "{drawn} pieces");
 }
 
+/// Curves as a finger draws them, 16 ms between samples, the slowest and the fastest: raw samples have visible corners.
+fn fast_strokes() -> Vec<(String, Vec<Sample>)> {
+  let mut out = Vec::new();
+  for step in [2.0f32, 6.0, 12.0, 20.0, 35.0] {
+    for (name, at) in [
+      (
+        "circle",
+        (|w, s| (60.0 + 40.0 * (w / 40.0f32).cos(), 60.0 + s * (w / 40.0f32).sin())) as fn(f32, f32) -> (f32, f32),
+      ),
+      ("wave", |w, s| (w * 0.8, 100.0 + s * (w / 30.0).sin())),
+      ("loops", |w, s| {
+        (w * 0.2 + 25.0 * (w / 30.0).cos(), 100.0 + s * 0.6 * (w / 30.0).sin())
+      }),
+      ("corner", |w, s| (w * 0.7, 100.0 + (w * 0.7 - 80.0).abs() * s / 40.0)),
+      ("line", |w, _| (w, 20.0 + w * 0.3)),
+    ] {
+      let n = ((240.0 / step) as u32).max(5);
+      let samples = (0..=n).map(|i| {
+        let (x, y) = at(i as f32 * step, 40.0);
+        // touch screens report thirds of a point
+        Sample::new((x * 4.0).round() / 4.0, (y * 4.0).round() / 4.0, 16 * i)
+      });
+      out.push((format!("{name}, {step} pt apart"), samples.collect()));
+    }
+  }
+  out
+}
+
+/// The curve of a fast stroke is the same before and after the lift, with no more points than samples.
+#[test]
+fn fast_strokes_do_not_change_when_the_finger_lifts() {
+  for kind in [PointerKind::Touch, PointerKind::Pen] {
+    for (name, samples) in fast_strokes() {
+      let mut finger = StrokeBuilder::new(InkStyle::pen(), kind);
+      samples.iter().for_each(|s| finger.push(&[*s]));
+      assert!(finger.wet().curve);
+      let mut wet = finger.wet().points.clone();
+      let stroke = finger.finish(StrokeId::new()).unwrap();
+      // smoothing lets the end trail behind the finger until it lifts
+      let end = samples.last().unwrap();
+      let last = wet.last_mut().unwrap();
+      (last.x, last.y) = (end.x, end.y);
+      let (before, after) = (shown(&wet), pieces(&stroke));
+      let off = [farthest(&before, &after), farthest(&after, &before)];
+      println!(
+        "{kind:?} {name}: {} of {} points, {off:.3?} pt",
+        stroke.points.len(),
+        samples.len()
+      );
+      assert!(off[0].max(off[1]) <= 0.1 + 0.01, "{kind:?} {name}: {off:?}");
+      assert!(stroke.points.len() <= samples.len());
+    }
+  }
+}
+
 /// A half circle in a quarter of a second: the samples have corners of 11 degrees, the ink has none, wet or dry.
 #[test]
 fn a_fast_finger_draws_round() {

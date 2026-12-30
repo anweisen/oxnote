@@ -59,6 +59,8 @@ pub struct WetStroke {
   pub points: Vec<InkPoint>,
   /// `points[..committed]` will be stored, the rest are predictions.
   pub committed: usize,
+  /// Drawn as the curve through the points ([`oxnote_core::curve`]), not as lines between them.
+  pub curve: bool,
 }
 
 /// Collects the samples of one pen contact.
@@ -83,6 +85,7 @@ impl StrokeBuilder {
         style,
         points: Vec::new(),
         committed: 0,
+        curve: true,
       },
       t0: None,
       last_raw: None,

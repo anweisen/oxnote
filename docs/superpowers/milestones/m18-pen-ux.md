@@ -374,7 +374,7 @@ one instance. No format number changed: `fit_to_curve` and the points are what t
 flag now, and strokes stored before stay lines. Flat ends win over the flag: such a stroke is never bent. Design:
 `specs/2026-12-04-m4-editor-design.md` (stored points, shape of a stroke).
 
-| | before | now |
+| M18-8 measurements before the final corner and lift fixes | before | now |
 |---|---:|---:|
 | 3,897 real strokes: points / instances | 69,096 / 65,199 | 56,527 / 58,259 |
 | 3,200 synthetic letters: instances | 48,362 | 47,921 |
@@ -430,6 +430,32 @@ The GPU draw rows compare builds that take turns every few milliseconds; the old
   before widening them to a pixel. Both paths use the same polyline builder and hits share the core chord bound.
 - Fast finger strokes, 16 ms between samples: the raw samples themselves turn by 11 degrees (median, half circle of
   80 pt in 0.25 s), thinning drops none of them. The stored stroke has no corners.
+
+Wet ink as a curve (2026-12-29, revised 2026-12-30): those strokes were still angular until the lift, so wet ink is now
+drawn as the same curve through its samples (`oxnote-canvas/src/wet.rs`, `WetStroke::curve`).
+
+- It ends at the last sample, as the lines did: nothing waits for the next one. A new sample bends the two spans before
+  it, which settles the last bit of the ink by a fraction of the spacing.
+- Wet and stored ink use the same 1/256 pt grid. A single pen stroke keeps its linked instances. New samples
+  change only the tail and up to eight earlier neighbour links. The input positions and factors are still compared
+  to find the start of the change, including predictions taken back.
+- On 15,000 synthetic strokes with repeated positions, unequal steps and equal times, the largest sample distance
+  was 0.100 pt. Checking both directions at 16 intervals per piece gave 0.140 pt between wet and stored curves.
+  The fixed-seed test checks 500 of these at eight intervals per piece with a 0.2 pt limit. This measures the fit
+  alone, excluding predictions and the last filtered point catching up. Pressure dips at a pause may disappear.
+- At two adjacent turns of at least 90 degrees the spline can pull up to 0.45 pt away from their common chord,
+  leaving 0.05 pt for the quadratic approximation. A U with 8 pt sides used to bulge 0.844 pt. Turns up to 60 degrees
+  keep their velocity, with a gradual change in between.
+- Recheck against d1980b90 on the Intel GPU, interleaved with a second copy of the old build. For 3,200 letters
+  at 100 / 200 / 800 %, the paired draw ratios were 0.875 / 0.939 / 0.986 on Vulkan and 0.838 / 0.945 / 0.980
+  on OpenGL (36 rounds). Cold / warm start went from 99.4 / 8.6 to 71.9 / 6.1 ms on Vulkan and from
+  158.3 / 19.1 to 126.0 / 16.5 ms on OpenGL (9 rounds).
+- Whole lift for 400 synthetic letters in 121 rounds, mean / p99 of per-letter medians in us. Main 7.17 / 9.34,
+  control 7.20 / 9.37, here 6.49 / 9.21. Across four runs of 45 to 301 rounds the p99 difference ranged from
+  -0.13 to +0.08 us. The mean improved in every run.
+- Sample to finished frame on that page, paired median change in us at samples 5-10 / 11-20 / 21-40.
+  Vulkan (45 rounds) -5.28 / -3.69 / -1.06, control -7.60 / -1.79 / -4.98. OpenGL (120 rounds)
+  -1.88 / -0.21 / -1.08, control -1.07 / -3.83 / -4.19. These differences are small beside run-to-run variation.
 - Platforms: shared Rust core, fitter, curve, hit tests, SVG export and shaders cover Windows desktop (DX12 child HWND,
   threaded late pipelines; real-pen check open), Linux and macOS desktop (GPUI readback, Vulkan/Metal/software; done),
   and web (WebGPU storage buffer and WebGL2 data texture, bit-exact, `finish_late` in idle callback; real-finger check

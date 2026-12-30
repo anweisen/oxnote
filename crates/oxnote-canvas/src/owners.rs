@@ -28,14 +28,17 @@ pub fn link_strokes(shapes: &mut [Shape]) {
     while end < shapes.len() && shapes[end].continues() {
       end += 1;
     }
-    for (i, s) in shapes[start..end].iter_mut().enumerate() {
-      let (back, ahead) = (
-        (i as u32).min(NEIGHBOURS),
-        ((end - start - 1 - i) as u32).min(NEIGHBOURS),
-      );
-      s.kind = (s.kind & 0xff) | (back | ahead << 8) << 8;
-    }
+    link_stroke_from(&mut shapes[start..end], 0);
     start = end;
+  }
+}
+
+pub(crate) fn link_stroke_from(shapes: &mut [Shape], first: usize) {
+  let n = shapes.len();
+  for (i, s) in shapes.iter_mut().enumerate().skip(first) {
+    let back = (i as u32).min(NEIGHBOURS);
+    let ahead = ((n - i - 1) as u32).min(NEIGHBOURS);
+    s.kind = (s.kind & 0xff) | (back | ahead << 8) << 8;
   }
 }
 

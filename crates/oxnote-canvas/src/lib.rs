@@ -28,6 +28,7 @@ pub mod stage;
 mod tip_look;
 mod tip_pace;
 mod view;
+mod wet;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,7 @@ use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::schedule::{Motion, Speed};
 use crate::shape::Shape;
 use crate::stage::{Pixels, StagedTile, TileStager};
+use crate::wet::WetCurve;
 
 /// A stroke's instance ranges with its instances per level.
 type LiftedShapes = (StrokeShapes, [Vec<Shape>; detail::LEVELS]);
@@ -178,6 +180,9 @@ pub struct Canvas {
   begun: bool,
   /// Strokes are in progress.
   wet: bool,
+  wet_curve: WetCurve,
+  /// Room for the instances of [`Self::set_wet`].
+  wet_shapes: (Vec<Shape>, Vec<Shape>),
   /// The wet ink or the hovering tip changed since the last frame.
   overlay_changed: bool,
   /// What the last frame that loads draws; `None` once the page is another.
@@ -356,6 +361,8 @@ impl Canvas {
       speed: Speed::default(),
       begun: false,
       wet: false,
+      wet_curve: WetCurve::default(),
+      wet_shapes: Default::default(),
       overlay_changed: false,
       plan: None,
       pdf_budget: None,
@@ -1025,21 +1032,42 @@ impl Canvas {
     self.added.len()
   }
 
-  /// Strokes in progress, in page coordinates, drawn above everything; replaces the previous wet strokes. Only these
-  /// are uploaded, so calling it on every input event is cheap.
+  /// Strokes in progress, in page coordinates, drawn above everything; replaces the previous wet strokes. Only what
+  /// changed of them is uploaded, and of the first curve only the end is worked out again, so calling it on every input
+  /// event is cheap.
   pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[Stroke]) {
-    let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
-    for stroke in strokes {
+    self.wet = !strokes.is_empty();
+    self.overlay_changed = true;
+    if let [s] = strokes
+      && s.is_curved()
+      && s.tool != InkTool::Highlighter
+    {
+      self
+        .renderer
+        .set_wet_curve(device, queue, self.wet_curve.linked(s, self.prep.straight));
+      return;
+    }
+    let (mut ink, mut highlighter) = std::mem::take(&mut self.wet_shapes);
+    ink.clear();
+    highlighter.clear();
+    let curve = strokes.iter().position(Stroke::is_curved);
+    if curve.is_none() {
+      self.wet_curve.clear();
+    }
+    for (i, stroke) in strokes.iter().enumerate() {
       let out = if stroke.tool == InkTool::Highlighter {
         &mut highlighter
       } else {
         &mut ink
       };
-      shape::expand_stroke(&shape::for_device(stroke, self.prep.straight), Point::ZERO, out);
+      if curve == Some(i) {
+        out.extend_from_slice(self.wet_curve.shapes(stroke, self.prep.straight));
+      } else {
+        shape::expand_stroke(&shape::for_device(stroke, self.prep.straight), Point::ZERO, out);
+      }
     }
     self.renderer.set_wet(device, queue, &mut ink, &highlighter);
-    self.wet = !strokes.is_empty();
-    self.overlay_changed = true;
+    self.wet_shapes = (ink, highlighter);
   }
 
   /// Shows the tip of a hovering pointer above the page from the next frame on; `None` shows none. It is not part of
