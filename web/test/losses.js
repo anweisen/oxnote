@@ -517,17 +517,26 @@ module.exports = async function lossChecks({ browser, start, check, pickFolder, 
     const lanes = Array.from({ length: 4 }, async () => {
       for (let n; (n = at.shift()) !== undefined; ) {
         const { page, own_errors } = await begin(n, 3).catch((e) => ({ own_errors: [e.message.split("\n")[0]] }));
-        const seen = await page?.evaluate(() => [
+        const look = () => [
           window.sunk,
           document.getElementById("status").textContent,
           window.oxnote?.presenter.stats().switches,
-        ]);
-        const fine = seen?.[0] > 0 && /^ready/.test(seen[1]);
+        ];
+        let seen = await page?.evaluate(look);
+        const ready = /^ready/.test(seen?.[1]);
+        // a start that took fewer calls than the one counted has not come to this one yet
+        const early = ready && !seen[0];
+        if (early) {
+          await pickFolder(page, notebook);
+          await draws(page, `${name}, with call ${n}`);
+          seen = await page.evaluate(look);
+        }
+        const fine = ready && seen[0] > 0;
         // what wgpu says of shaders it could not compile is only logged
         forget(own_errors, /^Validation Error/);
         check(fine && !own_errors.length, `${name}: with call ${n} (${seen}; ${own_errors.join(" | ").slice(0, 200)})`);
         // the last calls come after the start
-        if (fine && (n % 2 || seen[0] < 3)) {
+        if (fine && !early && (n % 2 || seen[0] < 3)) {
           await pickFolder(page, notebook);
           await draws(page, `${name}, with call ${n}`);
         }

@@ -208,6 +208,8 @@ Two cases looked for a tooltip 700 ms after the pointer came: too early on a pag
 before); the test waited 15 seconds for each of four looks, now 6 seconds for each of up to eleven.
 "Controls kept between frames show every change" (desktop): the test waited until the app knew the new sync state and read
 the title bar at once, which shows it a frame later.
+"Contexts lost during the start" (`losses`): the test counted the calls of one start and lost the context at 90 and 99 % of
+them in another, which was sometimes ready with fewer calls, so nothing was lost. It now draws until the call comes.
 "A notice waits for fingers on a trackpad" (desktop, 2026-12-31): the app asks the host for a touchpad gesture once per
 frame, and the test sent the notice before the first frame that knew of the resting finger. Answers held back for 40 ms on
 the test's socket hid that. With quick answers (`OXNOTE_TEST_QUICK=1`) it failed in 4 of 16 runs. The test waits now until
