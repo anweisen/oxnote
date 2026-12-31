@@ -216,5 +216,8 @@ the test's socket hid that. With quick answers (`OXNOTE_TEST_QUICK=1`) it failed
 the app says that it is touched.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
+"The notebook still open was saved" (2026-12-31): the test read Save as soon as any message was there. It waits now until
+the folder is refused and Save is off. Opening, dropping a file, a stroke of the pen and the pages of a PDF are waited for
+by their state too, no longer by a fixed time.
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.

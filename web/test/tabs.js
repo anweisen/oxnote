@@ -90,7 +90,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
   // the next look at the folder takes one away that is over
   const noProblem = (page) =>
     page
-      .waitForFunction(() => !JSON.parse(window.oxnote.viewer().sync_status("en")).problems, null, { timeout: 10000 })
+      .waitForFunction(() => !JSON.parse(window.oxnote.viewer().sync_status("en")).problems, null, { timeout: 30000 })
       .then(() => true, () => false);
   const logs = (page, folder = "one") => page.evaluate((folder) => window.__logs(folder), folder);
   const stroke = async (page, fy) => {
@@ -2330,6 +2330,15 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
 
   const notices = (page) =>
     page.$$eval(".notice:not(.info, .leaving) span", (els) => els.map((el) => el.textContent.trim()).join("|"));
+  const waitForWaitingNotice = (page) =>
+    page.waitForFunction(
+      () =>
+        [...document.querySelectorAll(".notice:not(.info, .leaving) span")].some((el) =>
+          el.textContent.includes("waiting to be saved"),
+        ),
+      null,
+      { timeout: 30000 },
+    );
 
   // what was typed while the folder was read, which then could not be taken in, is kept: that is said once
   const typedIntoAPause = () =>
@@ -2356,7 +2365,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.evaluate(() => window.__open());
       await page.waitForFunction(() => window.oxnote.viewer().paused());
       check(await page.evaluate(() => window.oxnote.viewer().needs_tick()), "text waits in the open box");
-      await page.waitForTimeout(1500);
+      await waitForWaitingNotice(page);
       check(/waiting to be saved/.test(await notices(page)), `kept input is said to wait: ${await notices(page)}`);
       check((await page.locator(".notice:not(.info, .leaving)").count()) === 1, "in one notice");
       check(await page.evaluate(() => window.oxnote.viewer().unsaved()), "it counts as unsaved");
@@ -2367,7 +2376,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(!(await page.isVisible("#sync")), "and so does the sync panel");
       check(!(await closes(page)), "the browser asks before it closes the tab");
       await page.keyboard.press("Control+s");
-      await page.waitForTimeout(300);
+      await waitForWaitingNotice(page);
       check(/waiting to be saved/.test(await notices(page)), `a save says it again: ${await notices(page)}`);
       await page.evaluate(() => window.__mend());
       await page.waitForFunction(() => !window.oxnote.viewer().paused() && !window.oxnote.viewer().unsaved());

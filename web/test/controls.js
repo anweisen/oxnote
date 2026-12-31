@@ -750,7 +750,7 @@ module.exports = async (tools) => {
     const own = async () => {
       await page.setViewportSize({ width: 1280, height: 2000 });
       if (states.test("reader-menu")) await open(page, "testdata/onenote-rs/New Section Group");
-      else await pickFolder(page, notebook, { layout: true });
+      else await pickFolder(page, notebook);
       await page.evaluate(install, controls);
       await page.evaluate(() => window.__press.seeAll());
       await page.setViewportSize({ width: 1280, height: 800 });
@@ -860,7 +860,7 @@ module.exports = async (tools) => {
   const walks = { [all]: async (page, { pickFolder, notebook }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize({ width: 1280, height: 800 });
-    await pickFolder(page, notebook, { layout: true });
+    await pickFolder(page, notebook);
     await page.evaluate(install, controls);
     await enter(page, "list", controls[0]);
     await walk(page, "list", byKey("plain", "list"), null);

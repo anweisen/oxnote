@@ -136,15 +136,20 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
     },
     [files, pendingTiles],
   );
+  await page.waitForFunction(
+    () => /^\d+ pages?, /.test(document.getElementById("status").textContent) && !window.oxnote.viewer().opening(),
+    null,
+    { timeout: 30000 },
+  );
   await expandAll(page);
-  await page.waitForTimeout(2000);
+  await page.waitForFunction(() => window.oxnote.quiet(), null, { timeout: 30000 });
 }
 
 // seeds the stubbed directory picker with every file under dir (files saved earlier stay) but those in leaveOut, plus
 // extra files ([{path, bytes, fail}], paths in the folder; fail: the file cannot be read), then opens it the way a
 // user does: the Open folder button, showDirectoryPicker, read-write so Save works
 // `lose`: the open notebook has edits that cannot be saved, and the page asks about them
-async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false, layout = false } = {}) {
+async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false } = {}) {
   const base = path.join(repo, dir);
   const name = path.basename(base);
   const files = walk(base)
@@ -164,12 +169,15 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false, 
   );
   await page.click("label:has(#pick-folder)");
   if (lose) await page.click("#ask .danger");
-  await page.waitForFunction(() => /\d pages?, |trying again$/.test(document.getElementById("status").textContent), null, {
-    timeout: 30000,
-  });
+  await page.waitForFunction(
+    () =>
+      (/\d pages?, |trying again$/.test(document.getElementById("status").textContent) &&
+        !window.oxnote.viewer().opening()),
+    null,
+    { timeout: 30000 },
+  );
   await expandAll(page);
-  if (layout) return page.waitForFunction(() => window.oxnote.quiet());
-  await page.waitForTimeout(1000);
+  await page.waitForFunction(() => window.oxnote.quiet(), null, { timeout: 30000 });
 }
 
 // the device id this browser writes as
@@ -205,6 +213,7 @@ async function blackPng(page, side = 64) {
 
 // drops a file on the canvas area as a user drags it from the desktop; returns the status line afterwards
 async function dropFile(page, name, buffer) {
+  const previousStatus = await page.textContent("#status");
   await page.evaluate(
     async ([name, bytes]) => {
       const dt = new DataTransfer();
@@ -214,12 +223,27 @@ async function dropFile(page, name, buffer) {
     },
     [name, [...buffer]],
   );
-  await page.waitForTimeout(1000);
+  await page.waitForFunction(
+    (previousStatus) => {
+      const viewer = window.oxnote.viewer();
+      return (
+        document.getElementById("status").textContent !== previousStatus &&
+        !viewer.opening() &&
+        window.oxnote.quiet()
+      );
+    },
+    previousStatus,
+    { timeout: 30000 },
+  );
   return page.textContent("#status");
 }
 
 // a pen stroke across the canvas from a share (fx, fy) of it; the stage stays when another canvas takes over
 async function penStroke(page, fx, fy) {
+  const before = await page.evaluate(() => {
+    const viewer = window.oxnote.viewer();
+    return { opCount: viewer.op_count(), expectsStroke: viewer.editable() && !viewer.paused() };
+  });
   await page.evaluate(() => window.oxnote.setTool("pen"));
   const box = await page.locator("#stage").boundingBox();
   const [x, y] = [box.x + box.width * fx, box.y + box.height * fy];
@@ -227,7 +251,17 @@ async function penStroke(page, fx, fy) {
   await page.mouse.down();
   for (let i = 1; i <= 12; i++) await page.mouse.move(x + i * 8, y + (i % 2) * 20);
   await page.mouse.up();
-  await page.waitForTimeout(200);
+  await page.waitForFunction(() => new Promise((resolve) => requestAnimationFrame(() => resolve(true))), null, {
+    timeout: 30000,
+  });
+  await page.waitForFunction(
+    ({ opCount, expectsStroke }) => {
+      const viewer = window.oxnote.viewer();
+      return (!expectsStroke || viewer.op_count() > opCount) && window.oxnote.quiet();
+    },
+    before,
+    { timeout: 30000 },
+  );
 }
 
 const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
@@ -363,9 +397,11 @@ async function still(page) {
 
 // waits until no PDF tile is with the worker and the last replies are drawn
 async function settle(page) {
-  await page.waitForTimeout(500);
-  await page.waitForFunction(() => window.oxnote.tilesInFlight() === 0, null, { timeout: 30000 });
-  await page.waitForTimeout(1000);
+  await page.waitForFunction(
+    () => window.oxnote.tilesInFlight() === 0 && window.oxnote.quiet(),
+    null,
+    { timeout: 30000 },
+  );
 }
 
 // zooms into the top PDF page of the test notebook (inserted at 700,40, right of the text) from the fitted view;
@@ -1119,8 +1155,14 @@ server.listen(0, async () => {
     await page.click("label:has(#pick-folder)");
     await page.waitForFunction(() => {
       const s = document.getElementById("status").textContent;
-      return s && !/^reading/.test(s);
-    });
+      return (
+        s &&
+        !/^reading/.test(s) &&
+        !/\d pages?, /.test(s) &&
+        !window.oxnote.viewer().opening() &&
+        document.getElementById("save").disabled
+      );
+    }, null, { timeout: 30000 });
     const notOpened = await page.textContent("#status");
     check(!/\d pages?, /.test(notOpened), `a folder without a notebook does not open: ${notOpened}`);
     check(await page.isDisabled("#save"), "the notebook still open was saved");

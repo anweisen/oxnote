@@ -448,7 +448,7 @@ module.exports = async ({ start, pickFolder, check }) => {
         const lang = ["de", "pseudo"].includes(profile) ? profile : "en";
         if (hard || profile === profiles[0]) {
           await page.setViewportSize({ width: 1280, height: 800 });
-          await pickFolder(page, dir + "/" + (hard ? profile : "one-page") + ".oxnote", { layout: true });
+          await pickFolder(page, dir + "/" + (hard ? profile : "one-page") + ".oxnote");
           await page.evaluate(fill, PAGES);
         }
         // the text size of the browser, which the widths in rem of the style sheet follow too
