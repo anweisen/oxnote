@@ -943,6 +943,26 @@ const cases = {
     assert.equal((await focused(page)).id, "stage", "the page has the focus of a notice that is gone");
   },
 
+  async "the notice of a crash can be pressed, though each call of the viewer fails"(page, tools) {
+    await long(page, tools);
+    await page.evaluate(async () => {
+      window.oxnote.viewer().editing_text = () => {
+        throw Error("recursive use of an object");
+      };
+      const { notice } = await import("./notices.js");
+      window.__runs = 0;
+      window.__tell = () => notice("crashed", { problem: true, about: "test",
+        action: { label: "Load it again", run: () => window.__runs++ } });
+    });
+    for (const button of [".action", "[data-hint]"]) {
+      await page.evaluate(() => window.__tell());
+      await page.locator(".notice:not(.leaving)", { hasText: "Crashed" }).locator(button).click();
+      await page.waitForFunction(() => !document.querySelector(".notice"));
+      assert.equal((await focused(page)).id, "stage", button);
+    }
+    assert.equal(await page.evaluate(() => window.__runs), 1, "the action ran");
+  },
+
   async "the timer of a notice that is gone takes no other one away"(page) {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));

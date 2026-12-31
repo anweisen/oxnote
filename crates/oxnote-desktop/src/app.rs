@@ -4508,30 +4508,34 @@ impl Viewer {
   /// The commands of the title bar and of the row that More opens: with their keys at the right, else with tooltips.
   fn commands(&self, show_keys: bool, [undo, redo]: [bool; 2], cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let (p, lang) = (self.palette(), self.lang);
-    let command =
-      |button: gpui::Stateful<gpui::Div>, id: &'static str, label: &'static str, action, cx: &Context<Self>| {
-        let keys = Option::and_then(action, hints::keys_of);
-        match show_keys {
-          true => hints::says_keys(button, keys)
-            .children(keys.map(|keys| p.key_caps(lang, keys)))
-            .map(|d| {
-              #[cfg(gui_test)]
-              let d = {
-                let key = format!("{id}:0"); // i18n-ok: control id
-                let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
-                // the padding, and the gap before the keys
-                let beside = if keys.is_some() { 18. + around } else { 14. };
-                let text = [label, &caps].concat();
-                automation::layout::button(d, key, 2., automation::layout::Text::Line(&text, beside))
-              };
-              d
-            }),
-          false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
-        }
-      };
+    let command = |button: gpui::Stateful<gpui::Div>,
+                   id: &'static str,
+                   label: &'static str,
+                   action,
+                   on: bool,
+                   cx: &Context<Self>| {
+      let keys = Option::and_then(action, hints::keys_of);
+      match show_keys {
+        true => hints::says_keys(button, keys)
+          .children(keys.map(|keys| p.key_caps(lang, keys).opacity(if on { 1. } else { chrome::OFF })))
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = {
+              let key = format!("{id}:0"); // i18n-ok: control id
+              let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
+              // the padding, and the gap before the keys
+              let beside = if keys.is_some() { 18. + around } else { 14. };
+              let text = [label, &caps].concat();
+              automation::layout::button(d, key, 2., automation::layout::Text::Line(&text, beside))
+            };
+            d
+          }),
+        false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
+      }
+    };
     let button = |id: &'static str, label: &'static str, action: Option<Action>, on: bool, cx: &Context<Self>| {
       let button = if on { p.button(id, label) } else { p.off(id, label) };
-      command(button, id, label, action, cx)
+      command(button, id, label, action, on, cx)
     };
     div()
       .on_children_prepainted({

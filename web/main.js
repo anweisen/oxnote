@@ -3117,7 +3117,14 @@ async function main() {
   idle(() => viewer.finish_late());
   $("hint").hidden = false;
   startWorker();
-  typesWhile(() => !!viewer?.editing_text());
+  typesWhile(() => {
+    // what puts away the notice of a crashed viewer moves the focus, too
+    try {
+      return !!viewer?.editing_text();
+    } catch {
+      return false;
+    }
+  });
   input();
   loadSettings();
   // the page's own hook for tests: window.oxnote.open([{path, file}])

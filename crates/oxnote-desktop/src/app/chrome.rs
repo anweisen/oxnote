@@ -7,8 +7,8 @@ use oxnote_ui::values::{DARK, LIGHT, size};
 /// Room for the thickest stroke sample and its outline: the dock keeps its size whatever the pen is.
 pub(super) const SAMPLE_HEIGHT: f32 = 13.;
 
-/// How much is left of a button that is off, as on the web.
-const OFF: f32 = 0.48;
+/// How much is left of what is in a button that is off, as on the web.
+pub(super) const OFF: f32 = 0.48;
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -360,7 +360,7 @@ impl Palette {
   fn control(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     let [base, hover] = self.fills(selected);
     self
-      .shape(id, label, selected)
+      .shape(id, label, selected, 1.)
       .tab_index(10)
       .cursor_pointer()
       .bg(base)
@@ -371,10 +371,11 @@ impl Palette {
 
   /// A button that does nothing now: it looks like that, and Tab passes it.
   pub fn off(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    self.shape(id, label, false).opacity(OFF)
+    self.shape(id, label, false, OFF)
   }
 
-  fn shape(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+  /// `shows`: how much of the icon and the name is seen.
+  fn shape(self, id: &'static str, label: &'static str, selected: bool, shows: f32) -> gpui::Stateful<gpui::Div> {
     let says = id != "navigation" && !label.is_empty();
     div()
       .id(id)
@@ -392,9 +393,10 @@ impl Palette {
       .border_2()
       .border_color(rgba(0))
       .gap(px(4.))
-      .children(icon(id, if selected { self.on } else { self.muted }))
+      .children(icon(id, if selected { self.on } else { self.muted }).map(|icon| icon.opacity(shows)))
       .when(selected, |d| d.text_color(rgb(self.on)))
-      .when(says, |d| d.child(label))
+      .when(says && shows == 1., |d| d.child(label))
+      .when(says && shows < 1., |d| d.child(div().opacity(shows).child(label)))
   }
   /// What happened, below the canvas, until it is dismissed.
   pub fn banner(
