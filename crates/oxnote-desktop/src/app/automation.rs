@@ -621,8 +621,9 @@ impl Viewer {
           self.key_time = t_ms;
           window.defer(cx, move |window, cx| {
             window.dispatch_event(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
+            let _ = reply.send(Response::ok());
           });
-          Response::ok()
+          return;
         }
         Err(e) => Response::err(e.to_string()),
       },
@@ -697,7 +698,7 @@ impl Viewer {
           {
             self.key_time = t_ms;
           }
-          // it reaches the viewer again, which is borrowed now
+          // it reaches the viewer again, which is borrowed now; answered before, the next request could overtake it
           #[cfg(not(gui_test))]
           let types = false;
           window.defer(cx, move |window, cx| {
@@ -711,8 +712,9 @@ impl Viewer {
             } else {
               window.dispatch_keystroke(keystroke, cx);
             }
+            let _ = reply.send(Response::ok());
           });
-          Response::ok()
+          return;
         }
         Err(e) => Response::err(e.to_string()),
       },
