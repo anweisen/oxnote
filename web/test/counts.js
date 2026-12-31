@@ -7,13 +7,17 @@ const NAMES = ["calls", "asked", "treeRows", "treeBytes", "rowsBuilt", "rowsMove
 const SENT = ["treeRows", "treeBytes"];
 // as many rows as the list keeps in the page, which depends on its height and so on the font
 const LIST = "list";
-// The counts of today, as "at most", in the order of NAMES. A slow machine may draw one frame more, which is 9 calls:
+// A pen that rests ends in an edit, for the shape its stroke may become, and in its frame: so many calls. It also rests
+// where a slow machine takes long for the next sample. Counted by itself, so that it hides nothing else.
+const RESTED = 12;
+// The counts of today, as "at most", in the order of NAMES. A slow machine may draw one frame more, which is 6 calls:
 // there is room for that, but not for one more call per sample or step. `asked`, `layouts` and `styles` have more room
 // where timers and the fonts of the machine decide. `rises`: must be above 0, or the counter does not count; each has a
 // case for that, and one whose case is repaired away needs another.
 // `grows`: grows with the number of pages today; the entry goes when that is repaired (M26-1).
 const LIMITS = {
   stroke: { most: [849, 250, 0, 0, 0, 0, 0, 0], rises: ["calls", "asked"] },
+  "stroke with a rest": { most: [849, 250, 0, 0, 0, 0, 0, 0], rises: ["calls", "asked"] },
   "page scroll": { most: [109, 120, 0, 0, 0, 0, 2, 14], rises: ["calls"] },
   "list within a row": { most: [0, 60, 0, 0, 0, 0, 2, 4], rises: [] },
   // a step fills only the rows that are new, but puts all the others in again as soon as one element stands elsewhere
@@ -60,7 +64,7 @@ function many(pages) {
 // Counts from now on. The free functions of the module are not seen: nothing can be put around an export
 async function watch(page) {
   await page.evaluate(async ([names, asked]) => {
-    const n = (window.__counts = Object.assign(Object.fromEntries(names.map((name) => [name, 0])), { by: {} }));
+    const n = (window.__counts = Object.assign(Object.fromEntries(names.map((name) => [name, 0])), { by: {}, rests: 0 }));
     const called = (name) => {
       n[asked.includes(name) ? "asked" : "calls"]++;
       n.by[name] = (n.by[name] ?? 0) + 1;
@@ -71,6 +75,7 @@ async function watch(page) {
         prototype[name] = function (...a) {
           called(name);
           const out = value.apply(this, a);
+          if (name === "hold" && out) n.rests++;
           if (["open", "follow", "tree_edit"].includes(name) && typeof out === "string") {
             const answer = JSON.parse(out);
             n.treeRows += (answer.rows ?? answer).length;
@@ -138,7 +143,9 @@ async function counts(page, action) {
   await quiet(page);
   const after = await read();
   const by = Object.entries(after.by).map(([k, n]) => [k, n - (before.by[k] ?? 0)]).filter(([, n]) => n);
-  return { ...Object.fromEntries(NAMES.map((k) => [k, after[k] - before[k]])), by: Object.fromEntries(by) };
+  const rests = after.rests - before.rests;
+  const n = Object.fromEntries(NAMES.map((k) => [k, after[k] - before[k]]));
+  return { ...n, calls: n.calls - RESTED * rests, rests, by: Object.fromEntries(by) };
 }
 
 const scrollList = async (page, rows) => {
@@ -194,18 +201,24 @@ async function measure(page, notebook, pages) {
   await page.mouse.up();
   await saved(page);
   const ops = () => page.evaluate(() => window.oxnote.viewer().op_count());
-  const written = await ops();
-  await page.mouse.move(x, y);
-  await page.mouse.down();
-  await count("stroke", async () => {
-    for (let i = 1; i <= 60; i++) {
-      await page.mouse.move(x + 3 * i, y + 10 * (i % 2));
-      await page.waitForFunction(() => window.__quiet(), null, { polling: 10 });
-    }
-  });
-  await page.mouse.up();
-  assert.equal(await ops(), written + 1, "a stroke is written");
-  await saved(page);
+  for (const [name, rest, top] of [["stroke", 0, y], ["stroke with a rest", 30, y + 60]]) {
+    const written = await ops();
+    await page.mouse.move(x, top);
+    await page.mouse.down();
+    await count(name, async () => {
+      for (let i = 1; i <= 60; i++) {
+        await page.mouse.move(x + 3 * i, top + 10 * (i % 2));
+        await page.waitForFunction(() => window.__quiet(), null, { polling: 10 });
+        if (i !== rest) continue;
+        const rests = await page.evaluate(() => window.__counts.rests);
+        await page.waitForFunction((n) => window.__counts.rests > n, rests, { polling: 10 });
+      }
+    });
+    await page.mouse.up();
+    assert.equal(await ops(), written + 1, "a stroke is written");
+    assert.ok(!rest || out[name].rests, "the pen rested");
+    await saved(page);
+  }
 
   const origin = () => page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()).y);
   const from = await origin();
@@ -306,7 +319,7 @@ async function actions(page, { start, check, notebook }) {
         !grew && grows.includes(name) && `${name} does not grow any more: take it out of "grows"`,
       ].filter(Boolean);
     });
-    const text = NAMES.map((name) => `${name} ${large[name]}/${small[name]}`).join(", ");
+    const text = [...NAMES, "rests"].map((name) => `${name} ${large[name]}/${small[name]}`).join(", ");
     check(wrong.length === 0, [`counts (${action}, 3000/300 pages): ${text}`, ...wrong].join("; "));
   }
 }
