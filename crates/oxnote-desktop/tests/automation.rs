@@ -4099,6 +4099,33 @@ fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pressure_button_acts_once_when_its_key_comes_up() {
+  let (_dir, _, _, app, mut c) = open_fixture("pressure-key");
+  c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["focus"], "response:normal");
+  for (key, tabs, wanted) in [("enter", &["tab"][..], "strong"), ("space", &["shift-tab"; 2], "off")] {
+    let before = state(&mut c)["settings"]["pen"]["response"].clone();
+    for tab in tabs {
+      c.ok(json!({"cmd": "key", "keys": tab}));
+    }
+    assert_eq!(state(&mut c)["focus"], format!("response:{wanted}"));
+    for held in [false, true, true] {
+      c.ok(json!({"cmd": "key", "keys": key, "held": held}));
+      assert_eq!(
+        state(&mut c)["settings"]["pen"]["response"],
+        before,
+        "{key} is still down"
+      );
+    }
+    c.ok(json!({"cmd": "key_up", "keys": key}));
+    assert_eq!(state(&mut c)["settings"]["pen"]["response"], wanted, "{key}");
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn choosing_a_colour_keeps_the_finger_stroke_before_it() {
   let (added, ..) = finger_stroke_then_click("palm-colour", |s| centre(&s["pen_row"]["color:red"]));
   assert_eq!(added, 2, "the finger stroke and the pen stroke");

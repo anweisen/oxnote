@@ -5209,9 +5209,6 @@ impl Render for Viewer {
                 this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
                 window.focus(&this.settings_option_focus[next], cx);
               }
-              ("enter" | "space", false) => {
-                this.set_pressure_response(PRESSURE_OPTIONS[i].response, cx);
-              }
               ("tab", false) => {
                 if k.modifiers.shift {
                   window.focus_prev(cx);

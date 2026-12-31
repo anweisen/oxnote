@@ -13,7 +13,7 @@ revised the look.
 Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
 notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes.
 
-Pressing every control found four mistakes that are repaired (2026-12-31):
+Pressing every control found five mistakes that are repaired (2026-12-31):
 
 - Desktop: what was done on the sync or touch menu also reached the page below. A click on an entry left a dot of ink, the
   wheel scrolled the page and a pinch zoomed it. The menu only told the Windows canvas where it lies, not GPUI. All that
@@ -28,6 +28,10 @@ Pressing every control found four mistakes that are repaired (2026-12-31):
   affected, Settings is a dialog over the button.
 - Web: a result notice that was solved under the pointer set its timer again as the pointer left it. Four seconds later it
   took away a new notice about the same thing, or threw. Desktop: not affected, no timer hangs on the pointer there.
+- Desktop: Enter or Space on a choice of the pen pressure took effect when the key went down, with each repeat, and once
+  more when it came up, saving the settings each time. The same cause as with the settings button. Web: never twice,
+  as the key does not reach the button, but it acts when the key goes down and a held Enter or Space chooses the same
+  again; that goes with the shared choice (M25-4).
 
 The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-2, M26-3 and M18-17.
 
