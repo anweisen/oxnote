@@ -214,44 +214,69 @@ fn fixture_section(parent: Uuid, number: usize, titles: impl IntoIterator<Item =
 
 #[cfg(test)]
 mod tests {
+  use std::collections::{BTreeSet, HashSet};
+
   use super::*;
+
+  const ALL: [Hard; 7] = [
+    Hard::Empty,
+    Hard::OnePage,
+    Hard::LongTitles,
+    Hard::Scripts,
+    Hard::Deep,
+    Hard::Many(3_000),
+    Hard::Many(30_000),
+  ];
+
+  fn titles(notebook: &Notebook) -> Vec<&str> {
+    notebook.pages().map(|page| page.title.as_str()).collect()
+  }
+
+  fn ids(entries: &[SectionEntry], out: &mut Vec<Uuid>) {
+    for entry in entries {
+      match entry {
+        SectionEntry::Group(group) => {
+          out.push(group.id.0);
+          ids(&group.entries, out);
+        }
+        SectionEntry::Section(section) => {
+          out.push(section.id.0);
+          out.extend(section.pages.iter().map(|page| page.id.0));
+        }
+      }
+    }
+  }
 
   #[test]
   fn hard_empty_and_one_page() {
-    assert_eq!(hard_notebook(Hard::Empty).pages().count(), 0);
-    assert_eq!(hard_notebook(Hard::OnePage).pages().count(), 1);
+    assert!(hard_notebook(Hard::Empty).entries.is_empty());
+    assert_eq!(titles(&hard_notebook(Hard::OnePage)), ["A page"]);
   }
 
   #[test]
   fn hard_long_titles() {
     let notebook = hard_notebook(Hard::LongTitles);
-    let titles: Vec<_> = notebook.pages().map(|p| p.title.as_str()).collect();
-    assert!(
-      titles
-        .iter()
-        .any(|title| { title.chars().count() == 300 && title.chars().all(char::is_alphabetic) })
-    );
-    assert!(
-      titles
-        .iter()
-        .any(|title| { title.chars().count() == 300 && title.split_whitespace().count() > 1 })
-    );
-    assert!(titles.contains(&""));
+    let titles = titles(&notebook);
+    let [unbroken, spaced, empty] = titles.as_slice() else {
+      panic!("expected three pages");
+    };
+    assert_eq!(unbroken.chars().count(), 300);
+    assert!(unbroken.chars().all(char::is_alphabetic));
+    assert_eq!(spaced.chars().count(), 300);
+    let words: Vec<_> = spaced.split(' ').collect();
+    assert_eq!(words.len(), 60);
+    assert!(words.iter().all(|word| (1..=5).contains(&word.chars().count())));
+    assert_eq!(*empty, "");
   }
 
   #[test]
   fn hard_scripts() {
     let notebook = hard_notebook(Hard::Scripts);
-    let titles: Vec<_> = notebook.pages().map(|p| p.title.as_str()).collect();
+    let titles = titles(&notebook);
     let samples = ["العربية", "עברית", "中文", "👩\u{200d}💻", "e\u{301}"];
-    for sample in samples {
-      assert!(titles.contains(&sample));
-    }
-    assert!(
-      titles
-        .iter()
-        .any(|title| samples.iter().all(|sample| title.contains(sample)))
-    );
+    let (mixed, single) = titles.split_last().unwrap();
+    assert_eq!(single, samples);
+    assert!(samples.iter().all(|sample| mixed.contains(sample)));
   }
 
   #[test]
@@ -262,9 +287,22 @@ mod tests {
       panic!("expected exactly one section");
     };
     assert_eq!(path.len(), 12);
+    let pages: Vec<_> = section
+      .pages
+      .iter()
+      .map(|page| (page.level, page.title.as_str()))
+      .collect();
+    // a page at level 1 needs one at level 0 above it
     assert_eq!(
-      section.pages.iter().map(|page| page.level).collect::<Vec<_>>(),
-      [0, 1, 2, 3, 4, 5]
+      pages,
+      [
+        (0, "Page at level 0"),
+        (1, "Page at level 1"),
+        (2, "Page at level 2"),
+        (3, "Page at level 3"),
+        (4, "Page at level 4"),
+        (5, "Page at level 5"),
+      ]
     );
   }
 
@@ -273,37 +311,50 @@ mod tests {
     for count in [0, 201, 3_000, 30_000] {
       let notebook = hard_notebook(Hard::Many(count));
       assert_eq!(notebook.entries.len(), 20);
+      let mut spread = Vec::new();
       for entry in &notebook.entries {
         let SectionEntry::Group(group) = entry else {
           panic!("expected a top-level group");
         };
         assert_eq!(group.entries.len(), 10);
-        assert!(
-          group
-            .entries
-            .iter()
-            .all(|entry| matches!(entry, SectionEntry::Section(_)))
-        );
+        for entry in &group.entries {
+          let SectionEntry::Section(section) = entry else {
+            panic!("expected a section");
+          };
+          spread.push(section.pages.len());
+        }
       }
-      assert_eq!(notebook.pages().count(), count);
-      assert!(notebook.pages().all(|page| {
-        (12..=40).contains(&page.title.chars().count()) && page.title.chars().all(char::is_alphabetic)
-      }));
+      let expected: Vec<_> = (0..200)
+        .map(|index| count / 200 + usize::from(index < count % 200))
+        .collect();
+      assert_eq!(spread, expected);
+      assert!(notebook.pages().all(|page| page.level == 0));
+
+      let titles = titles(&notebook);
+      assert!(titles.iter().all(|title| title.chars().all(char::is_alphabetic)));
+      assert_eq!(titles.iter().collect::<HashSet<_>>().len(), count);
+      let lengths: BTreeSet<_> = titles.iter().map(|title| title.chars().count()).collect();
+      assert!(lengths.iter().all(|len| (12..=40).contains(len)));
+      if count >= 3_000 {
+        assert!(lengths.into_iter().eq(12..=40));
+      }
+    }
+  }
+
+  #[test]
+  fn hard_ids_are_unique() {
+    for kind in ALL {
+      let notebook = hard_notebook(kind);
+      let mut all = vec![notebook.id.0];
+      ids(&notebook.entries, &mut all);
+      assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len(), "{kind:?}");
     }
   }
 
   #[test]
   fn hard_notebooks_are_repeatable() {
-    let kinds = [
-      Hard::Empty,
-      Hard::OnePage,
-      Hard::LongTitles,
-      Hard::Scripts,
-      Hard::Deep,
-      Hard::Many(3_000),
-    ];
-    for kind in kinds {
-      assert_eq!(hard_notebook(kind), hard_notebook(kind));
+    for kind in ALL {
+      assert!(hard_notebook(kind) == hard_notebook(kind), "{kind:?}");
     }
   }
 
