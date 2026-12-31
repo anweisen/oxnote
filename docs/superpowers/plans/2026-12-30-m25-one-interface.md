@@ -322,11 +322,11 @@ its first entry), what opens by a click leaves it on the page; what closes gives
 after keys and to the page after a click. A press in the list leaves the focus in the list. A control that turns off
 gives the focus to the page.
 
-- [ ] The rule as a function in `oxnote-ui` with its cases in `contracts/`, used by both hosts; the nine known entries
+- [x] The rule as a function in `oxnote-ui` with its cases in `contracts/`, used by both hosts; the nine known entries
   of `controls.json` go.
-- [ ] Undo and Redo are off when there is nothing to undo or redo, on both hosts.
-- [ ] Desktop: Tab stays inside Settings while it covers the whole window, else it goes on.
-- [ ] Commit `feat(ui): the focus follows one rule everywhere (M25-3)`.
+- [x] Undo and Redo are off when there is nothing to undo or redo, on both hosts.
+- [x] Desktop: Tab stays inside Settings while it covers the whole window, else it goes on.
+- [x] Commit `feat(ui): the focus follows one rule everywhere (M25-3)`.
 
 ### Task 15: Long titles and large text
 

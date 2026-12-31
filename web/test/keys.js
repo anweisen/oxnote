@@ -314,9 +314,11 @@ exports.cases = {
       assert.ok(Math.abs((await zoomed()) - before) > 0.01, `${name}: fit width`);
     };
     // sync panel (<aside id="sync">)
-    await page.click("#sync-button");
+    await page.focus("#sync-button");
+    await page.keyboard.press("Enter");
     await page.waitForSelector("#menu");
-    await page.locator("#menu button").last().click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
     await page.waitForSelector("#sync:not([hidden])");
     assert.equal(await page.evaluate(() => document.activeElement.id), "close-sync");
     await checkPlace("sync");
@@ -344,9 +346,9 @@ exports.cases = {
       return window.oxnote.viewer().has_selection();
     });
     assert.ok(selected, "stroke selected");
-    await page.click("#sync-button");
-    await page.waitForSelector("#menu");
-    await page.locator("#menu button").last().click();
+    await page.focus("#sync-button");
+    for (const key of ["Enter", "End", "Enter"]) await page.keyboard.press(key);
+    await page.waitForSelector("#sync:not([hidden])");
     await page.keyboard.press("Backspace");
     await painted(page);
     assert.equal(await page.evaluate(() => window.oxnote.viewer().has_selection()), true, "sync: Backspace keeps selection");

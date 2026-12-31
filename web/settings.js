@@ -1,7 +1,7 @@
 // The settings: a modal with categories, a search across them as the first entry of their column, and changes that
 // apply at once.
 import { icon } from "./icons.js";
-import { actionOf, caps, shortcutGroups } from "./keys.js";
+import { actionOf, caps, moveFocus, shortcutGroups } from "./keys.js";
 import { modal, showModal } from "./modal.js";
 
 /** @returns {any} */
@@ -203,6 +203,8 @@ export function settingsInput(actions) {
     field.focus();
     return true;
   });
+  // the browser gave it back to what had it before
+  dialog.addEventListener("close", () => moveFocus("closes", { opener: () => document.activeElement }));
   field.oninput = show;
   dialog.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || actionOf(e, "settings") !== "SearchSettings") return;

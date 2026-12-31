@@ -1,7 +1,7 @@
 // The app's one menu, and what asks for it: the right button, a long touch and the keyboard. The browser's own menu
 // never opens.
 import { icon, morph } from "./icons.js";
-import { actionOf, capsOf, keysOf } from "./keys.js";
+import { actionOf, capsOf, focusOn, keysOf, moveFocus } from "./keys.js";
 import { modalOpen } from "./modal.js";
 import { LONG_PRESS_MS, MOTION } from "./pkg/values.js";
 
@@ -210,7 +210,7 @@ function entry(it, bare = false) {
 
 export function closeMenu(restore = true) {
   if (!menu) return;
-  const [el, done, back] = [menu, closed, opener];
+  const [el, done, back, anchor] = [menu, closed, opener, anchorEl];
   if (anchorEl) {
     const panel = anchorEl.id === "sync-button" && document.getElementById("sync");
     anchorEl.setAttribute("aria-expanded", String(!!panel && !panel.hidden));
@@ -222,7 +222,10 @@ export function closeMenu(restore = true) {
   pressed = later = false;
   const inside = el.contains(document.activeElement);
   el.remove();
-  if (restore && inside && back?.isConnected) back.focus({ preventScroll: true });
+  if (restore && inside) {
+    if (anchor) moveFocus("closes", { opener: () => anchor });
+    else focusOn(back);
+  }
   done?.();
 }
 
@@ -268,7 +271,7 @@ export function renewMenu() {
     }
   }
   if (menu === before) return;
-  if (!menu) return back?.isConnected && back.focus({ preventScroll: true });
+  if (!menu) return focusOn(back);
   opener = back;
   const same = [...menu.querySelectorAll("button")].find((el) => words(el) === on);
   (same ?? menu).focus({ preventScroll: true });

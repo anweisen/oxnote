@@ -1,7 +1,7 @@
 // The list of groups, sections and pages: a virtualized tree with a filter, names edited in place and what is expanded
 // remembered for each notebook.
 import { maskOf } from "./icons.js";
-import { actionOf, focusedByKey, keyFocused } from "./keys.js";
+import { actionOf, focusedByKey, focusOn, keyFocused, moveFocus } from "./keys.js";
 
 /** @returns {any} */
 const $ = (id) => document.getElementById(id);
@@ -261,7 +261,7 @@ export function outline(rows, select,
   offset = kept?.shown && kept.parent ? Math.max(0, top + (kept.pos - anchor.pos) * rowHeight) : 0;
   if (offset !== top && !$("pane").hidden) tree.scrollTop = offset;
   render(true, offset);
-  if (focused && !draft && document.activeElement !== tab?.el) tab?.el.focus({ preventScroll: true });
+  if (focused && !draft) focusOn(tab?.el);
 }
 
 // the rows with the one of the draft, which the notebook does not have now, where it was
@@ -707,6 +707,16 @@ export function paneShown(open) {
 
 export const focusTree = () => tab?.el.focus();
 
+// the row of the open page, else the one Tab comes to
+export function openRow() {
+  if (selected?.shown) {
+    enterAt(selected);
+    show(selected);
+  }
+  return tab?.el;
+}
+
+
 function activate(item, arrow = false) {
   if (query && !isPage(item)) {
     clear();
@@ -751,7 +761,8 @@ export function treeInput(actions) {
       if (add) return act.add(item);
       reveal(item);
       tree.scrollTop = item.pos * rowHeight;
-      return enterAt(item);
+      enterAt(item);
+      return moveFocus("listPressed", { inside: () => tab.el });
     }
     const el = e.target.closest(".entry");
     if (!el) return;

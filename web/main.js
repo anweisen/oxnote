@@ -7,7 +7,9 @@ import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
 import { SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, installGlyphs, morph } from "./icons.js";
-import { actionOf, focusedByKey, heldWith, keysReady, mac } from "./keys.js";
+import {
+  actionOf, focusedByKey, focusOn, focusPage, heldWith, keysReady, mac, moveFocus, turnOn, typesWhile,
+} from "./keys.js";
 import { closeMenu, menuAnchor, openMenu, renewMenu } from "./menu.js";
 import { ask, modalOpen } from "./modal.js";
 import { dismissHint, hintsInput } from "./hints.js";
@@ -194,6 +196,7 @@ const pointersDown = contacts({
       // A clean stroke starts Pending and can still be Pending at lift. Paint its deferred change once.
       syncStale ||= changed;
       if (!inking && syncStale) updateSync(false);
+      if (!inking) historyButtons();
     }
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
@@ -597,6 +600,7 @@ function controls() {
   $("insert").setAttribute("aria-disabled", !files);
   $("insert").tabIndex = files ? 0 : -1;
   showEditable(editable, treeRefusal());
+  historyButtons();
 }
 
 // an asset arrived since the sync status was read
@@ -732,6 +736,7 @@ function syncAfterEdits() {
 
 function renderSyncActions(s) {
   const box = $("sync-actions");
+  const held = box.contains(document.activeElement) && document.activeElement.dataset.syncAction;
   const buttons = [];
   if (s.actions.some((a) => a.id === "mark_seen")) {
     const b = document.createElement("button");
@@ -758,6 +763,7 @@ function renderSyncActions(s) {
   }
   box.hidden = !buttons.length;
   box.replaceChildren(...buttons);
+  if (held) focusOn(buttons.find((b) => b.dataset.syncAction === held));
 }
 
 // the sync status of the open notebook: the header icon, its tooltip, accessible name, and while open, the side panel
@@ -809,7 +815,8 @@ function updateSync(animate = true) {
 }
 
 let panelSeen = null;
-function showSync(open, focusClose = false) {
+// `asked`: somebody pressed for it, else it only tells something
+function showSync(open, asked = false) {
   panelSeen = null;
   $("sync-button").setAttribute("aria-expanded", open);
   panelOpen = open;
@@ -817,7 +824,9 @@ function showSync(open, focusClose = false) {
   if (open) panelOpened();
   $("sync-button").classList.toggle("on", open);
   updateSync(false);
-  if (open && focusClose) $("close-sync").focus();
+  if (!asked) return;
+  const places = { inside: () => $("close-sync"), opener: () => $("sync-button") };
+  moveFocus(open ? "panelOpens" : "closes", places);
 }
 
 function openSyncCard({ keyboard = false } = {}) {
@@ -1880,7 +1889,9 @@ function penRow() {
     }
   }
   if (row) items.push(preview(row));
+  const held = $("pen-row").contains(document.activeElement);
   $("pen-row").replaceChildren(...items);
+  if (held) focusPage();
 }
 
 let tickTimer = null;
@@ -1897,8 +1908,13 @@ function saveButton() {
     $("save").dataset.hint = label;
   }
   const dirty = !!folder && (!!n || unsaved());
-  $("save").disabled = !dirty;
+  turnOn($("save"), dirty);
   if (!inking) trackWrites(dirty);
+}
+
+function historyButtons() {
+  turnOn($("undo"), !!viewer?.can_undo());
+  turnOn($("redo"), !!viewer?.can_redo());
 }
 
 // the eraser while the pen erases or would, else the selected tool; true if another one is selected than before
@@ -1930,13 +1946,15 @@ function afterEdit(requestDraw = true) {
   tellError();
   waitOver();
   saveButton();
+  // a stroke changes them once it ends
+  if (!inking) historyButtons();
   // keys and IME input reach an open text box through the off-screen textarea
   const text = $("text-input");
   if (viewer.editing_text()) {
     if (document.activeElement !== text && !document.activeElement.closest("aside, nav, dialog, #menu")) {
       text.focus({ preventScroll: true });
     }
-  } else if (document.activeElement === text) text.blur();
+  } else if (document.activeElement === text) focusPage();
   // typed text is written after a pause in typing, which needs the editor clock to move; while edits are paused it is
   // written by what ends that
   if (viewer.needs_tick() && !tickTimer) {
@@ -2618,7 +2636,7 @@ window.addEventListener("oxnote-language", () => {
 
 function beginStroke() {
   // The editor takes keyboard input immediately, even before the browser's mousedown moves focus.
-  if (document.activeElement.closest("aside, nav")) document.activeElement.blur();
+  if (document.activeElement.closest("aside, nav")) focusPage();
   finishGlyph($("sync-glyph"));
   finishGlyph($("touch-glyph"));
   bars.gone();
@@ -2643,10 +2661,10 @@ function input() {
   stage.addEventListener("mousedown", (e) => {
     if (viewer?.editing_text() || e.button === 1) e.preventDefault();
   });
-  // any press or key outside the stage (toolbar, page list, panels, future buttons too) is the user's own action:
+  // any key, and any press outside the stage (toolbar, page list, panels, future buttons too), is the user's own action:
   // finger strokes before it are not a palm; captured before the element's own handler runs
   const own = (e) => {
-    if (viewer && !stage.contains(e.target)) viewer.keep_touch_strokes();
+    if (viewer && (e.type === "keydown" || !stage.contains(e.target))) viewer.keep_touch_strokes();
   };
   window.addEventListener("pointerdown", own, true);
   window.addEventListener("keydown", own, true);
@@ -2901,13 +2919,10 @@ function input() {
   $("save").onclick = save;
   // a name that is being typed is to be saved, too
   window.addEventListener("input", saveButton);
-  $("close-sync").onclick = () => {
-    showSync(false);
-    $("sync-button").focus();
-  };
+  $("close-sync").onclick = () => showSync(false, true);
   $("sync-button").onclick = (e) => {
     if (!$("sync").hidden) {
-      showSync(false);
+      showSync(false, true);
     } else if (menuAnchor() === $("sync-button")) {
       closeMenu();
     } else {
@@ -3102,6 +3117,7 @@ async function main() {
   idle(() => viewer.finish_late());
   $("hint").hidden = false;
   startWorker();
+  typesWhile(() => !!viewer?.editing_text());
   input();
   loadSettings();
   // the page's own hook for tests: window.oxnote.open([{path, file}])

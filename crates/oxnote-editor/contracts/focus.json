@@ -1,0 +1,23 @@
+{
+  "about": [
+    "Where the focus goes after something opened, closed or turned off (`oxnote-ui/src/focus.rs`).",
+    "by: a key or a pointer did it. goes: to the page; inside what opened or was pressed; to the control that opened it.",
+    "What each control does with it in the real window of both hosts is `focus` in controls.json."
+  ],
+  "cases": [
+    {"event": "listOpens", "by": "keys", "goes": "inside", "why": "The row of the open page: the arrows go on from it."},
+    {"event": "listOpens", "by": "pointer", "goes": "page"},
+    {"event": "panelOpens", "by": "keys", "goes": "inside", "why": "Its first control."},
+    {"event": "panelOpens", "by": "pointer", "goes": "page"},
+    {"event": "menuOpens", "by": "keys", "goes": "inside", "why": "Its first entry."},
+    {"event": "menuOpens", "by": "pointer", "goes": "inside", "why": "It takes all keys while it is open."},
+    {"event": "settingsOpen", "by": "keys", "goes": "inside"},
+    {"event": "settingsOpen", "by": "pointer", "goes": "inside", "why": "They are to be searched and gone through by keys at once."},
+    {"event": "closes", "by": "keys", "goes": "opener"},
+    {"event": "closes", "by": "pointer", "goes": "page"},
+    {"event": "listPressed", "by": "keys", "goes": "inside"},
+    {"event": "listPressed", "by": "pointer", "goes": "inside", "why": "The arrows go on from the row."},
+    {"event": "turnsOff", "by": "keys", "goes": "page"},
+    {"event": "turnsOff", "by": "pointer", "goes": "page"}
+  ]
+}

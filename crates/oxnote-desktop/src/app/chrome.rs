@@ -7,6 +7,9 @@ use oxnote_ui::values::{DARK, LIGHT, size};
 /// Room for the thickest stroke sample and its outline: the dock keeps its size whatever the pen is.
 pub(super) const SAMPLE_HEIGHT: f32 = 13.;
 
+/// How much is left of a button that is off, as on the web.
+const OFF: f32 = 0.48;
+
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
   pub panel: u32,
@@ -164,6 +167,8 @@ pub(super) struct TitleState {
   sync_card_open: bool,
   sync_anim_tick: u64,
   settings_open: bool,
+  /// Whether there is something to undo and to redo.
+  history: [bool; 2],
   gear_focused: bool,
   fullscreen: bool,
   maximized: bool,
@@ -284,7 +289,7 @@ fn icon_of(id: &str) -> Option<Icon> {
     "t-eraser" => Icon::Eraser,
     "t-lasso" => Icon::Lasso,
     "t-text" => Icon::Text,
-    "close" => Icon::Close,
+    "close" | "close-sync" => Icon::Close,
     _ => return None,
   })
 }
@@ -354,12 +359,27 @@ impl Palette {
 
   fn control(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     let [base, hover] = self.fills(selected);
+    self
+      .shape(id, label, selected)
+      .tab_index(10)
+      .cursor_pointer()
+      .bg(base)
+      .hover(move |d| d.bg(hover))
+      .active(move |d| d.bg(rgb(self.selected)))
+      .focus_visible(move |s| s.border_color(rgb(self.accent)))
+  }
+
+  /// A button that does nothing now: it looks like that, and Tab passes it.
+  pub fn off(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    self.shape(id, label, false).opacity(OFF)
+  }
+
+  fn shape(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     let says = id != "navigation" && !label.is_empty();
     div()
       .id(id)
       .role(gpui::Role::Button)
       .aria_label(label)
-      .tab_index(10)
       .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
       .flex_none()
       .flex()
@@ -369,13 +389,8 @@ impl Palette {
       .px(px(if says { 7. } else { 6. }))
       .whitespace_nowrap()
       .rounded(px(size::RADIUS))
-      .cursor_pointer()
       .border_2()
       .border_color(rgba(0))
-      .bg(base)
-      .hover(move |d| d.bg(hover))
-      .active(move |d| d.bg(rgb(self.selected)))
-      .focus_visible(move |s| s.border_color(rgb(self.accent)))
       .gap(px(4.))
       .children(icon(id, if selected { self.on } else { self.muted }))
       .when(selected, |d| d.text_color(rgb(self.on)))
@@ -467,6 +482,7 @@ impl Viewer {
         0
       },
       settings_open: self.settings_open,
+      history: self.history(),
       gear_focused: self.settings_button_focus.is_focused(window),
       fullscreen,
       maximized: window.is_maximized(),
@@ -565,7 +581,7 @@ impl Viewer {
           cx,
         ))
       })
-      .when(!s.compact, |d| d.child(self.commands(false, cx)))
+      .when(!s.compact, |d| d.child(self.commands(false, s.history, cx)))
       .child(self.drag_area(&s.name))
       .when_some(s.sync.as_ref(), |d, sync| {
         let now = Instant::now();

@@ -4102,6 +4102,35 @@ fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn tab_stays_in_settings_only_where_they_cover_the_window() {
+  let (_dir, _, _, app, mut c) = open_fixture("settings-tab");
+  for (width, stays) in [(1000., false), (220., true)] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 700.}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let open = state(&mut c);
+    assert_eq!(open["settings_open"], true);
+    assert_eq!(open["settings_panel"][2].as_f64().unwrap() >= width - 1., stays);
+    for tab in ["tab", "shift-tab"] {
+      let mut left = false;
+      for _ in 0..60 {
+        c.ok(json!({"cmd": "key", "keys": tab}));
+        c.ok(json!({"cmd": "wait_idle"}));
+        left |= state(&mut c)["focus"] == "nav_button";
+      }
+      assert_eq!(left, !stays, "{tab} at {width}");
+      assert_eq!(state(&mut c)["settings_open"], true);
+    }
+    c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert_eq!(state(&mut c)["settings_open"], false);
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_pressure_button_acts_once_when_its_key_comes_up() {
   let (_dir, _, _, app, mut c) = open_fixture("pressure-key");
   c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
@@ -4210,7 +4239,7 @@ fn settings_close_restores_viewer_focus_and_shortcuts() {
   assert_eq!(state(&mut c)["settings_open"], false, "touch pan closes settings");
   assert_eq!(state(&mut c)["focus"], "viewer", "touch pan restores viewer focus");
 
-  // 5. Clicking Sync button closes Settings (mutual exclusion), its card takes the keys and gives them to the viewer
+  // 5. Clicking Sync button closes Settings (mutual exclusion), its card takes the keys; Escape goes to its button
   click_settings_button(&mut c);
   assert_eq!(state(&mut c)["settings_open"], true);
   let (sx, sy) = centre(&state(&mut c)["sync_button"]);
@@ -4220,11 +4249,7 @@ fn settings_close_restores_viewer_focus_and_shortcuts() {
   assert_eq!(state(&mut c)["focus"], "card", "the card takes the keys");
   c.ok(json!({"cmd": "key", "keys": "escape"}));
   c.ok(json!({"cmd": "wait_idle"}));
-  assert_eq!(
-    state(&mut c)["focus"],
-    "viewer",
-    "the closed card gives the viewer the focus"
-  );
+  assert_eq!(state(&mut c)["focus"], "sync", "closed by a key, back to its button");
 
   // 6. Changing pressure while Hand is selected applies to Pencil strokes
   c.ok(json!({"cmd": "tool", "name": "hand"}));

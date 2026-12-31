@@ -3,7 +3,7 @@
     {"id": "minimize", "in": "plain", "press": ["click", "touch"], "effect": "asks:minimize", "focus": ["page", "self"], "no_key": "Window buttons are worked by the keys of the system."},
     {"id": "maximize", "in": "plain", "press": ["click", "touch"], "effect": "asks:maximize", "focus": ["page", "self"], "no_key": "Window buttons are worked by the keys of the system."},
     {"id": "close", "in": "plain", "press": ["click", "touch"], "effect": "asks:close", "focus": ["page", "self"], "no_key": "Window buttons are worked by the keys of the system."},
-    {"id": "navigation", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "opens:list", "focus": "list"},
+    {"id": "navigation", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "opens:list", "focus": ["page", "list"]},
     {"id": "navigation", "in": "list", "press": ["click", "touch", "enter", "space"], "effect": "closes:list", "focus": ["page", "self"]},
     {"id": "more", "in": "narrow", "press": ["click", "touch", "enter", "space"], "effect": "opens:more", "focus": ["page", "self"]},
     {"id": "more", "in": "more", "press": ["click", "touch", "enter", "space"], "effect": "closes:more", "focus": ["page", "self"]},
@@ -13,11 +13,11 @@
     {"id": "replace-pdf", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "opens:notice", "focus": ["page", "self"], "why": "No PDF page is selected: it says so."},
     {"id": "replace-pdf", "in": "pdf", "press": ["click", "touch", "enter", "space"], "effect": "asks:replace-pdf", "focus": ["page", "self"]},
     {"id": "save", "in": "plain", "press": ["click"], "effect": "nothing", "focus": ["page", "self"], "disabled": true, "why": "Nothing was changed."},
-    {"id": "save", "in": "edited", "press": ["click", "touch", "enter", "space"], "effect": "toggles:saved", "focus": ["page", "self"], "also": ["notice", "asked"]},
+    {"id": "save", "in": "edited", "press": ["click", "touch", "enter", "space"], "effect": "toggles:saved", "focus": "page", "also": ["notice", "asked"]},
     {"id": "undo", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "nothing", "focus": ["page", "self"], "disabled": true, "why": "Nothing was changed."},
-    {"id": "undo", "in": "edited", "press": ["click", "touch", "enter", "space"], "effect": "edits", "strokes": -1, "focus": ["page", "self"]},
+    {"id": "undo", "in": "edited", "press": ["click", "touch", "enter", "space"], "effect": "edits", "strokes": -1, "focus": "page"},
     {"id": "redo", "in": "edited", "press": ["click", "touch", "enter", "space"], "effect": "nothing", "focus": ["page", "self"], "disabled": true, "why": "Nothing was taken back."},
-    {"id": "redo", "in": "undone", "press": ["click", "touch", "enter", "space"], "effect": "edits", "strokes": 1, "focus": ["page", "self"]},
+    {"id": "redo", "in": "undone", "press": ["click", "touch", "enter", "space"], "effect": "edits", "strokes": 1, "focus": "page"},
     {"id": "fit", "in": "moved", "press": ["click", "touch", "enter", "space"], "effect": "toggles:view", "focus": ["page", "self"]},
     {"id": "sync", "in": "plain", "press": ["click", "touch", "enter", "space", "right", "long"], "effect": "opens:menu=sync", "focus": "menu"},
     {"id": "sync", "in": "sync-menu", "press": ["click", "touch"], "effect": "closes:menu", "focus": ["page", "self"], "no_key": "The menu has the focus; Escape closes it."},
@@ -153,15 +153,5 @@
     {"id": "window-border", "host": "desktop", "control": "resize edges, title bar", "why": "The system moves and resizes the window.", "by": ["crates/oxnote-desktop/src/app/chrome.rs", "start_window_resize"]},
     {"id": "system-dialogs", "host": "both", "control": "file dialogs, browser downloads", "why": "Caught where they are asked for, nothing is opened.", "by": ["crates/oxnote-desktop/src/app.rs", "prompt_for_paths"]}
   ],
-  "known": [
-    {"host": "desktop", "ids": ["undo@plain", "redo@edited"], "press": ["click", "touch", "enter", "space"], "rule": "enabled", "why": "The button looks and works like any other while there is nothing to undo or redo."},
-    {"host": "web", "ids": ["undo@plain", "redo@edited"], "press": ["click", "touch", "enter", "space"], "rule": "enabled", "why": "The button looks and works like any other while there is nothing to undo or redo."},
-    {"host": "web", "ids": ["save@edited"], "press": ["enter", "space"], "rule": "focus=page", "why": "Once it is saved the button is off, and the focus is lost with it."},
-    {"host": "desktop", "ids": ["navigation@plain"], "press": ["click", "touch"], "rule": "focus=page", "why": "The page list opens without the focus; on the web it goes to the open page in it."},
-    {"host": "desktop", "ids": ["navigation@plain"], "press": ["enter", "space"], "rule": "focus=navigation", "why": "The page list opens without the focus; on the web it goes to the open page in it."},
-    {"host": "desktop", "ids": ["section@list", "expand@list"], "press": ["click", "touch"], "rule": "focus=page", "why": "A click on a section takes the focus to the page, one on a page row leaves it in the list."},
-    {"host": "desktop", "ids": ["settings@settings"], "press": ["click", "touch"], "rule": "focus=settings", "why": "The button keeps the focus after a click, all others leave it to the page."},
-    {"host": "desktop", "ids": ["details@sync-menu"], "press": ["enter", "space"], "rule": "focus=sync", "why": "The panel opens without the focus; on the web it goes to its close button."},
-    {"host": "web", "ids": ["here@here"], "press": ["click", "touch"], "rule": "focus=page", "why": "A press on the section that stays on top leaves the focus on the page, one on a row takes it to the list."}
-  ]
+  "known": []
 }

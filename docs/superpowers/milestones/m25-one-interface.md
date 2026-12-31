@@ -34,7 +34,7 @@ Pressing every control found five mistakes that are repaired (2026-12-31):
   as the key does not reach the button, but it acts when the key goes down and a held Enter or Space chooses the same
   again; that goes with the shared choice (M25-4).
 
-The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-3, M25-4, M26-3 and M18-17.
+The other mistakes are in M25-3, M25-4, M26-3 and M18-17.
 
 ### M25-2 Values
 
@@ -52,27 +52,24 @@ The size of a control for a finger is still 40 px on the web, not 44: with the l
 
 Status: open. Which regions, commands and overlays there are at which size is decided in Rust.
 
-Also decided once here, in the shared crate, not repaired per host before (found 2026-12-31 by pressing every control on
-both hosts; "keys" means Enter or Space on the control):
+Where the focus goes (done; the rule is `oxnote-ui/src/focus.rs`, its cases `contracts/focus.json`; web and desktop follow
+it, the same mistakes on both had been found by pressing every control):
 
-- **Focus after the page list opens** (its button in the title bar). Desktop: stays on the button after keys, goes to the
-  page after a click. Web: goes to the open page in the list.
-- **Focus after the sync panel opens** by "Show details". Desktop: goes back to the sync button after keys. Web: goes to
-  the close button of the panel.
-- **Focus after a press on a section** (or its arrow) in the page list. Desktop: goes to the page, while a press on a page
-  row leaves it in the list. Web: stays in the list for both; only the section that stays on top while the list scrolls
-  leaves it on the page. The desktop has no such line.
-- **Focus after the settings button closes Settings.** Desktop: a click leaves it on that button, which no other button
-  does. Web: the question does not come up, Settings is a dialog over the button.
-- **Focus after Save by keys.** Web: the button is off once all is saved, and the focus is lost with it. Desktop: there is
-  no Save button, and Ctrl+S leaves the focus where it is.
-- **Controls that keys do not reach.** Desktop: the window buttons (the system has keys for them), the arrow of a section
-  (Left and Right on the row do it), the sync button while its menu is open (Escape closes it). Web: the arrow of a
-  section (as above), "+" on a row (its menu does it), the section on top of the list and its "+" (they repeat a row), the
-  sync button while its menu is open (Escape), and Space on the licence link, which scrolls as on any page. To decide:
-  whether that is the rule everywhere.
-- **Tab while Settings is open.** Desktop: goes on to the rest of the window, Settings is a panel in it. Web: stays inside,
-  Settings is a dialog.
+- What opens by keys takes the focus (the open page's row, the first control of the panel), what opens by a click leaves
+  it on the page. A menu and Settings take it either way, as they take all keys.
+- What closes gives it back to the control that opened it after keys, to the page after a click. A menu that came up at a
+  place gives it back to what had it.
+- A press in the page list leaves it in the list. An open text box keeps it.
+- A control that turns off or goes away gives it to the page, on the web too, where nothing had it then.
+- Tab comes to every control but those whose work a key does already: the arrow of a section (Left and Right on its row),
+  "+" on a row (its menu), the section on top of the list and its "+" (they repeat a row), the sync button while its menu
+  is open (Escape), the window buttons (the system has keys). Space on the licence link scrolls, as on any page.
+- Tab stays inside what covers the whole window or is a dialog: always in Settings on the web, on the desktop where the
+  panel leaves nothing of the window beside it.
+- The sync panel of the desktop has a button to close it, as the web's has.
+
+Still to decide once here:
+
 - **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of
   the ninth. Web: the row keeps room for its title.
 
@@ -80,10 +77,7 @@ both hosts; "keys" means Enter or Space on the control):
 
 Status: open. Button, toggle, choice, tooltip, menu, card, notice; tool bar and title bar are built from them.
 
-Decided once here as well:
-
-- **Undo and Redo with nothing to undo or redo.** Desktop and web: both buttons look, press and take Tab as always and do
-  nothing. The menu of the page on the web does show them as off.
+Done: Undo and Redo are off, on desktop and web, while there is nothing to undo or redo.
 
 ### M25-5 Field, list row, dialog
 

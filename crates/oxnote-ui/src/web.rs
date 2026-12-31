@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use crate::focus::{Event, goes};
 use crate::hint::look;
 use crate::icons::{Icon, STROKE_WIDTH};
 use crate::motion::{self, morph};
@@ -157,6 +158,13 @@ pub fn js() -> String {
     let _ = writeln!(out, "  {name}: {value},");
   }
   let _ = writeln!(out, "}};\nexport const LONG_PRESS_MS = {};", motion::LONG_PRESS_MS);
+  // by a pointer, by keys
+  let _ = writeln!(out, "export const FOCUS = {{");
+  for event in Event::ALL {
+    let [pointer, keys] = [false, true].map(|keys| goes(event, keys).name());
+    let _ = writeln!(out, "  {}: [\"{pointer}\", \"{keys}\"],", event.name());
+  }
+  let _ = writeln!(out, "}};");
   out
 }
 
@@ -217,6 +225,7 @@ mod tests {
       assert!(js.contains(&format!("\n  {}: \"{}\",\n", icon.name(), icon.path())));
     }
     assert!(js.contains("\n  goneBlurPx: 1.5,\n") && js.contains("\n  lostStem: [180, 170],\n"));
-    assert!(js.ends_with("\nexport const LONG_PRESS_MS = 500;\n"));
+    assert!(js.contains("\nexport const LONG_PRESS_MS = 500;\n"));
+    assert!(js.contains("\n  closes: [\"page\", \"opener\"],\n"));
   }
 }

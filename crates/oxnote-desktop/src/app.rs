@@ -29,6 +29,7 @@ use oxnote_editor::{
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
+use oxnote_ui::focus::{Event, Goes, goes};
 use oxnote_ui::hint::Side;
 use oxnote_ui::values::size;
 use press::OnPress;
@@ -331,6 +332,7 @@ struct Viewer {
   settings_panel: Rc<RefCell<Option<Bounds<Pixels>>>>,
   settings_items: Rc<RefCell<NamedBounds>>,
   sync_focus: FocusHandle,
+  sync_close_focus: FocusHandle,
   touch_focus: FocusHandle,
   card_focus: [FocusHandle; 4],
   settings_button_focus: FocusHandle,
@@ -3121,9 +3123,16 @@ impl Viewer {
     cx.notify();
   }
 
+  /// Where the focus goes after `event`: `there` is what opened or was pressed, or what had opened it.
+  fn move_focus(&self, event: Event, keys: bool, there: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
+    let there = there.filter(|_| goes(event, keys) != Goes::Page);
+    window.focus(there.unwrap_or(&self.focus), cx);
+  }
+
   fn toggle_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let watch = self.watch;
-    self.lay_out_by(window, cx, move |this, _, cx| {
+    let keys = window.last_input_was_keyboard();
+    self.lay_out_by(window, cx, move |this, window, cx| {
       // another notebook by now
       if this.watch != watch {
         return;
@@ -3133,6 +3142,9 @@ impl Viewer {
         this.dismiss_settings();
         this.update_sync();
         this.present_losses();
+        this.move_focus(Event::PanelOpens, keys, Some(&this.sync_close_focus), window, cx);
+      } else {
+        this.move_focus(Event::Closes, keys, Some(&this.sync_focus), window, cx);
       }
       this.redraw = true;
       cx.notify();
@@ -3140,11 +3152,28 @@ impl Viewer {
   }
 
   fn toggle_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    self.lay_out_by(window, cx, |this, _, cx| {
+    let keys = window.last_input_was_keyboard();
+    self.lay_out_by(window, cx, move |this, window, cx| {
       this.hide_nav = this.nav_shown();
       this.dismiss_settings();
       if this.narrow {
         this.sync_open = false;
+      }
+      if !this.hide_nav {
+        let row = this.selected.map(RowKind::Page);
+        let tree = this.doc.as_mut().map(|d| &mut d.tree).filter(|t| !t.visible.is_empty());
+        let list = tree.map(|tree| {
+          if let Some(row) = row.filter(|_| keys) {
+            tree.go_to(row);
+            let nearest = gpui::ScrollStrategy::Nearest;
+            this.tree_scroll.scroll_to_item(tree.cursor, nearest);
+          }
+          &this.tree_focus
+        });
+        this.move_focus(Event::ListOpens, keys, list, window, cx);
+      } else if keys || !this.tree_focus.is_focused(window) {
+        // else it goes with the list, see `on_focus_lost`
+        this.move_focus(Event::Closes, keys, Some(&this.nav_focus), window, cx);
       }
       this.redraw = true;
       cx.notify();
@@ -3159,6 +3188,7 @@ impl Viewer {
       }
       if this.sync_open {
         this.sync_open = false;
+        this.move_focus(Event::Closes, true, Some(&this.sync_focus), window, cx);
         this.redraw = true;
       } else {
         this.more = false;
@@ -3186,6 +3216,9 @@ impl Viewer {
   pub(super) fn focused_control_name(&self, window: &Window) -> Option<&'static str> {
     if self.sync_focus.is_focused(window) {
       return Some("sync");
+    }
+    if self.sync_close_focus.is_focused(window) {
+      return Some("close_sync");
     }
     if self.touch_focus.is_focused(window) {
       return Some("touch");
@@ -3250,32 +3283,56 @@ impl Viewer {
     } else {
       window.focused(cx)
     };
-    window.focus(&self.settings_option_focus[self.pressure_index()], cx);
+    let first = &self.settings_option_focus[self.pressure_index()];
+    self.move_focus(
+      Event::SettingsOpen,
+      window.last_input_was_keyboard(),
+      Some(first),
+      window,
+      cx,
+    );
     self.redraw = true;
     cx.notify();
   }
 
-  fn close_settings(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+  fn close_settings(&mut self, keys: bool, window: &mut Window, cx: &mut Context<Self>) {
     let target = self.settings_return_focus.take();
-    let had_option_focus = self.focused_pressure_index(window).is_some();
     self.dismiss_settings();
-    if restore_focus {
-      let back = target
-        .filter(|opener| {
-          // Settings temporarily hides the tree on narrow windows.
-          if opener == &self.tree_focus {
-            !self.hide_nav && self.doc.as_ref().is_some_and(|doc| !doc.tree.visible.is_empty())
-          } else {
-            opener.is_rendered(window)
-          }
-        })
-        .unwrap_or_else(|| self.settings_button_focus.clone());
-      window.focus(&back, cx);
-    } else if had_option_focus || !self.focus.is_focused(window) {
-      window.focus(&self.focus, cx);
-    }
+    let back = target.filter(|opener| {
+      // Settings temporarily hides the tree on narrow windows.
+      if opener == &self.tree_focus {
+        !self.hide_nav && self.doc.as_ref().is_some_and(|doc| !doc.tree.visible.is_empty())
+      } else {
+        opener.is_rendered(window)
+      }
+    });
+    let back = back.as_ref().unwrap_or(&self.settings_button_focus);
+    self.move_focus(Event::Closes, keys, Some(back), window, cx);
     self.redraw = true;
     cx.notify();
+  }
+
+  /// To the next control, or the one before. Settings that leave nothing of the window beside them keep it inside.
+  fn tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let all = window.viewport_size().width - px(1.);
+    let covers = self.settings_open && self.settings_panel.borrow().is_some_and(|b| b.size.width >= all);
+    loop {
+      if back {
+        window.focus_prev(cx);
+      } else {
+        window.focus_next(cx);
+      }
+      if !covers || self.settings_focus.contains_focused(window, cx) {
+        break;
+      }
+    }
+    cx.notify();
+  }
+
+  /// Whether there is something to undo and to redo.
+  fn history(&self) -> [bool; 2] {
+    let editor = self.doc.as_ref().map(|d| &d.editor);
+    editor.map_or([false; 2], |e| [e.can_undo(), e.can_redo()])
   }
 
   fn released_beside_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3285,9 +3342,10 @@ impl Viewer {
   }
 
   fn toggle_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let keys = window.last_input_was_keyboard();
     self.lay_out_by(window, cx, move |this, window, cx| {
       if this.settings_open {
-        this.close_settings(true, window, cx);
+        this.close_settings(keys, window, cx);
       } else {
         this.open_settings(from_button, window, cx);
       }
@@ -3724,9 +3782,35 @@ impl Viewer {
       .gap_1()
       .child(
         div()
-          .text_size(px(16.))
-          .font_weight(gpui::FontWeight::SEMIBOLD)
-          .child(msg::sync(self.lang)),
+          .flex()
+          .flex_none()
+          .items_center()
+          .child(
+            div()
+              .flex_1()
+              .text_size(px(16.))
+              .font_weight(gpui::FontWeight::SEMIBOLD)
+              .child(msg::sync(self.lang)),
+          )
+          .child(hints::hinted(
+            // big enough for a finger, in the corner
+            p.button("close-sync", "")
+              .aria_label(msg::close_sync(self.lang))
+              .track_focus(&self.sync_close_focus)
+              .size(px(size::TARGET_TOUCH))
+              .px_0()
+              .mt(px(-8.))
+              .mr(px(-8.))
+              .on_press(
+                "close-sync:0",
+                cx.listener(|this, _, window, cx| this.toggle_sync(window, cx)),
+              ),
+            ("close-sync", 0),
+            msg::close_sync(self.lang),
+            None,
+            (Side::Below, 2.),
+            cx,
+          )),
       )
       .child(div().pb_1().child(summary))
       .when(show_seen || show_retry, |d| {
@@ -4422,7 +4506,7 @@ impl Viewer {
   }
 
   /// The commands of the title bar and of the row that More opens: with their keys at the right, else with tooltips.
-  fn commands(&self, show_keys: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+  fn commands(&self, show_keys: bool, [undo, redo]: [bool; 2], cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let (p, lang) = (self.palette(), self.lang);
     let command =
       |button: gpui::Stateful<gpui::Div>, id: &'static str, label: &'static str, action, cx: &Context<Self>| {
@@ -4445,8 +4529,9 @@ impl Viewer {
           false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
         }
       };
-    let button = |id: &'static str, label: &'static str, action: Option<Action>, cx: &Context<Self>| {
-      command(p.button(id, label), id, label, action, cx)
+    let button = |id: &'static str, label: &'static str, action: Option<Action>, on: bool, cx: &Context<Self>| {
+      let button = if on { p.button(id, label) } else { p.off(id, label) };
+      command(button, id, label, action, cx)
     };
     div()
       .on_children_prepainted({
@@ -4460,17 +4545,24 @@ impl Viewer {
       .flex_wrap()
       .min_w_0()
       .child(
-        button("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), cx)
+        button("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), true, cx)
           .on_press("open-file:0", cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
       )
       .child(
-        button("open-folder", msg::cmd_open_folder(lang), Some(Action::OpenFolder), cx).on_press(
+        button(
+          "open-folder",
+          msg::cmd_open_folder(lang),
+          Some(Action::OpenFolder),
+          true,
+          cx,
+        )
+        .on_press(
           "open-folder:0",
           cx.listener(|this, _, _, cx| this.prompt_open(true, cx)),
         ),
       )
       .child(
-        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), cx).on_press(
+        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), true, cx).on_press(
           "fit:0",
           cx.listener(|this, _, window, cx| {
             this.fit_width(window);
@@ -4479,20 +4571,24 @@ impl Viewer {
         ),
       )
       .child(
-        button("insert", msg::cmd_insert(lang), None, cx)
+        button("insert", msg::cmd_insert(lang), None, true, cx)
           .on_press("insert:0", cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
       )
-      .child(button("replace-pdf", msg::cmd_replace_pdf(lang), None, cx).on_press(
-        "replace-pdf:0",
-        cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx)),
-      ))
       .child(
-        button("undo", msg::cmd_undo(lang), Some(Action::Undo), cx)
-          .on_press("undo:0", cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
+        button("replace-pdf", msg::cmd_replace_pdf(lang), None, true, cx).on_press(
+          "replace-pdf:0",
+          cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx)),
+        ),
       )
       .child(
-        button("redo", msg::cmd_redo(lang), Some(Action::Redo), cx)
-          .on_press("redo:0", cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
+        button("undo", msg::cmd_undo(lang), Some(Action::Undo), undo, cx).when(undo, |d| {
+          d.on_press("undo:0", cx.listener(|this, _, _, cx| this.queue_undo(false, cx)))
+        }),
+      )
+      .child(
+        button("redo", msg::cmd_redo(lang), Some(Action::Redo), redo, cx).when(redo, |d| {
+          d.on_press("redo:0", cx.listener(|this, _, _, cx| this.queue_redo(false, cx)))
+        }),
       )
   }
 
@@ -4933,9 +5029,17 @@ impl Viewer {
     let selected = matches!(kind, RowKind::Page(id) if Some(id) == self.selected);
     let branch = tree.rows.get(i + 1).is_some_and(|next| next.depth > row.depth);
     let expanded = !tree.collapsed.contains(&kind);
-    let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+    // the arrows go on from here, unless a text box is open: it keeps the keys
+    let pressed = |this: &Self, window: &mut Window, cx: &mut Context<Self>| {
+      if !this.editing_text() {
+        let keys = window.last_input_was_keyboard();
+        this.move_focus(Event::ListPressed, keys, Some(&this.tree_focus), window, cx);
+      }
+    };
+    let toggle = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
       if let Some(doc) = &mut this.doc {
         doc.tree.disclose(kind);
+        pressed(this, window, cx);
         cx.notify();
       }
     };
@@ -4976,7 +5080,7 @@ impl Viewer {
               .child(if expanded { "⌄" } else { "›" })
               .on_press(
                 format_args!("expand:{i}"), // i18n-ok: control id
-                cx.listener(move |this, _, _, cx| toggle(this, cx)),
+                cx.listener(move |this, _, window, cx| toggle(this, window, cx)),
               )
               .map(|d| {
                 let name = msg::toggle_item(self.lang, label);
@@ -5017,12 +5121,9 @@ impl Viewer {
                       doc.tree.go_to(kind);
                     }
                     this.select(Some(id), cx);
-                    // the arrows go on from here, unless a text that could not be saved kept its box open
-                    if !this.editing_text() {
-                      window.focus(&this.tree_focus, cx);
-                    }
+                    pressed(this, window, cx);
                   } else {
-                    toggle(this, cx)
+                    toggle(this, window, cx)
                   }
                 }),
               )
@@ -5215,14 +5316,7 @@ impl Render for Viewer {
                 this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
                 window.focus(&this.settings_option_focus[next], cx);
               }
-              ("tab", false) => {
-                if k.modifiers.shift {
-                  window.focus_prev(cx);
-                } else {
-                  window.focus_next(cx);
-                }
-                cx.notify();
-              }
+              ("tab", false) => this.tab(k.modifiers.shift, window, cx),
               _ => handled = false,
             }
             if handled {
@@ -5253,12 +5347,7 @@ impl Render for Viewer {
           ("escape", false) => return this.ignore_pending_text_touch(),
           ("space" | "enter", false) if !canvas_focused && !this.tree_focus.is_focused(window) => return,
           ("tab", false) if place != KeyPlace::TextBox => {
-            if k.modifiers.shift {
-              window.focus_prev(cx);
-            } else {
-              window.focus_next(cx);
-            }
-            return cx.notify();
+            return this.tab(k.modifiers.shift, window, cx);
           }
           _ => {}
         }
@@ -5301,7 +5390,8 @@ impl Render for Viewer {
       .child(title_bar)
       .when(cfg!(any(windows, gui_test)), |d| d.child(self.caption_areas(cx)))
       .when(compact && self.more, |d| {
-        d.child(self.commands(window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT), cx))
+        let keys = window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT);
+        d.child(self.commands(keys, self.history(), cx))
       })
       .children(top)
       .child(
@@ -5525,6 +5615,7 @@ pub fn run(mut opts: Options) {
               settings_panel: Rc::default(),
               settings_items: Rc::default(),
               sync_focus: cx.focus_handle().tab_stop(true).tab_index(10),
+              sync_close_focus: cx.focus_handle().tab_stop(true).tab_index(10),
               touch_focus: cx.focus_handle().tab_stop(true).tab_index(10),
               card_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(false)),
               settings_button_focus: cx.focus_handle().tab_stop(true).tab_index(1),

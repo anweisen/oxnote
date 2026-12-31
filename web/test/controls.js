@@ -133,7 +133,8 @@ async function install(controls) {
     const self = el && (el === at || el.contains(at) || (el.dataset.choice && el.dataset.choice === at.dataset.choice));
     if (at.closest("#settings")) return ["in-settings", id, ...(self ? ["self"] : [])];
     if (at.closest("#tree")) return ["list"];
-    if (at === document.body || at.closest("#stage")) return ["page"];
+    if (at === document.body) return ["nothing"];
+    if (at.closest("#stage")) return ["page"];
     // a pointer leaves the focus on a button, the keys are for the page
     if (!focusedByKey() && !at.matches("input")) return ["page"];
     return [id, ...(self ? ["self"] : [])];
@@ -344,8 +345,8 @@ async function enter(page, state, control) {
       radio.onchange();
     }
     const undone = state.startsWith("undone");
-    for (let steps = 0; !undone && viewer.can_undo(); viewer.undo()) if (++steps > 100) throw Error("undo has no end");
-    document.activeElement.blur();
+    for (let steps = 0; !undone && viewer.can_undo(); $("#undo").click()) if (++steps > 100) throw Error("undo has no end");
+    $("#stage").focus();
   }, [state, control]);
   const right = async (at) => {
     // a click on an element waits until it stands still, and a list may still move after an undo
@@ -409,13 +410,17 @@ async function enter(page, state, control) {
     const own = viewer.sync_status.bind(viewer);
     const id = Math.random().toString(16).slice(2).padEnd(32, "0").slice(0, 32);
     window.__press.conflict = id;
+    let marked = false;
     // the folder has no such conflict
-    viewer.mark_conflicts_seen = (chunks, ids) => viewer.join_conflicts(JSON.stringify([...JSON.parse(chunks), ids]));
+    viewer.mark_conflicts_seen = (chunks, ids) => {
+      marked = true;
+      return viewer.join_conflicts(JSON.stringify([...JSON.parse(chunks), ids]));
+    };
     viewer.presented_conflicts = () => JSON.stringify({ ids: [id] });
     viewer.sync_status = (...args) => {
       const status = JSON.parse(own(...args));
-      status.actions?.unshift({ id: action, icon: action === "retry" ? "sync" : "tick", label: action });
-      return JSON.stringify({ ...status, can_mark_seen: action === "mark_seen" });
+      if (!marked) status.actions?.unshift({ id: action, icon: action === "retry" ? "sync" : "tick", label: action });
+      return JSON.stringify({ ...status, can_mark_seen: action === "mark_seen" && !marked });
     };
   }, action);
   const settings = async (category) => {
@@ -432,7 +437,7 @@ async function enter(page, state, control) {
     case "undone":
     case "undone-menu":
       await stroke();
-      await page.evaluate(() => window.oxnote.viewer().undo());
+      await page.evaluate(() => document.querySelector("#undo").click());
       if (state === "undone-menu") await right(await blank());
       break;
     case "moved":

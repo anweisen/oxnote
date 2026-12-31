@@ -1387,8 +1387,6 @@ server.listen(0, async () => {
       pausedTries.push([tool, await pausedPage.textContent("#status")]);
     }
     for (const [label, action] of [
-      ["undo", () => pausedPage.click("#undo")],
-      ["redo", () => pausedPage.click("#redo")],
       ["insert", async () => dropFile(pausedPage, "dot.png", png)],
     ]) {
       await pausedPage.evaluate(() => (document.getElementById("status").textContent = ""));
@@ -1397,7 +1395,9 @@ server.listen(0, async () => {
       pausedTries.push([label, await pausedPage.textContent("#status")]);
     }
     const notRefused = pausedTries.filter(([, s]) => s !== refusal);
-    check(notRefused.length === 0, `eraser, lasso, text, undo, redo and insert are refused: ${notRefused.join(" | ")}`);
+    check(notRefused.length === 0, `eraser, lasso, text and insert are refused: ${notRefused.join(" | ")}`);
+    const off = await pausedPage.isDisabled("#undo") && await pausedPage.isDisabled("#redo");
+    check(off, "undo and redo are off, as nothing was changed");
     const editing = await pausedPage.evaluate(() => window.oxnote.viewer().editing_text());
     check(!editing, "no text box opens while edits are paused");
     const pausedChanged = await pausedPage.evaluate(() => window.oxnote.viewer().changed_files());
@@ -1590,9 +1590,9 @@ server.listen(0, async () => {
       await hold.keyboard.press("Control+z");
       const none = await afterHold();
       // a key, or the button with Enter, held on past the lift does not take back the stroke just written
-      await line(20, 10, true);
       for (const key of ["z", "Enter"]) {
         const button = key === "Enter";
+        await line(20, 10, true);
         await line(60, 5, false);
         if (button) await hold.focus("#undo");
         else await hold.keyboard.down("Control");

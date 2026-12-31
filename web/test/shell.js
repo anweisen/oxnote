@@ -408,8 +408,17 @@ const cases = {
     await page.click("#sync-button");
     await page.waitForSelector("#menu");
     await page.locator("#menu button").last().click();
-    assert.equal((await focused(page)).id, "close-sync", "opened by the user");
-    await page.keyboard.press("Escape");
+    assert.equal((await focused(page)).id, "stage", "opened by a click");
+    await page.click("#close-sync");
+    assert.equal((await focused(page)).id, "stage", "closed by a click");
+    await page.locator("#sync-button").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#menu");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    assert.equal((await focused(page)).id, "close-sync", "opened by keys");
+    await page.keyboard.press("Enter");
+    assert.equal((await focused(page)).id, "sync-button", "closed by keys");
     await page.click("#t-text");
     await page.click("#canvas", { position: { x: 300, y: 500 } });
     await page.keyboard.type("ab");
@@ -425,6 +434,39 @@ const cases = {
     await page.setViewportSize({ width: 800, height: 800 });
     await painted(page);
     assert.equal((await focused(page)).id, "text-input", "nor does a smaller window take it");
+  },
+
+  async "typing keeps the focus while Undo and Redo turn on and off"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    const off = () => page.evaluate(() => ["undo", "redo"].map((id) => document.getElementById(id).disabled));
+    const typing = async (why) => assert.equal((await focused(page)).id, "text-input", why);
+    assert.deepEqual(await off(), [true, true]);
+    await page.click("#t-text");
+    await page.click("#canvas", { position: { x: 300, y: 500 } });
+    await typing("a new text box");
+    const [undo, redo] = [await page.locator("#undo").boundingBox(), await page.locator("#redo").boundingBox()];
+    const press = (b) => page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+    await press(redo);
+    await typing("a press on a button that is off");
+    await page.keyboard.type("ab");
+    await page.waitForFunction(() => !document.getElementById("undo").disabled);
+    await typing("Undo turned on");
+    await press(redo);
+    await typing("a press on Redo, still off");
+    for (let i = 0; i < 9 && !(await off())[0]; i++) {
+      await page.keyboard.press("Control+z");
+      await painted(page);
+    }
+    assert.deepEqual(await off(), [true, false]);
+    assert.notEqual((await focused(page)).id, "", "Undo turned off");
+    // by keys on the button itself: the last step turns it off under the focus
+    await page.locator("#redo").focus();
+    for (let i = 0; i < 9 && !(await off())[1]; i++) {
+      await page.keyboard.press("Enter");
+      await painted(page);
+    }
+    assert.deepEqual(await off(), [false, true]);
+    assert.ok(["stage", "text-input"].includes((await focused(page)).id), JSON.stringify(await focused(page)));
   },
 
   async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {

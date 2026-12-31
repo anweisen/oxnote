@@ -1,12 +1,12 @@
 // Everything around the canvas: the bars, the page list, the menus and what they do. `main.js` has the notebook.
-import { focusedByKey, keysOf } from "./keys.js";
+import { focusedByKey, focusOn, focusPage, keysOf, moveFocus } from "./keys.js";
 import { icon } from "./icons.js";
 import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
 import { ask, askButtons, modalOpen } from "./modal.js";
 import { notice, solved } from "./notices.js";
 import { chooseDock, relabelSettings, settingsInput } from "./settings.js";
 import {
-  currentItem, focusTree, foldAll, itemOf, nameOf, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
+  currentItem, focusTree, foldAll, itemOf, nameOf, openRow, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
   pathOf, writeOpen,
 } from "./tree.js";
 
@@ -40,7 +40,7 @@ function navigation(open) {
   visit = null;
   pane.classList.remove("over");
   if (open === !pane.hidden) return;
-  if (!open && pane.contains(document.activeElement)) $("navigation").focus();
+  if (!open && pane.contains(document.activeElement)) moveFocus("closes", { opener: () => $("navigation") });
   paneShown(open);
   $("navigation").setAttribute("aria-expanded", open);
 }
@@ -59,8 +59,8 @@ function leavePane(to = null) {
   const { from } = visit;
   visit = null;
   if (pane.contains(document.activeElement)) {
-    document.activeElement.blur();
-    if (!to && from.isConnected) from.focus({ preventScroll: true });
+    if (to) document.activeElement.blur();
+    else focusOn(from);
   }
   navigation(false);
 }
@@ -518,19 +518,28 @@ export function shell(actions) {
     if (e.relatedTarget && e.target.isConnected && !e.target.closest(".editing")) leavePane(e.relatedTarget);
   });
   $("new-page").onclick = newPage;
+  // beside the controls the browser would take the focus away from everything
+  for (const bar of [document.querySelector("header"), $("dock")]) {
+    bar.addEventListener("mousedown", (e) => {
+      if (e.target.closest("button:enabled, label")) return;
+      e.preventDefault();
+      focusPage();
+    });
+  }
   resizePane();
   navigation(!narrow.matches);
   narrow.onchange = () => navigation(!narrow.matches);
   $("navigation").onclick = () => {
     if (overlay.matches && pane.hidden) app.closePanels();
-    navigation(pane.hidden);
-    if (!pane.hidden) focusTree();
+    const opens = pane.hidden;
+    navigation(opens);
+    moveFocus(opens ? "listOpens" : "closes", { inside: openRow, opener: () => $("navigation") });
   };
   window.addEventListener("pointerdown", (e) => {
     const drawer = narrow.matches && !pane.hidden && !modalOpen();
     // the page takes this press: no focus moves for it
     if (visit && !narrow.matches && !e.target.closest("#navigation, #pane, #menu, dialog")) {
-      if (pane.contains(document.activeElement)) document.activeElement.blur();
+      if (pane.contains(document.activeElement)) focusPage();
       return leavePane(e.target);
     }
     if (!drawer || e.target.closest("#navigation, #pane, #menu")) return;
@@ -555,7 +564,7 @@ export function shell(actions) {
         }
       }
     }
-    if (e.key === "Escape" && narrow.matches && e.target.closest("#pane, #navigation") && !pane.hidden) {
+    if (e.key === "Escape" && narrow.matches && !pane.hidden && e.target.closest("#pane, #navigation, #stage:focus")) {
       navigation(false);
       e.preventDefault();
     }

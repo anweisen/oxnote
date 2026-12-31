@@ -61,7 +61,7 @@
     {"id": "seen", "state": "menu", "web": "#menu>button:not(:last-child)", "desktop": "mark_seen", "sync": "seen"},
     {"id": "panel-retry", "state": "sync", "web": "#sync-actions>[data-sync-action=retry]", "desktop": "sync-panel-retry", "sync": "retry"},
     {"id": "panel-seen", "state": "sync", "web": "#sync-actions>[data-sync-action=mark_seen]", "desktop": "sync-panel-seen", "sync": "seen"},
-    {"id": "close-sync", "state": "sync", "web": "#close-sync", "desktop": null, "missing": "Desktop toggles Sync."},
+    {"id": "close-sync", "state": "sync", "web": "#close-sync", "desktop": "close-sync:0"},
     {"id": "sync-panel", "state": "sync", "web": "#sync", "desktop": "sync-panel", "region": true},
     {"id": "rename", "state": "rename", "web": ".entry.editing>input", "desktop": null, "missing": "Desktop has no rename field."},
     {"id": "answer-no", "state": "question", "web": "#ask button[value='']", "desktop": null, "missing": "Desktop asks nothing: it has no commands that delete pages."},

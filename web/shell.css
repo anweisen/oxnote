@@ -60,7 +60,7 @@ svg { flex: none; width: var(--icon); height: var(--icon); pointer-events: none;
 :is(button.on, button[aria-pressed="true"]) { color: var(--on); background: var(--sel); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .field input:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-#options:focus, #menu:focus { outline: none; }
+#options:focus, #menu:focus, #stage:focus { outline: none; }
 .plain, .danger { border-radius: var(--radius); padding-inline: 12px; }
 .plain { box-shadow: inset 0 0 0 1px var(--line); }
 .danger { background: var(--bad-fill); color: #fff; }

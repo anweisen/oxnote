@@ -108,7 +108,7 @@ const cases = {
       await page.keyboard.press("Enter");
       await closed("Enter");
       assert.equal(await page.textContent("#identity"), `By key ${width}`);
-      assert.ok(await page.evaluate(() => document.activeElement === document.body), "the focus is back on the page");
+      assert.ok(await page.evaluate(() => document.activeElement.id === "stage"), "the focus is back on the page");
       await page.locator("#canvas").click({ button: "right" });
       await menuItem(page, "New page").click();
       await page.keyboard.type("dropped");

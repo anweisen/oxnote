@@ -940,6 +940,7 @@ const cases = {
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => !document.querySelector(".notice"));
     assert.deepEqual(await page.evaluate(() => window.__errors), []);
+    assert.equal((await focused(page)).id, "stage", "the page has the focus of a notice that is gone");
   },
 
   async "the timer of a notice that is gone takes no other one away"(page) {

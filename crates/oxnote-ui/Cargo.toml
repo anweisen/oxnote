@@ -13,5 +13,8 @@ oxnote-i18n.workspace = true
 oxnote-store.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

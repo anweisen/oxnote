@@ -1,6 +1,7 @@
 // What the app's dialogs share: a press on the backdrop closes only if it began and ended there, Escape is asked for
 // first, Tab stays inside, and no press or key gets through to the page.
 import { dismissHint } from "./hints.js";
+import { focusOn } from "./keys.js";
 import { closeMenu } from "./menu.js";
 
 /** @returns {any} */
@@ -105,6 +106,8 @@ export async function ask(title, text, action, { cancel = () => t.cancel, other 
     dialog.onclose = () => dialog.open || go();
   });
   mine.shown = false;
+  // the browser gave it back to what had it, which may have been nothing
+  focusOn(document.activeElement);
   answer();
   return dialog.returnValue;
 }

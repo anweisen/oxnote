@@ -113,8 +113,8 @@
       data-i18n-description="insert_title" data-i18n="cmd_insert_web"><input id="insert-file" type="file" multiple
       accept="image/*,.pdf" disabled hidden></label>
     <button id="save" data-i18n-aria="save" data-action="Save" data-i18n-hint="save" data-icon="save" disabled><span data-i18n="save"></span></button>
-    <button id="undo" data-action="Undo" data-icon="undo" data-i18n-hint="cmd_undo"></button>
-    <button id="redo" data-action="Redo" data-icon="redo" data-i18n-hint="cmd_redo"></button>
+    <button id="undo" disabled data-action="Undo" data-icon="undo" data-i18n-hint="cmd_undo"></button>
+    <button id="redo" disabled data-action="Redo" data-icon="redo" data-i18n-hint="cmd_redo"></button>
     <button id="fit" data-action="FitWidth" data-icon="fit" data-i18n-hint="cmd_fit_width"></button>
   </div>
   <div id="title"><strong id="identity">oxnote</strong><span id="access" hidden></span></div>
@@ -162,7 +162,7 @@
     <div id="resize" role="separator" tabindex="0" aria-orientation="vertical" data-i18n-aria="page_list_width"
       aria-controls="pane"></div>
   </nav>
-  <div id="stage">
+  <div id="stage" tabindex="-1" role="group" data-i18n-aria="page">
     <canvas id="canvas"></canvas>
     <textarea id="text-input" tabindex="-1" data-i18n-aria="text_box" autocomplete="off" autocapitalize="off"
       spellcheck="false"></textarea>

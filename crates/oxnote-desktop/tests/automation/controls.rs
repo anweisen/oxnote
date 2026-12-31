@@ -552,7 +552,12 @@ fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Val
     t.mouse(&["up"], at.unwrap(), button, "touch");
   }
   t.idle();
-  let (now, s) = t.read();
+  let (mut now, mut s) = t.read();
+  // what went away under the focus gives it on with the frame after
+  let wanted = &control.focus[usize::from(by_key)];
+  while !focused(&s, key).contains(wanted) && start.elapsed() < PAUSE {
+    (now, s) = t.read();
+  }
   let mut own = String::new();
   if control.effect != "nothing" {
     let (still, name) = met(&control.effect, one, &before, &now);
@@ -683,10 +688,14 @@ fn press_each(t: &mut Test, controls: &[Control], control: &Control, how: &str, 
     }
     // Tab goes past what is off
     if control.disabled {
-      if t.reach(control, key) {
+      let on = t.reach(control, key);
+      if on {
         fail("enabled", String::new());
       }
       t.ask(json!({"cmd": "tab_to", "key": "page"}));
+      if !on && KEYS.contains(&how) {
+        continue;
+      }
     }
     let one = family.then(|| control.value(key));
     let outcome = match press(t, control, key, how, one.as_ref()) {

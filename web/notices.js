@@ -1,6 +1,7 @@
 // Short messages over the lower edge of the page. Results leave by themselves, problems stay until they are dismissed
 // or solved. Nothing new appears while a pointer is down on the page.
 import { icon } from "./icons.js";
+import { moveFocus } from "./keys.js";
 
 const STAY_MS = 4000;
 const { t } = window.oxLang;
@@ -95,7 +96,10 @@ function put(text, problem, about, action) {
   entry.draw();
   shown.set(about, entry);
   if (!problem) entry.stay();
-  if (old) old.el.replaceWith(el);
+  if (old) {
+    letGo(old.el);
+    old.el.replaceWith(el);
+  }
   else box.append(el);
 }
 
@@ -103,11 +107,14 @@ window.addEventListener("oxnote-language", () => {
   for (const { draw } of shown.values()) draw();
 });
 
-// false if it is `entry` no more: its buttons are there, and have the focus, until it is gone
+const letGo = (el) => el.contains(document.activeElement) && moveFocus("turnsOff");
+
+// false if it is `entry` no more: its buttons are there until it is gone
 function leave(about, entry = shown.get(about)) {
   if (shown.get(about) !== entry) return false;
   clearTimeout(entry.timer);
   shown.delete(about);
+  letGo(entry.el);
   entry.el.classList.add("leaving");
   setTimeout(() => entry.el.remove(), 200);
   return true;

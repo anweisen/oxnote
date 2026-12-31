@@ -11,6 +11,7 @@ use gpui::{
 };
 use oxnote_editor::route::TouchMode;
 use oxnote_i18n::{Lang, format};
+use oxnote_ui::focus::Event;
 use oxnote_ui::icons::Icon;
 use oxnote_ui::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_action, sync_menu_actions, touch_menu_entries};
 use oxnote_ui::motion;
@@ -51,7 +52,8 @@ pub(super) struct CardState {
   pub long_press: Option<gpui::Task<()>>,
   pub long_pressed: bool,
   pub origin: Option<gpui::Point<Pixels>>,
-  back: Option<FocusHandle>,
+  /// The control that opened it.
+  opener: Option<FocusHandle>,
   focus_pending: bool,
 }
 
@@ -65,7 +67,7 @@ impl Default for CardState {
       long_press: None,
       long_pressed: false,
       origin: None,
-      back: None,
+      opener: None,
       focus_pending: false,
     }
   }
@@ -200,8 +202,14 @@ impl Viewer {
 
   fn dismiss_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.close_card(cx);
-    if let Some(back) = self.card.back.take() {
-      window.focus(&back, cx);
+    if let Some(opener) = self.card.opener.take() {
+      self.move_focus(
+        Event::Closes,
+        window.last_input_was_keyboard(),
+        Some(&opener),
+        window,
+        cx,
+      );
     }
   }
 
@@ -500,26 +508,28 @@ impl Viewer {
   pub(super) fn card_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let kind = self.card.kind;
     if kind == CardKind::None {
-      if let Some(back) = self.card.back.take()
+      if let Some(opener) = self.card.opener.take()
         && self.card_focus.iter().any(|f| f.is_focused(window))
       {
-        window.focus(&back, cx);
+        self.move_focus(
+          Event::Closes,
+          window.last_input_was_keyboard(),
+          Some(&opener),
+          window,
+          cx,
+        );
       }
       return div().into_any_element();
     }
     if self.card.focus_pending {
       self.card.focus_pending = false;
-      if let Some(focused) = window.focused(cx) {
-        if !self.card_focus.iter().any(|f| f == &focused) {
-          self.card.back = Some(focused);
-        }
-      } else if self.card.back.is_none() {
-        self.card.back = Some(self.focus.clone());
-      }
-      window.focus(&self.card_focus[0], cx);
-    } else if self.card.back.is_none() {
-      self.card.back = Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
-      window.focus(&self.card_focus[0], cx);
+      self.card.opener = match kind {
+        CardKind::Sync => Some(self.sync_focus.clone()),
+        CardKind::Touch => Some(self.touch_focus.clone()),
+        CardKind::None => None,
+      };
+      let keys = window.last_input_was_keyboard();
+      self.move_focus(Event::MenuOpens, keys, Some(&self.card_focus[0]), window, cx);
     }
     let anchor = match kind {
       CardKind::Sync => *self.sync_button.borrow(),
