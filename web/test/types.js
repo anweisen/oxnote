@@ -213,6 +213,8 @@ try {
   mkdirSync(join(dir, "test/types"), { recursive: true });
   mkdirSync(join(dir, "pkg"));
   copyFileSync("types/oxnote_web.d.ts", join(dir, "test/types/oxnote_web.d.ts"));
+  // as TypeScript: a name that is not in the values is an error only there
+  copyFileSync("../pkg/values.js", join(dir, "pkg/values.ts"));
   copyFileSync("tsconfig.json", join(dir, "test/tsconfig.json"));
   const write = (name, source) => writeFileSync(join(dir, name), source);
   write("pkg/oxnote_web.d.ts", 'export * from "pkg/oxnote_web.js"; export {default} from "pkg/oxnote_web.js";');
@@ -250,6 +252,7 @@ try {
     ["shell.js", '{ do: "indent",', '{ do: "move",', "TS2322"],
     ["settings.js", "app.touchMode()", "app.touchMod()", "TS2551"],
     ["scrollbars.js", "app.scrollTo(", "app.scrollsTo(", "TS2551"],
+    ["hints.js", "MOTION.tooltipShowMs", "MOTION.tooltipShowsMs", "TS2551"],
     ["hints.js", "tips.due(t)", "tips.dues(t)", "TS2551"],
     ["tree.js", "act.rename(", "act.renam(", "TS2551"],
     ["beat-worker.js", "return at.slice(1).map((ms, i) => ms - at[i]);", "", "TS2322"],

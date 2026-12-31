@@ -6,6 +6,8 @@ use oxnote_i18n::{Lang, msg};
 use oxnote_store::SyncState;
 use serde::{Deserialize, Serialize};
 
+use crate::icons::Icon;
+
 /// Which host actions are available for the open notebook's sync menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncMenuCaps {
@@ -30,13 +32,13 @@ pub enum SyncAction {
 }
 
 impl SyncAction {
-  pub const fn icon_name(self) -> &'static str {
+  pub const fn icon(self) -> Icon {
     match self {
-      Self::MarkSeen => "tick",
-      Self::Retry => "sync",
-      Self::KeepInFolder => "folder",
-      Self::ExportCopy => "copy",
-      Self::ShowDetails => "info",
+      Self::MarkSeen => Icon::Tick,
+      Self::Retry => Icon::Sync,
+      Self::KeepInFolder => Icon::Folder,
+      Self::ExportCopy => Icon::Copy,
+      Self::ShowDetails => Icon::Info,
     }
   }
 }

@@ -1,10 +1,10 @@
 // The app's one menu, and what asks for it: the right button, a long touch and the keyboard. The browser's own menu
 // never opens.
-import { MOTION, icon, morph } from "./icons.js";
+import { icon, morph } from "./icons.js";
 import { actionOf, capsOf, keysOf } from "./keys.js";
 import { modalOpen } from "./modal.js";
+import { LONG_PRESS_MS, MOTION } from "./pkg/values.js";
 
-const LONG_PRESS_MS = 500;
 const SLOP = 6;
 
 let menu = null;

@@ -5,3 +5,5 @@ pub mod hint;
 pub mod icons;
 pub mod menus;
 pub mod motion;
+pub mod values;
+pub mod web;

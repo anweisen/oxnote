@@ -321,6 +321,58 @@ const cases = {
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).display), "flex");
   },
 
+  async "colours cached before an update give way to the new ones, each by itself"(page) {
+    const look = () => page.evaluate(() => [getComputedStyle(document.body).backgroundColor,
+      document.adoptedStyleSheets.length, document.styleSheets.length]);
+    const today = await look();
+    await page.route("**/pkg/values.css", (route) => route.request().resourceType() === "stylesheet"
+      ? route.fulfill({ contentType: "text/css", body: ":root { --panel: #123456 }" }) : route.continue());
+    let old;
+    await page.route("**/main.js", async (route) => {
+      if (route.request().resourceType() === "script") old = await look();
+      return route.continue();
+    });
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    assert.deepEqual(await look(), [today[0], 1, today[2] - 1]);
+    assert.equal(old[0], today[0], "before main.js runs");
+  },
+
+  async "without its colours the page still says in both themes that it did not load"(page) {
+    for (const [theme, text] of [["dark", "rgb(255, 255, 255)"], ["light", "rgb(0, 0, 0)"]]) {
+      const context = await page.context().browser().newContext({ colorScheme: theme });
+      const tab = await context.newPage();
+      await tab.route("**/pkg/values.css", (route) => route.fulfill({ status: 503, body: "" }));
+      await tab.goto(page.url());
+      await tab.locator("#failed").waitFor({ state: "visible" });
+      // the browser paints the ground that goes with the scheme
+      assert.deepEqual(await tab.evaluate(() => [getComputedStyle(document.documentElement).colorScheme,
+        getComputedStyle(document.querySelector("#failed span")).color]), [theme, text]);
+      await context.close();
+    }
+  },
+
+  async "the colour of the window's frame is that of the bars"(page) {
+    for (const theme of ["dark", "light"]) {
+      assert.equal(...await page.evaluate((theme) => {
+        dispatchEvent(new CustomEvent("oxnote-theme", { detail: theme }));
+        const probe = document.body.appendChild(document.createElement("i"));
+        const colors = [document.querySelector('meta[name="theme-color"]').content, "var(--rail)"].map((color) => {
+          probe.style.color = color;
+          return getComputedStyle(probe).color;
+        });
+        probe.remove();
+        return [...colors, theme];
+      }, theme));
+    }
+    const { content } = await page.evaluate(async () => {
+      const html = new DOMParser().parseFromString(await (await fetch("index.html")).text(), "text/html");
+      return { content: html.querySelector('meta[name="theme-color"]').content };
+    });
+    const values = await page.evaluate(async () => (await fetch("pkg/values.css")).text());
+    assert.equal(/--rail: (.*);/.exec(values)[1], content, "before a script has run: the dark one");
+  },
+
   async "Tab leaves an empty drawer"(page) {
     await page.setViewportSize({ width: 360, height: 800 });
     await page.click("#navigation");

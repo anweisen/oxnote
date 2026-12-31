@@ -40,6 +40,7 @@
   const pane = Number(readSaved("oxnote-pane"));
   if (pane >= 180 && pane <= 560) document.documentElement.style.setProperty("--pane", pane + "px");
 </script>
+<link rel="stylesheet" href="pkg/values.css">
 <link rel="stylesheet" href="shell.css">
 <script>
   // most of what the page waits for: under way before the scripts load, and the compiler gets the request itself, so
@@ -63,9 +64,10 @@
   // here, so that it does not wait for the document and the texts
   const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "keys.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
     "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "hints.js", "lang.js", "pkg/oxnote_web.js",
-    "pkg/texts.js"];
+    "pkg/texts.js", "pkg/values.js"];
+  const styles = ["pkg/values.css", "shell.css"];
   const fetches = Promise.allSettled(
-    ["shell.css", ...scripts].map((s) =>
+    [...styles, ...scripts].map((s) =>
       fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))),
     ),
   );
@@ -278,22 +280,25 @@
 <script>window.oxLang?.apply();</script>
 <script type="module">
   const fetched = await fetches;
-  const [css, page] = fetched;
-  // the link may have taken the stylesheet of before the update from the cache
-  const link = document.querySelector('link[rel="stylesheet"]');
-  const fresh = new CSSStyleSheet({ baseURL: link.href });
-  fresh.replaceSync(css.value ?? "");
+  const got = (file) => fetched[[...styles, ...scripts].indexOf(file)].value;
+  // a link may have taken the stylesheet of before the update from the cache
   const rules = (sheet) => Array.from(sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
-  if (css.value && rules(fresh) !== rules(link.sheet)) {
-    document.adoptedStyleSheets = [fresh];
-    link.disabled = true;
-  }
+  const unstyled = styles.filter((file) => {
+    const link = document.querySelector(`link[href="${file}"]`);
+    const shown = rules(link.sheet);
+    if (!got(file)) return !shown;
+    const fresh = new CSSStyleSheet({ baseURL: link.href });
+    fresh.replaceSync(got(file));
+    if (rules(fresh) !== shown) {
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, fresh];
+      link.disabled = true;
+    }
+  });
   // the texts and lang.js ran before this could ask the server for them: after an update they run again
   const rerun = (src) => new Promise((done) => {
     const script = Object.assign(document.createElement("script"), { src, onload: done, onerror: done });
     document.head.append(script);
   });
-  const got = (file) => fetched[scripts.indexOf(file) + 1].value;
   const version = /version: "(\w+)"/.exec(got("pkg/texts.js") ?? "")?.[1];
   const oldTexts = version && version !== window.oxText?.version;
   if (oldTexts) await rerun("pkg/texts.js");
@@ -305,13 +310,14 @@
   }
   try {
     if (!window.oxText || !window.oxLang) throw new Error("pkg/texts.js or lang.js did not load");
+    if (unstyled.length) throw new Error(`${unstyled} did not load`);
     // all at once instead of one import after the other finds the next; only now, or the cache could answer with old ones
     for (const file of scripts.filter((s) => !/worker|lang|texts/.test(s))) {
       document.head.append(Object.assign(document.createElement("link"), { rel: "modulepreload", href: file }));
     }
     // web/pkg is built apart from this page: an older one is said here instead of failing in every handler
     const pkg = await import("./pkg/oxnote_web.js");
-    const calls = [...(page.value ?? "").matchAll(/\bviewer\??\.(\w+)\(/g)].map((m) => m[1]);
+    const calls = [...(got("main.js") ?? "").matchAll(/\bviewer\??\.(\w+)\(/g)].map((m) => m[1]);
     if (!calls.every((c) => c in pkg.Viewer.prototype)) {
       const text = 'web/pkg is older or newer than this page: run "sh scripts/build-web.sh"';
       document.getElementById("hint").textContent = text;

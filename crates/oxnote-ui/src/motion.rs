@@ -1,6 +1,6 @@
 //! Shared motion timings, curves and icon morph schedules, from
-//! `docs/superpowers/specs/2026-12-30-m20-motion-and-hints-design.md`. Every platform takes its values from here; web
-//! tests check `web/shell.css` and `web/` against these constants.
+//! `docs/superpowers/specs/2026-12-30-m20-motion-and-hints-design.md`. Every platform takes its values from here, the
+//! web by [`crate::web`].
 
 /// Strong ease-out curve for UI entrances and shapes: `cubic-bezier(.23, 1, .32, 1)`.
 pub const EASE_OUT: [f32; 4] = [0.23, 1.0, 0.32, 1.0];

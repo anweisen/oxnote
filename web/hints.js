@@ -2,8 +2,8 @@
 // element is cut off, and `data-action` the shortcut it shows with that. When and where one shows is in `hint.rs`, as on
 // the desktop. Nothing here hears of a pointer that moves over the page.
 import { Tooltips, tooltip_place } from "./pkg/oxnote_web.js";
-import { MOTION } from "./icons.js";
 import { capsOf, keysOf } from "./keys.js";
+import { MOTION } from "./pkg/values.js";
 
 const BY = { mouse: 0, pen: 1, touch: 2 };
 const SIDE = { top: 0, left: 2, right: 3 };

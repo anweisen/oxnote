@@ -202,7 +202,7 @@ pub fn sync_json(
     .map(|action| {
       serde_json::json!({
         "id": action,
-        "icon": action.icon_name(),
+        "icon": action.icon().name(),
         "label": sync_action(lang, action),
       })
     })
@@ -232,7 +232,7 @@ pub fn read_only_sync_json(lang: Lang) -> String {
     .map(|action| {
       serde_json::json!({
         "id": action,
-        "icon": action.icon_name(),
+        "icon": action.icon().name(),
         "label": sync_action(lang, action),
       })
     })

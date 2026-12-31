@@ -22,6 +22,7 @@ if [ "$(head -n 1 "$js")" = '/* @ts-self-types="./oxnote_web.d.ts" */' ]; then
   mv "$js.tmp" "$js"
 fi
 cargo run --locked -q -p xtask -- web-texts web/pkg/texts.js ${pseudo:+--pseudo}
+cargo run --locked -q -p oxnote-ui --example web -- web/pkg
 (cd tools/icons/generated && cp favicon-light.svg favicon-dark.svg favicon-32.png apple-touch-icon.png ../../../web/pkg/)
 cp crates/oxnote-canvas/fonts/NotoSans-Regular.ttf crates/oxnote-canvas/fonts/OFL.txt web/pkg/
 ls -l web/pkg

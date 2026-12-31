@@ -11,7 +11,7 @@ use gpui::{
 };
 use oxnote_editor::route::TouchMode;
 use oxnote_i18n::{Lang, format};
-use oxnote_ui::icons;
+use oxnote_ui::icons::Icon;
 use oxnote_ui::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_action, sync_menu_actions, touch_menu_entries};
 use oxnote_ui::motion;
 
@@ -162,7 +162,7 @@ fn card_row(
     .when(ticked, |d| {
       d.child(
         svg()
-          .data(static_svg_bytes(icons::TICK))
+          .data(static_svg_bytes(Icon::Tick.path()))
           .size(px(16.0))
           .text_color(rgb(p.accent))
           .with_transformation(Transformation::scale(size(scale, scale)))
@@ -360,7 +360,7 @@ impl Viewer {
           SyncAction::ShowDetails => ("card-details", "show_details"),
         };
         let icon = svg()
-          .data(static_svg_bytes(icons::sync_action_path(action)))
+          .data(static_svg_bytes(action.icon().path()))
           .size(px(18.0))
           .text_color(rgb(p.muted))
           .with_transformation(Transformation::scale(size(scale, scale)))
@@ -461,7 +461,7 @@ impl Viewer {
         }
         TouchMenuEntry::OpenSettings => {
           let gear = svg()
-            .data(static_svg_bytes(icons::GEAR))
+            .data(static_svg_bytes(Icon::Gear.path()))
             .size(px(18.0))
             .text_color(rgb(p.muted))
             .with_transformation(Transformation::scale(size(scale, scale)))

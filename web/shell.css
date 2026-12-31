@@ -3,69 +3,9 @@
   src: url("pkg/NotoSans-Regular.ttf") format("truetype");
   font-display: swap;
 }
-:root {
-  color-scheme: dark;
-  --rail: #161617;
-  --panel: #1b1b1d;
-  --raised: #242426;
-  --fg: #ececee;
-  --dim: #a4a4a9;
-  --hover: #29292c;
-  --sel: #38383c;
-  --on: #fff;
-  --line: #2c2c2f;
-  --edge: #727278;
-  --accent: #8ab8ff;
-  --warn: #f2b67c;
-  --bad: #ff9b91;
-  --bad-fill: #b3362b;
-  --shade: rgb(0 0 0 / .55);
-  --lift: 0 8px 28px rgb(0 0 0 / .45);
-  --target: 2rem;
-  --row: 1.625rem;
-  --dock: calc(var(--target) + 8px);
-  /* motion tokens, as `oxnote_editor::motion` has them for every platform */
-  --press: 120ms;
-  --press-scale: 0.92;
-  --click: 180ms;
-  --menu-open: 150ms;
-  --menu-scale: 0.97;
-  --hint-show: 125ms;
-  --ease-out: cubic-bezier(.23, 1, .32, 1);
-  /* tooltips and key caps, as `oxnote_editor::hint::look` has them for every platform */
-  --hint-text: 12px;
-  --hint-width: 320px;
-  --hint-margin: 4px;
-  --hint-pad-x: 8px;
-  --hint-pad-y: 4px;
-  --hint-radius: 5px;
-  --hint-gap: 8px;
-  --cap-text: 12px;
-  --cap-height: 20px;
-  --cap-width: 20px;
-  --cap-pad: 6px;
-  --cap-radius: 4px;
-  --cap-gap: 4px;
-}
-:root[data-theme="light"] {
-  color-scheme: light;
-  --rail: #f4f6fa;
-  --panel: #fff;
-  --raised: #fff;
-  --fg: #20293b;
-  --dim: #566479;
-  --hover: #e6ebf3;
-  --sel: #dae7ff;
-  --on: #17408f;
-  --line: #dce1ea;
-  --edge: #818c9e;
-  --accent: #2456b8;
-  --warn: #97410e;
-  --bad: #b3261e;
-  --bad-fill: #b3261e;
-  --shade: rgb(32 41 59 / .32);
-  --lift: 0 8px 28px rgb(32 41 59 / .18);
-}
+/* colours, sizes, motion and the icons of this file: pkg/values.css, made from crates/oxnote-ui */
+:root { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
 [hidden] { display: none !important; }
 ::selection { color: var(--panel); background: var(--accent); }
@@ -76,7 +16,7 @@ body {
   flex-direction: column;
   background: var(--panel);
   color: var(--fg);
-  font: .8125rem/1.4 Notes, system-ui, sans-serif;
+  font: var(--text)/1.4 Notes, system-ui, sans-serif;
   accent-color: var(--accent);
   -webkit-tap-highlight-color: transparent;
 }
@@ -95,7 +35,7 @@ button, header label {
   min-width: var(--target);
   padding: 0 7px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -110,9 +50,9 @@ button > svg, button > .glyph, header label > svg { transition: transform var(--
 button:enabled:active > svg, button:enabled:active > .glyph, header label:not([aria-disabled="true"]):active > svg {
   transform: scale(var(--press-scale));
 }
-.glyph { display: block; width: 1.125rem; height: 1.125rem; flex: none; position: relative; pointer-events: none; }
+.glyph { display: block; width: var(--icon); height: var(--icon); flex: none; position: relative; pointer-events: none; }
 .glyph svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-svg { flex: none; width: 1.125rem; height: 1.125rem; pointer-events: none; }
+svg { flex: none; width: var(--icon); height: var(--icon); pointer-events: none; }
 :disabled, [aria-disabled="true"] { opacity: .48; cursor: default; }
 @media (hover: hover) {
   :is(button:where(:enabled), header label:where(:not([aria-disabled="true"]))):hover { background: var(--hover); }
@@ -121,7 +61,7 @@ svg { flex: none; width: 1.125rem; height: 1.125rem; pointer-events: none; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .field input:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 #options:focus, #menu:focus { outline: none; }
-.plain, .danger { border-radius: 6px; padding-inline: 12px; }
+.plain, .danger { border-radius: var(--radius); padding-inline: 12px; }
 .plain { box-shadow: inset 0 0 0 1px var(--line); }
 .danger { background: var(--bad-fill); color: #fff; }
 @media (hover: hover) {
@@ -136,7 +76,7 @@ svg { flex: none; width: 1.125rem; height: 1.125rem; pointer-events: none; }
   height: calc(var(--target) - 4px);
   padding: 0 28px 0 29px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius);
   background: var(--field, var(--raised));
   box-shadow: inset 0 0 0 1px var(--line);
   color: inherit;
@@ -356,13 +296,13 @@ main {
   width: .75rem;
   height: .75rem;
   background: currentColor;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E");
+  mask: var(--arrow);
 }
 .arrow::before { transition: transform 120ms var(--ease-out); }
 .rows .add::before {
   width: .9375rem;
   height: .9375rem;
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E");
+  mask-image: var(--plus);
 }
 .entry:not([aria-expanded]) .arrow { display: none; }
 [aria-expanded="true"] > .arrow::before { transform: rotate(90deg); }
@@ -726,7 +666,7 @@ dialog[open]::backdrop { transition: opacity 160ms var(--ease-out); }
   gap: 6px;
   min-height: calc(var(--target) - 6px);
   padding: 0 12px;
-  border-radius: 6px;
+  border-radius: var(--radius);
   color: var(--dim);
 }
 .choice svg { width: .9375rem; height: .9375rem; }
@@ -822,11 +762,11 @@ kbd {
   justify-content: start;
   gap: 9px;
   padding: 0 9px;
-  border-radius: 6px;
+  border-radius: var(--radius);
   cursor: default;
 }
-#menu button svg { width: 1.125rem; height: 1.125rem; color: var(--dim); }
-#menu button .glyph { width: 1.125rem; height: 1.125rem; color: var(--dim); }
+#menu button svg { width: var(--icon); height: var(--icon); color: var(--dim); }
+#menu button .glyph { width: var(--icon); height: var(--icon); color: var(--dim); }
 #menu button .glyph svg { color: inherit; }
 #menu button:is(:focus, :focus-visible) { outline: none; background: var(--sel); color: var(--on); }
 #menu button:is(:focus, :focus-visible) svg, #menu button:is(:focus, :focus-visible) .glyph { color: inherit; }
@@ -860,7 +800,7 @@ kbd {
 #shortcuts .keys { min-width: 0; }
 #menu .icons { display: flex; gap: 2px; padding: 0 0 2px; }
 #menu .icons button { flex: 1; min-width: 1.875rem; justify-content: center; padding: 0; }
-#menu .icons button svg { width: 1.125rem; height: 1.125rem; }
+#menu .icons button svg { width: var(--icon); height: var(--icon); }
 #menu .icons [aria-checked="true"] { background: var(--sel); color: var(--on); }
 #menu .icons [aria-checked="true"] svg { color: inherit; }
 #menu .icons button:focus { box-shadow: inset 0 0 0 1.5px var(--edge); }
@@ -910,11 +850,7 @@ kbd {
   .setting-option { row-gap: 0; align-content: center; padding-block: 8px; }
   .opt-desc { grid-column: 2; }
 }
-@media (any-pointer: coarse) {
-  :root { --target: 2.5rem; }
-}
 @media (pointer: coarse) {
-  :root { --row: 2.125rem; }
   .add { width: 34px; }
   #settings .field kbd { display: none; }
   #pane.editable .entry.selected { padding-right: 34px; }

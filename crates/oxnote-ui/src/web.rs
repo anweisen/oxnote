@@ -1,0 +1,222 @@
+//! The shared values as the files of the web page: `scripts/build-web.sh` writes them into `web/pkg` with
+//! `examples/web.rs`.
+
+use std::fmt::Write;
+
+use crate::hint::look;
+use crate::icons::{Icon, STROKE_WIDTH};
+use crate::motion::{self, morph};
+use crate::values::{Colors, DARK, LIGHT, Rgba, size};
+
+const HEAD: &str = "made from crates/oxnote-ui by scripts/build-web.sh";
+
+/// Relative to the text size chosen in the browser.
+fn rem(px: f32) -> String {
+  format!("{}rem", px / 16.)
+}
+
+fn color(Rgba(c): Rgba) -> String {
+  let [r, g, b, a] = c.to_be_bytes();
+  if a == 0xff {
+    return format!("#{:06x}", c >> 8);
+  }
+  // in hundredths, as it was chosen: a step of 1/255 beside it is another colour on a large ground
+  let alpha = (f32::from(a) / 255. * 100.).round() / 100.;
+  format!("rgb({r} {g} {b} / {alpha})")
+}
+
+fn colors(c: &Colors) -> [(&'static str, String); 16] {
+  let lift = format!("0 {}px {}px {}", c.lift.y, c.lift.blur, color(c.lift.color));
+  [
+    ("rail", color(c.rail)),
+    ("panel", color(c.panel)),
+    ("raised", color(c.raised)),
+    ("fg", color(c.fg)),
+    ("dim", color(c.dim)),
+    ("hover", color(c.hover)),
+    ("sel", color(c.sel)),
+    ("on", color(c.on)),
+    ("line", color(c.line)),
+    ("edge", color(c.edge)),
+    ("accent", color(c.accent)),
+    ("warn", color(c.warn)),
+    ("bad", color(c.bad)),
+    ("bad-fill", color(c.bad_fill)),
+    ("shade", color(c.shade)),
+    ("lift", lift),
+  ]
+}
+
+/// The same in both themes.
+fn measures() -> Vec<(&'static str, String)> {
+  let px = |v: f32| format!("{v}px");
+  let ms = |v: u32| format!("{v}ms");
+  vec![
+    ("target", rem(size::TARGET_MOUSE)),
+    ("row", rem(size::ROW)),
+    ("dock", format!("calc(var(--target) + {}px)", size::DOCK_ROOM)),
+    ("icon", rem(size::ICON)),
+    ("radius", px(size::RADIUS)),
+    ("text", rem(size::TEXT)),
+    ("press", ms(motion::PRESS_MS)),
+    ("press-scale", motion::PRESS_SCALE.to_string()),
+    ("click", ms(motion::CLICK_MS)),
+    ("ease-out", motion::EASE_OUT_CSS.into()),
+    ("hint-text", px(look::TEXT)),
+    ("hint-width", px(look::MAX_WIDTH)),
+    ("hint-margin", px(look::MARGIN)),
+    ("hint-pad-x", px(look::PAD_X)),
+    ("hint-pad-y", px(look::PAD_Y)),
+    ("hint-radius", px(look::RADIUS)),
+    ("hint-gap", px(look::NAME_GAP)),
+    ("cap-text", px(look::CAP_TEXT)),
+    ("cap-height", px(look::CAP_HEIGHT)),
+    ("cap-width", px(look::CAP_MIN_WIDTH)),
+    ("cap-pad", px(look::CAP_PAD_X)),
+    ("cap-radius", px(look::CAP_RADIUS)),
+    ("cap-gap", px(look::CAP_GAP)),
+    ("arrow", mask(Icon::Arrow)),
+    ("plus", mask(Icon::Plus)),
+  ]
+}
+
+/// For what the style sheet draws itself.
+fn mask(icon: Icon) -> String {
+  format!(
+    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' \
+     stroke='%23000' stroke-width='{STROKE_WIDTH}' stroke-linecap='round' stroke-linejoin='round'%3E\
+     %3Cpath d='{}'/%3E%3C/svg%3E\")",
+    icon.path()
+  )
+}
+
+/// `values.css`: every custom property of the page that is not set by a script.
+pub fn css() -> String {
+  let mut out = format!("/* {HEAD} */\n");
+  let mut block = |rule: &str, values: &[(&str, String)]| {
+    let _ = writeln!(out, "{rule} {{");
+    for (name, value) in values {
+      let _ = writeln!(out, "  --{name}: {value};");
+    }
+    let _ = writeln!(out, "}}");
+  };
+  block(":root", &[&colors(&DARK)[..], &measures()].concat());
+  block(":root[data-theme=\"light\"]", &colors(&LIGHT));
+  for (pointer, name, px) in [
+    ("any-pointer", "target", size::TARGET_TOUCH_WEB),
+    ("pointer", "row", size::ROW_TOUCH),
+  ] {
+    let _ = writeln!(
+      out,
+      "@media ({pointer}: coarse) {{ :root {{ --{name}: {}; }} }}",
+      rem(px)
+    );
+  }
+  out
+}
+
+/// `values.js`: what the scripts need.
+pub fn js() -> String {
+  let mut out = format!("// {HEAD}\nexport const PATHS = {{\n");
+  for icon in Icon::ALL {
+    let _ = writeln!(out, "  {}: \"{}\",", icon.name(), icon.path());
+  }
+  let _ = writeln!(
+    out,
+    "}};\nexport const ICON_LINE = {STROKE_WIDTH};\nexport const MOTION = {{"
+  );
+  let steps = |(at, ms): (u32, u32)| format!("[{at}, {ms}]");
+  for (name, value) in [
+    ("pressMs", motion::PRESS_MS.to_string()),
+    ("pressScale", motion::PRESS_SCALE.to_string()),
+    ("clickMs", motion::CLICK_MS.to_string()),
+    ("menuOpenMs", motion::MENU_OPEN_MS.to_string()),
+    ("menuStartScale", motion::MENU_START_SCALE.to_string()),
+    ("tooltipShowMs", motion::TOOLTIP_SHOW_MS.to_string()),
+    ("confirmMs", motion::CONFIRM_MS.to_string()),
+    ("confirmScale", motion::CONFIRM_SCALE.to_string()),
+    ("stateChangeMs", motion::STATE_CHANGE_MS.to_string()),
+    ("easeOut", format!("\"{}\"", motion::EASE_OUT_CSS)),
+    ("stepCurve", format!("\"{}\"", motion::STEP_CURVE_CSS)),
+    ("goneScale", morph::GONE_SCALE.to_string()),
+    ("goneBlurPx", morph::GONE_BLUR_PX.to_string()),
+    ("turnEndMs", morph::TURN_END_MS.to_string()),
+    ("turnScale", morph::TURN_SCALE.to_string()),
+    ("turnBlurPx", morph::TURN_BLUR_PX.to_string()),
+    ("turnDeg", morph::TURN_DEG.to_string()),
+    ("turnRoundDeg", morph::TURN_ROUND_DEG.to_string()),
+    ("frameOutFrac", morph::FRAME_OUT_FRAC.to_string()),
+    ("frameInDelayFrac", morph::FRAME_IN_DELAY_FRAC.to_string()),
+    ("markBlendDelayFrac", morph::MARK_BLEND_DELAY_FRAC.to_string()),
+    ("signDrawStartMs", morph::SIGN_DRAW_START_MS.to_string()),
+    ("signDrawDurationMs", morph::SIGN_DRAW_DURATION_MS.to_string()),
+    ("lostStem", steps(morph::LOST_STEM)),
+    ("lostArms", steps(morph::LOST_ARMS)),
+    ("lostHeads", steps(morph::LOST_HEADS)),
+  ] {
+    let _ = writeln!(out, "  {name}: {value},");
+  }
+  let _ = writeln!(out, "}};\nexport const LONG_PRESS_MS = {};", motion::LONG_PRESS_MS);
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The names a block of `css` defines.
+  fn names<'a>(css: &'a str, rule: &str) -> Vec<&'a str> {
+    let (_, rest) = css.split_once(&format!("{rule} {{\n")).unwrap();
+    let (block, _) = rest.split_once("\n}").unwrap();
+    block
+      .lines()
+      .map(|l| l.trim().strip_prefix("--").unwrap().split_once(": ").unwrap().0)
+      .collect()
+  }
+
+  #[test]
+  fn each_property_is_there_once_for_each_theme() {
+    let css = css();
+    let (dark, light) = (names(&css, "\n:root"), names(&css, "\n:root[data-theme=\"light\"]"));
+    for names in [&dark, &light] {
+      let mut once = names.clone();
+      once.sort_unstable();
+      once.dedup();
+      assert_eq!(once.len(), names.len(), "{names:?}");
+    }
+    assert_eq!(light, dark[..light.len()], "the colours of both themes");
+    assert!(css.contains("  --shade: rgb(0 0 0 / 0.55);\n"));
+    assert!(css.contains("  --lift: 0 8px 28px rgb(32 41 59 / 0.18);\n"));
+    assert!(css.contains("  --rail: #161617;\n") && css.contains("  --target: 2rem;\n"));
+  }
+
+  #[test]
+  fn the_style_sheet_uses_what_there_is() {
+    let css = css();
+    let there = names(&css, "\n:root");
+    let sheet = include_str!("../../../web/shell.css");
+    for name in &there {
+      let used = format!("var(--{name})");
+      assert!(sheet.contains(&used) || css.contains(&used), "--{name} is not used");
+      assert!(!sheet.contains(&format!(" --{name}: ")), "--{name} has a second value");
+    }
+    // set by tree.js for each row and for the list
+    let by_script = ["at", "folder", "group", "section", "section-fill"];
+    for used in sheet.split("var(--").skip(1) {
+      let end = used.find([',', ')']).unwrap();
+      let name = &used[..end];
+      let set = there.contains(&name) || sheet.contains(&format!("--{name}: ")) || by_script.contains(&name);
+      assert!(set || used[end..].starts_with(','), "nothing sets --{name}");
+    }
+  }
+
+  #[test]
+  fn the_scripts_get_every_icon() {
+    let js = js();
+    for icon in Icon::ALL {
+      assert!(js.contains(&format!("\n  {}: \"{}\",\n", icon.name(), icon.path())));
+    }
+    assert!(js.contains("\n  goneBlurPx: 1.5,\n") && js.contains("\n  lostStem: [180, 170],\n"));
+    assert!(js.ends_with("\nexport const LONG_PRESS_MS = 500;\n"));
+  }
+}

@@ -16,7 +16,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-ink` | Ink input without a GPU: builds strokes from pen, mouse or touch samples (coalesced and predicted samples, smoothing for mouse and touch, few points chosen for a smooth curve through them, canonical grid), tool presets, hit testing with pressure width, lasso selection, and a grid index that keeps erasing on a 600k-segment page in microseconds. Builds for the web. |
 | `crates/oxnote-i18n` | English and German Fluent catalogs compiled into typed messages, language selection and shared sync, error and pen labels. `cargo xtask i18n` checks the shells and unused keys. |
 | `crates/oxnote-editor` | The editing session over a notebook store, without a GPU or windowing: tools (pen, pencil, highlighter, eraser, lasso, text), ink into one ink layer per page, a stroke held still snaps to a clean shape, a highlighter along PDF text marks its lines, erase, lasso select, move and delete, text boxes (typing, paragraphs, selection, copy/paste, bold/italic, written after a pause), image insert, PDF insert, replace with a newer version (reviewable plan, annotations kept, removed pages hidden) and page-range delete, annotation layers anchored to PDF pages, undo/redo that leaves items changed by other devices alone, change notifications for the canvas, and a read-only mode for OneNote files opened directly. Builds for the web. |
-| `crates/oxnote-ui` | What the interface is on every platform, for the shells to draw: when and where tooltips show, motion, icon paths, menu entries. No platform code; the core crates do not use it. Builds for the web. |
+| `crates/oxnote-ui` | What the interface is on every platform, for the shells to draw: colours, sizes, icon paths, motion, when and where tooltips show, menu entries. No platform code; the core crates do not use it. Builds for the web. |
 | `crates/oxnote-pdf` | PDF pages without a GPU, on [hayro](https://github.com/LaurenzV/hayro) behind a `PdfBackend` trait: open from bytes, page count and sizes (crop box, rotation), CPU rendering of pages or regions (tiles) to RGBA from any thread, page text, text lines with their glyph extents, page signatures and the alignment of two versions of a PDF into a reviewable replace plan. Never rewrites a PDF. Builds for the web. |
 | `crates/oxnote-canvas` | Renders one page with wgpu: ink (instanced segments, round caps, pressure width, translucent highlighter layer), rich text (cosmic-text/glyphon: runs, lists, tags, tables), images and PDF previews as textures, attachments, placeholders for missing assets, pan and zoom. No windowing; hosts pass a device, queue and target. Builds for the web. |
 | `crates/oxnote-desktop` | The `oxnote-desktop` viewer (GPUI): notebook tree on the left, the canvas on the right, pan and zoom. Read only in M3. See [Desktop app](#desktop-app). |
@@ -468,7 +468,8 @@ cd web && <any static file server>           # then open index.html; add ?webgl 
 
 The viewer speaks German or English: the browser's language, or the one chosen in its settings. The script writes the
 texts into `web/pkg/texts.js` (`cargo xtask web-texts`); `PSEUDO=1 sh scripts/build-web.sh` adds the pseudo-language
-for layout tests (the setting `"language": "pseudo"` in `localStorage["oxnote-settings"]`).
+for layout tests (the setting `"language": "pseudo"` in `localStorage["oxnote-settings"]`). Colours, sizes, motion and
+icons come from `crates/oxnote-ui`: the script writes them into `web/pkg/values.css` and `web/pkg/values.js`.
 
 Run the script again after every update of the checkout: `cargo build` does not build `web/pkg`, and the page refuses
 to start with one that does not match.

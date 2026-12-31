@@ -129,6 +129,8 @@ jobs:
         run: |
           test -s web/pkg/texts.js -a -s web/pkg/failed.js
           ! grep -q pseudo web/pkg/texts.js web/pkg/failed.js
+      - name: the colours, sizes and icons are there
+        run: test -s web/pkg/values.css -a -s web/pkg/values.js
       - name: zip
         run: |
           zip="oxnote-${GITHUB_SHA::9}-web.zip"

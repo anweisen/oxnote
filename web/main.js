@@ -1,11 +1,12 @@
 // The web viewer's page: file picking, the tree, input on the canvas. Rendering and notebooks live in the wasm
 // module (crates/oxnote-web), built into ./pkg by scripts/build-web.sh.
 import init, { Gpu, Viewer, build_info, glyph_manifest } from "./pkg/oxnote_web.js";
+import { MOTION } from "./pkg/values.js";
 
 import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
-import { MOTION, SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, installGlyphs, morph } from "./icons.js";
+import { SYNC_ICONS, TOUCH_ICONS, confirmPress, finishGlyph, installGlyphs, morph } from "./icons.js";
 import { actionOf, focusedByKey, heldWith, keysReady, mac } from "./keys.js";
 import { closeMenu, menuAnchor, openMenu, renewMenu } from "./menu.js";
 import { ask, modalOpen } from "./modal.js";
