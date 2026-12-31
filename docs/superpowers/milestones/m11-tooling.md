@@ -203,6 +203,7 @@ click of a long touch does not open the row": the page takes such a click for a 
 it in a step of its own that came later than that. "The browser's own menu never opens": the test closed each menu 80 ms
 after the click, which can be before it opens.
 "A held tool goes when its release is not seen": the page let the key go by a timer of 300 ms, the test looked after 400.
+Two cases looked for a tooltip 700 ms after the pointer came: too early on a page that is held up for 1.5 seconds.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 

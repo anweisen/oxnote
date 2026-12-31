@@ -55,6 +55,9 @@ const point = async (page, selector) => {
   await page.waitForSelector("#tooltip:popover-open", { state: "attached" });
   return tooltip(page);
 };
+// waits until the tooltip has this name
+const named = (page, name) => page.waitForFunction((name) =>
+  document.querySelector("#tooltip:popover-open")?.firstElementChild.textContent === name, name, { timeout: 10000 });
 const away = async (page) => {
   await page.mouse.move(...(await middle(page, "#canvas")));
   await page.waitForTimeout(350);
@@ -453,8 +456,7 @@ exports.cases = {
       Object.defineProperty(e, "timeStamp", { value: performance.now() + 50 });
       document.getElementById("t-pen").dispatchEvent(e);
     }, await middle(page, "#t-pen"));
-    await page.waitForTimeout(700);
-    assert.equal((await tooltip(page))?.name, "Pen", "consistent clock ignores skewed event timeStamp");
+    await named(page, "Pen");
     await page.click("#canvas", { button: "right" });
     assert.deepEqual(await look("#menu kbd"), cap, "the same key cap in the menu");
     await page.keyboard.press("Escape");
@@ -615,10 +617,12 @@ exports.cases = {
         e("pointermove", document.getElementById("canvas"));
         e("pointerover", document.getElementById("t-lasso"));
       }, pointerType);
-      await page.waitForTimeout(700);
-      return (await tooltip(page))?.name;
     };
-    assert.deepEqual([await over("touch"), await over("pen")], [undefined, "Lasso"]);
+    await over("touch");
+    await page.waitForTimeout(700);
+    assert.equal(await tooltip(page), null);
+    await over("pen");
+    await named(page, "Lasso");
   },
 
   async "sync icon and touch switch show our tooltip in both languages"(page, tools) {
