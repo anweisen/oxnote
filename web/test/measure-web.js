@@ -106,7 +106,9 @@ function agent() {
       if (!e.isTrusted) return;
       begin(type, e.timeStamp);
       if (type === "pointermove" && m.pen) {
-        m.pen.open.push(...e.getCoalescedEvents().map((one) => one.timeStamp));
+        // as the app does: without a list the event is the sample
+        const all = e.getCoalescedEvents();
+        m.pen.open.push(...(all.length ? all : [e]).map((one) => one.timeStamp));
         m.pen.x = e.clientX;
       }
       if (type === "wheel" && m.wheel) {

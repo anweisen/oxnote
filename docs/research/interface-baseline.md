@@ -16,8 +16,9 @@ scripts/measure.sh report target/interface-web.jsonl
 # any two commits; values of their own, next to those of today
 OUT=target/compare-web.jsonl scripts/measure.sh web before=main after=HEAD
 OUT=target/compare-desktop.jsonl scripts/measure.sh desktop before=main after=HEAD
-# a second, independent run of one group, to believe or drop what the first one said
-OUT=target/compare-web-pen.jsonl scripts/measure.sh web before=main after=HEAD --groups pen
+# a second, independent run of one group, on the notebooks that have it, to believe or drop what the first one said
+OUT=target/compare-web-pen.jsonl scripts/measure.sh web before=main after=HEAD --groups pen \
+  --notebooks one-page,ink-20000
 ```
 
 The script builds the commits as they are shipped, each in a source folder of its own and without any setting of the
@@ -74,7 +75,8 @@ compared with each other. What a build does after the picture is not in it.
 
 For scrolling and the pen, work is everything from the first input to the picture with the last one, divided by the
 number of inputs that were sent. How many of them can be seen, and so have a time, changes nothing in it. On the desktop
-the pen has it until the second picture after the last sample: the first one may have been begun before.
+each stroke ends with a longer move onto empty paper, so that its last sample can always be seen; one that is never seen
+ends the run with an error.
 
 **Missed frames** are the pictures a display of 60 Hz did not get while scrolling and drawing, as a share of those it
 had room for. Only pictures that show something new of the list or the ink count, from the first input until the last
@@ -114,8 +116,8 @@ in each run.
 - **Cold** is a start with nothing kept from before (web: a new browser; desktop: empty folders for settings and caches,
   though the system may still have the program in memory). **Warm** is the start after it, with the notebook as it was
   then.
-- **Not counted on the desktop:** samples of the pen over ink that is there already, which cannot be seen, and the last
-  one of a stroke, where the line ends. The number of values says how many were left ("357 of 360").
+- **Not counted on the desktop:** samples of the pen over ink that is there already, which cannot be seen. The number of
+  values says how many were left ("357 of 360").
 - **The list on the web** has only the pages of the open section open, so in `many-3000` it is just about 500 points
   longer than its window; `many-30000` is long enough.
 - **Not on the desktop,** because it does not exist there: a search in the page list, a field for the name of a page.
@@ -203,9 +205,10 @@ in the desktop run (`resize`, `pen`). In milliseconds, bold is what the tool cal
 - The slowed build was called different in one row where the reason is not known: opening the sync details on the web,
   median +3.2 ms with ±2.8. It may be chance; a second run would tell. 8 more of its rows would be unclear today, all in
   resizing, where it is slower.
-- This run is from before three repairs of the tools: the first ink on the web was read one frame late, the work of a
-  stream was divided by the samples that could be seen (119 of 120 here), and "unclear" did not exist. The first is not
-  in these rows, the second changes the work of the pen on the desktop by about 0.1 ms.
+- This run is from before later repairs of the tools: the first ink on the web was read one frame late, the work of a
+  stream was divided by the samples that could be seen (119 of 120 on the desktop), the last sample of a stroke was not
+  waited for there, and "unclear" did not exist. The first is not in these rows, the second and third change the work of
+  the pen on the desktop by about 0.1 ms.
 - **What it does not see:** on the desktop one more built frame costs about 0.5 ms. It shows in the two rows with the
   most values and was not called different in any row of a single change of the layout, nor with the settings or the
   menu open. On the web the extra layout, about 4 ms, counts in most rows of a single change of the layout, but not in

@@ -249,6 +249,18 @@ test("a stroke is measured when the last sample that was sent is in a picture", 
   assert.equal(m.penShown(8), true);
 });
 
+test("a move without a list of samples is one sample itself, as for the app", () => {
+  const { m, frame, input } = inPage();
+  m.startPen();
+  m.pen.done.push(...Array(119).fill({ from: 1, at: 3 }));
+  input("pointermove", { timeStamp: 5, clientX: 480, getCoalescedEvents: () => [] });
+  assert.equal(m.penShown(480), false);
+  m.pen.drawn.push(...m.pen.open.splice(0));
+  frame(16);
+  assert.equal(m.penShown(480), true);
+  assert.deepEqual({ ...m.pen.done.at(-1) }, { from: 5, at: 16 });
+});
+
 test("the wheel is measured when all turns are in a picture, also those that came as one", () => {
   const { m, frame, input, tree } = inPage();
   m.startWheel(1, 120);

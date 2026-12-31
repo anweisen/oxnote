@@ -308,15 +308,6 @@ impl Row {
   }
 }
 
-/// Whether the last input is in a picture for sure. The first one after it may have been begun before; for a second after
-/// an input the app shows one per frame, new or not, so there is always another.
-fn last_is_in(sent: Instant, pictures: &[Instant]) -> bool {
-  let mut after = pictures.iter().filter(|at| **at > sent);
-  after
-    .next()
-    .is_some_and(|first| after.any(|at| at.duration_since(*first) > FRAME / 2))
-}
-
 struct Visit {
   app: App,
   c: Client,
@@ -753,6 +744,11 @@ fn panels(v: &mut Visit) {
 
 fn pen_samples(v: &mut Visit) {
   const SAMPLES: usize = 120;
+  const WIDTH: usize = 560;
+  // The line ends a little short of the newest sample. So the last one goes on this far, and it is there with the first
+  // new ink further than `REACH` from the sample before: only the last one can bring ink there.
+  const JUMP: usize = 44;
+  const REACH: usize = 12;
   let s = v.state();
   if s["tree_rows"].as_u64() == Some(3) {
     // the page with the strokes
@@ -768,46 +764,62 @@ fn pen_samples(v: &mut Visit) {
     v.user.button(true, 1);
     v.user.point(place(1));
     v.user.calm();
-    let area = [(x as i16, y as i16 - 16, 500, 32)];
+    let area = [(x as i16, y as i16 - 16, WIDTH as u16, 32)];
     // the darkest pixel at the place of a sample or beside it
     let ink = |pixels: &[u8], i: usize| {
       let (px, py) = place(i);
       let (px, py) = ((px - x) as usize, (py - (y - 16.0)) as usize);
-      let around = (py - 1..=py + 1).flat_map(|y| (px - 1..=px + 1).map(move |x| (y * 500 + x) * 4));
+      let around = (py - 1..=py + 1).flat_map(|y| (px - 1..=px + 1).map(move |x| (y * WIDTH + x) * 4));
       around.map(|p| pixels[p]).min().unwrap()
     };
     let before = v.user.see(&area);
     let mut last = before.clone();
+    let empty = |px: usize, py: usize| before[(py * WIDTH + px) * 4] > 200;
+    // the last sample goes where most of its line lies on empty paper, the same way in each run of a notebook
+    let (from, middle) = ((place(SAMPLES).0 - x) as usize, (place(SAMPLES).1 - y) as i32 + 16);
+    let end = from + REACH..from + JUMP;
+    let paper = |to: i32| {
+      let at = |px: usize| middle + (to - middle) * (px - from) as i32 / JUMP as i32;
+      // the line is a curve and ends a little short of the sample
+      let clear = |px: &usize| (at(*px) - 2..=at(*px) + 2).all(|py| empty(*px, py as usize));
+      (end.start..end.end - 8).filter(clear).count()
+    };
+    let to = (3..29).max_by_key(|to| (paper(*to), -(to - middle).abs())).unwrap();
+    assert!(paper(to) >= 6, "no empty paper where the stroke ends");
+    let tip = (x + end.end as f32, y + (to - 16) as f32);
+    let at_end = |now: &[u8]| {
+      let mut lines = before.chunks(WIDTH * 4).zip(now.chunks(WIDTH * 4));
+      lines.any(|(a, b)| a[end.start * 4..end.end * 4] != b[end.start * 4..end.end * 4])
+    };
     let work = v.user.work();
     let mut spent = 0.0;
     let begin = Instant::now();
-    let (mut newest, mut pictures) = (begin, Vec::new());
     let (mut sent, mut open, mut times, mut shown) = (0, Vec::new(), Vec::new(), Vec::new());
     // 120 samples a second, as from a pen
-    while sent < SAMPLES || !open.is_empty() || !last_is_in(newest, &pictures) {
+    while sent < SAMPLES || !open.is_empty() {
       if sent < SAMPLES && begin.elapsed() >= FRAME / 2 * sent as u32 {
         sent += 1;
         let i = sent + 1;
-        // ink over ink cannot be seen, and the line ends short of the last sample
-        if sent < SAMPLES && ink(&before, i) > 200 {
+        // ink over ink cannot be seen
+        if sent == SAMPLES || ink(&before, i) > 200 {
           open.push((i, Instant::now()));
         }
-        newest = Instant::now();
-        v.user.point(place(i));
+        v.user.point(if sent == SAMPLES { tip } else { place(i) });
       }
       if let Some(at) = v.user.new_pixels() {
-        // the last sample may be over ink: its picture has no new ink, but its work counts
-        pictures.push(at);
-        spent = v.user.work() - work;
+        let ran = v.user.work() - work;
         let now = v.user.see(&area);
         // a sample is there when the ink has reached its place
-        let (there, rest): (Vec<_>, Vec<_>) = open.drain(..).partition(|&(i, _)| ink(&now, i) < 128);
+        let (there, rest): (Vec<_>, Vec<_>) = open
+          .drain(..)
+          .partition(|&(i, _)| if i > SAMPLES { at_end(&now) } else { ink(&now, i) < 128 });
         open = rest;
         times.extend(there.iter().map(|(_, from)| ms(*from, at)));
         // only ink changes here, also where a sample does not count
         if now != last {
           last = now;
           shown.push(at);
+          spent = ran;
         }
       }
       assert!(begin.elapsed() < QUICK, "{} samples are not shown", open.len());
@@ -936,15 +948,4 @@ fn the_work_of_a_stream_is_that_of_all_inputs() {
     });
     assert_eq!((row.works[0], row.values.len(), row.sent), (1.0, visible, 120));
   }
-}
-
-#[test]
-fn a_stream_ends_with_the_picture_of_its_last_input() {
-  let start = Instant::now();
-  let at = |frames: f32| start + FRAME.mul_f32(frames);
-  assert!(!last_is_in(at(2.0), &[]), "no picture");
-  assert!(!last_is_in(at(2.0), &[at(0.9), at(1.9)]), "all from before it");
-  assert!(!last_is_in(at(2.0), &[at(1.9), at(2.1)]), "begun before it");
-  assert!(!last_is_in(at(2.0), &[at(2.1), at(2.2)]), "one picture in two parts");
-  assert!(last_is_in(at(2.0), &[at(1.9), at(2.1), at(3.1)]));
 }
