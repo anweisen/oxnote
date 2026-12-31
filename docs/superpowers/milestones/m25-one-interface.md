@@ -13,10 +13,45 @@ revised the look.
 Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
 notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes.
 
+Pressing every control found two mistakes that are repaired (2026-12-31):
+
+- Desktop: what was done on the sync or touch menu also reached the page below. A click on an entry left a dot of ink, the
+  wheel scrolled the page and a pinch zoomed it. The menu only told the Windows canvas where it lies, not GPUI. All that
+  lies over the page now goes through `lies_over`, which has to say whether it takes the pointer (the menus) or lets it
+  through (hints, the zoom level and "Loading", which are only to read). Everything else (title bar, More, settings, sync
+  panel, notices) is beside the page, not over it. Web: not affected, as a menu is an element of its own over the page; a
+  test holds that.
+- Web: a button of a notice pressed again while the notice faded out ended in a `TypeError`. The button keeps the focus
+  for those 200 ms, so a second Enter was enough. Desktop: not affected, a notice there goes at once.
+
+The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-2, M26-3 and M18-17.
+
 ### M25-2 Values
 
 Status: open. Crate `oxnote-ui`; colours, sizes, motion and icon paths once, CSS and icons of the web generated, a guard
 against new values in the shells. The desktop's new dark theme is a commit of its own.
+
+Also decided once here, in the shared crate, not repaired per host before (found 2026-12-31 by pressing every control on
+both hosts; "keys" means Enter or Space on the control):
+
+- **Undo and Redo with nothing to undo or redo.** Desktop and web: both buttons look, press and take Tab as always and do
+  nothing. The menu of the page on the web does show them as off.
+- **Focus after the page list opens** (its button in the title bar). Desktop: stays on the button after keys, goes to the
+  page after a click. Web: goes to the open page in the list.
+- **Focus after the sync panel opens** by "Show details". Desktop: goes back to the sync button after keys. Web: goes to
+  the close button of the panel.
+- **Focus after a press on a section** (or its arrow) in the page list. Desktop: goes to the page, while a press on a page
+  row leaves it in the list. Web: stays in the list for both; only the section that stays on top while the list scrolls
+  leaves it on the page. The desktop has no such line.
+- **Focus after the settings button closes Settings.** Desktop: a click leaves it on that button, which no other button
+  does. Web: the question does not come up, Settings is a dialog over the button.
+- **Focus after Save by keys.** Web: the button is off once all is saved, and the focus is lost with it. Desktop: there is
+  no Save button, and Ctrl+S leaves the focus where it is.
+- **Controls that keys do not reach.** Desktop: the window buttons (the system has keys for them), the arrow of a section
+  (Left and Right on the row do it), the settings button while Settings is open (Escape closes it), the sync button while
+  its menu is open (Escape closes it). Web: the arrow of a section (as above), "+" on a row (its menu does it), the section
+  on top of the list and its "+" (they repeat a row), the sync button while its menu is open (Escape), and Space on the
+  licence link, which scrolls as on any page. To decide: whether that is the rule everywhere.
 
 ### M25-3 Layout plan
 

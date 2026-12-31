@@ -904,6 +904,44 @@ const cases = {
     assert.equal(await page.locator(".notice").count(), 1);
   },
 
+  async "a button of a notice works once, also while the notice leaves"(page) {
+    await page.evaluate(async () => {
+      const { notice } = await import("./notices.js");
+      window.__errors = [];
+      window.addEventListener("error", (e) => window.__errors.push(e.message));
+      window.__runs = 0;
+      const action = { label: "Again", run: () => window.__runs++ };
+      window.__problem = (text, more) => notice(text, { problem: true, about: "test", ...more });
+      window.__problem("first", { action });
+    });
+    const press = async (selector) => {
+      await page.focus(selector);
+      await page.evaluate((selector) => {
+        window.__button = document.querySelector(selector);
+        window.__button.click();
+        window.__button.click();
+      }, selector);
+    };
+    await press(".notice .action");
+    assert.deepEqual(await page.evaluate(() => [window.__runs, window.__errors]), [1, []]);
+    await page.evaluate(() => window.__problem("second"));
+    await press(".notice:not(.leaving) button");
+    assert.deepEqual(await page.evaluate(() => window.__errors), []);
+    // what comes about the same meanwhile is another one
+    await page.evaluate(() => {
+      window.__problem("third");
+      window.__button.click();
+    });
+    await page.waitForFunction(() => !document.querySelector(".notice.leaving"));
+    assert.deepEqual(await page.locator(".notice").allTextContents(), ["Third"]);
+    // with the keys, as the focus stays on the button until it is gone
+    await page.focus(".notice button");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => !document.querySelector(".notice"));
+    assert.deepEqual(await page.evaluate(() => window.__errors), []);
+  },
+
   async "an error is seen and read out"(page) {
     await page.evaluate(() => {
       const status = document.getElementById("status");

@@ -72,8 +72,7 @@ function put(text, problem, about, action) {
     button.className = "action";
     draws.push(() => (button.textContent = say(action.label)));
     button.onclick = () => {
-      leave(about);
-      action.run();
+      if (leave(about, entry)) action.run();
     };
     el.append(button);
   }
@@ -85,8 +84,7 @@ function put(text, problem, about, action) {
     });
     close.append(icon("close"));
     close.onclick = () => {
-      dismissed.set(about, text);
-      leave(about);
+      if (leave(about, entry)) dismissed.set(about, text);
     };
     el.append(close);
   } else {
@@ -104,10 +102,12 @@ window.addEventListener("oxnote-language", () => {
   for (const { draw } of shown.values()) draw();
 });
 
-function leave(about) {
-  const { el, timer } = shown.get(about);
-  clearTimeout(timer);
+// false if it is `entry` no more: its buttons are there, and have the focus, until it is gone
+function leave(about, entry = shown.get(about)) {
+  if (shown.get(about) !== entry) return false;
+  clearTimeout(entry.timer);
   shown.delete(about);
-  el.classList.add("leaving");
-  setTimeout(() => el.remove(), 200);
+  entry.el.classList.add("leaving");
+  setTimeout(() => entry.el.remove(), 200);
+  return true;
 }

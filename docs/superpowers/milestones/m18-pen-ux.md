@@ -816,3 +816,11 @@ Status: open (2026-12-30). Hosts: Linux and macOS desktop; Windows and the web r
 The readback host reads no pen input, so there is no pressure, no eraser end and no pen button there. macOS: to be looked at. Wayland reports all
 of it through `zwp_tablet_manager_v2`, X11 through XInput 2. Next: try a reader beside GPUI on its display connection, which
 turns what it gets into the shared pen events and decides nothing itself. If that cannot work, the change belongs in GPUI.
+
+### M18-17 Ctrl+A selects all in a text box
+
+Status: open (found 2026-12-31). Hosts: desktop and web.
+
+With the caret in a text box on the page, Ctrl+A (Cmd+A) does nothing. Web: tried in Chromium; "Select all" in the menu of
+the text box works. Desktop: tried on Linux, and there is no menu of a text box, so nothing selects all at once. In the fields of the web (filter, names, search) the browser does it. The key belongs into the shared table
+(`shortcuts.rs`, place "text box"), so that both hosts and the list of shortcuts have it.
