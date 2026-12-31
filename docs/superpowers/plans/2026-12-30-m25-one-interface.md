@@ -268,7 +268,7 @@ canvas.
 | Page list | beside the page above 672, width of the user (180 to 560, at most half the window, 248 if never changed); up to 672 over the page, `min(304, 88 %)`, closed at the start, closes with a press outside or on a page |
 | Sync, settings of the desktop | beside the page from 960 on, 304 wide; below that over the page at the right; up to 672 the whole window but the title bar |
 | List and panel together | if the page would get less than 320, the list gives way first: it closes and comes back when the panel closes |
-| Commands of the title bar | from 1120 on with text; above 672 as icons with their hint; up to 672 under "More", Undo and Redo stay in the bar as the last ones to go |
+| Commands of the title bar | above 1120 with text; above 672 as icons with their hint; up to 672 under "More", Undo and Redo stay in the bar as the last ones to go |
 | Title | shortens before any button goes, and goes before the window buttons, which never give way |
 | Tools | one row on both hosts, names from 1050 on, else icons; what does not fit scrolls and an arrow at the edge says so |
 | Notices | over the page at the bottom, at most 480 wide, never higher than 40 % of the page, on both hosts |

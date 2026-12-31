@@ -233,14 +233,10 @@ mod tests {
     }
   }
 
-  fn below(width: f32) -> String {
-    format!("(width < {})", rem(width))
-  }
-
   #[test]
   fn the_page_changes_at_the_widths_of_the_plan() {
     let sheet = include_str!("../../../web/shell.css");
-    let widths = [up_to(layout::LIST_BESIDE), below(layout::COMMANDS_NAMED)];
+    let widths = [layout::LIST_BESIDE, layout::COMMANDS_NAMED].map(up_to);
     let queries = sheet
       .split("@media ")
       .skip(1)

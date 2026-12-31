@@ -19,7 +19,7 @@ pub const DRAWER_SHARE: f32 = 0.88;
 /// From this width on a panel is beside the page, below it over it.
 pub const PANEL_BESIDE: f32 = 960.;
 pub const PANEL_WIDTH: f32 = 304.;
-/// From here on the commands of the title bar have their names, below as icons.
+/// In a window wider than this the commands of the title bar have their names, up to it they are icons.
 pub const COMMANDS_NAMED: f32 = 1120.;
 /// Up to this they are under "More".
 pub const COMMANDS_SHOWN: f32 = 672.;
@@ -156,7 +156,7 @@ pub fn plan(i: Input) -> Plan {
   Plan {
     list,
     panel,
-    commands: if from(COMMANDS_NAMED) {
+    commands: if i.width > COMMANDS_NAMED * i.text {
       Labels::Named
     } else if i.width > COMMANDS_SHOWN * i.text {
       Labels::Icons
@@ -333,7 +333,8 @@ mod tests {
     assert_eq!(labels(672.), (Labels::More, Labels::Icons));
     assert_eq!(labels(673.), (Labels::Icons, Labels::Icons));
     assert_eq!(labels(1050.), (Labels::Icons, Labels::Named));
-    assert_eq!(labels(1120.), (Labels::Named, Labels::Named));
+    assert_eq!(labels(1120.), (Labels::Icons, Labels::Named));
+    assert_eq!(labels(1121.), (Labels::Named, Labels::Named));
   }
 
   #[test]

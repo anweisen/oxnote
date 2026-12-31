@@ -817,7 +817,7 @@ kbd {
 #menu .tick { width: 1rem; }
 
 /* the widths are those of crates/oxnote-ui/src/layout.rs, whose tests compare them */
-@media (width < 70rem) {
+@media (width <= 70rem) {
   .commands label { font-size: 0; gap: 0; }
   #save span { display: none; }
 }
