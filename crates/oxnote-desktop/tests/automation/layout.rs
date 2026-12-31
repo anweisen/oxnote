@@ -327,9 +327,9 @@ impl Results<'_> {
     for (frame, pixels) in frames {
       // each could be pressed, and no rule sees it
       assert!(
-        list(&frame["unprobed"]).is_empty(),
+        list(&frame["not_once"]).is_empty(),
         "{case}/{state}: {}",
-        frame["unprobed"]
+        frame["not_once"]
       );
       let over = |rect: &[f64; 4]| {
         let middle = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0, 0.0, 0.0];

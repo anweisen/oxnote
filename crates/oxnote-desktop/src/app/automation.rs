@@ -272,10 +272,14 @@ pub(super) mod layout {
         frame.hits.iter().enumerate().map(
           |(i, h)| json!({"key":h.key, "rect":rect(h.area), "clip":rect(h.clip), "cut":h.cut, "mark":code(i + 1)}),
         );
-      let probed = |key: &&String| frame.hits.iter().any(|h| h.key == **key);
-      let unprobed: Vec<_> = frame.pressable.iter().filter(|key| !probed(key)).collect();
+      let hits_of = |key: &str| frame.hits.iter().filter(|h| h.key == key).count();
+      let presses_of = |key: &str| frame.pressable.iter().filter(|k| *k == key).count();
+      let twice = frame.hits.iter().map(|h| &h.key).filter(|key| hits_of(key) > 1);
+      // a copied key would hide behind the probe of the other
+      let alone = frame.pressable.iter().filter(|key| hits_of(key) != 1 || presses_of(key) != 1);
+      let not_once: Vec<_> = twice.chain(alone).collect();
       Response::ok_with(json!({
-        "size":frame.size, "controls":hits.collect::<Vec<_>>(), "unprobed":unprobed,
+        "size":frame.size, "controls":hits.collect::<Vec<_>>(), "not_once":not_once,
         "overlays":viewer.shown_overlays.iter().map(|b| rect(*b)).collect::<Vec<_>>(), "canvas":rect(viewer.canvas_bounds),
         "corner":code(frame.seq % 512), "scale":window.scale_factor(),
         "lang":format!("{:?}", viewer.lang), "rows":viewer.doc.as_ref().map(|d| d.tree.visible.len()),
@@ -1389,6 +1393,8 @@ impl Viewer {
       state["sync_open"] = json!(self.sync_open);
       state["asked"] = json!(self.asked);
       state["in_settings"] = json!(self.settings_focus.contains_focused(window, _cx));
+      let strokes = |d: &super::Doc| Some(d.editor.tree_facts(d.editor.page_id()?.0).ok()?.strokes);
+      state["strokes"] = json!(self.doc.as_ref().and_then(strokes));
       state["edits"] = json!(self.doc.as_ref().and_then(|d| Some(d.editor.store()?.op_count())));
       state["undone"] = json!(self.doc.as_ref().map(|d| [d.editor.can_undo(), d.editor.can_redo()]));
       state["folded"] = json!(self.doc.as_ref().map(|d| d.tree.collapsed.len()));

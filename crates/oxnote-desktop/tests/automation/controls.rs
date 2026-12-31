@@ -28,6 +28,8 @@ struct Control {
   disabled: bool,
   /// What the members of a kind choose, in the order they have.
   values: Vec<Value>,
+  /// How many strokes the page has more after it.
+  strokes: Option<i64>,
 }
 
 impl Control {
@@ -103,6 +105,7 @@ fn listed(contract: &Value, layout: &Value) -> Vec<Control> {
         also: texts(&c["also"]),
         disabled: c["disabled"] == true,
         values: c["values"].as_array().cloned().unwrap_or_default(),
+        strokes: c["strokes"].as_i64(),
       })
     });
   here.collect()
@@ -171,7 +174,7 @@ impl Test {
     loop {
       let v = self.ask(json!({"cmd": "read_layout"}));
       if !v["size"].is_null() {
-        assert_eq!(v["unprobed"], json!([]), "takes a click and is not in the layout");
+        assert_eq!(v["not_once"], json!([]), "takes a click and is not in the layout once");
         let controls = v["controls"].as_array().unwrap().iter();
         let drawn: Drawn = controls
           .map(|v| (text(&v["key"]), [v["rect"].clone(), v["clip"].clone()]))
@@ -485,6 +488,8 @@ struct Outcome {
   /// The names of the place that has the focus.
   focus: Vec<String>,
   menu: Value,
+  /// How many strokes the page has more.
+  strokes: i64,
 }
 
 /// The names of the place that has the focus; `key`: of the control that was pressed.
@@ -509,7 +514,9 @@ fn focused(s: &Value, key: &str) -> Vec<String> {
 }
 
 fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Value>) -> Result<Outcome, &'static str> {
-  let (before, _) = t.read();
+  let (before, s) = t.read();
+  let strokes = |s: &Value| s["strokes"].as_i64().unwrap_or(0);
+  let had = strokes(&s);
   let by_key = KEYS.contains(&how);
   let at = if by_key {
     if !t.reach(control, key) {
@@ -562,6 +569,7 @@ fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Val
     others: others.collect(),
     focus: focused(&s, key),
     menu: now["menu"].clone(),
+    strokes: strokes(&s) - had,
   })
 }
 
@@ -686,6 +694,11 @@ fn press_each(t: &mut Test, controls: &[Control], control: &Control, how: &str, 
     } else {
       fail("effect", format!("{key} {}", outcome.value));
     }
+    if let Some(wanted) = control.strokes
+      && outcome.strokes != wanted
+    {
+      fail(&format!("strokes={}", outcome.strokes), key.clone());
+    }
     // a command closes the menu it is in
     let command = control.state.ends_with("-menu") && !control.disabled;
     if command && outcome.menu != Value::Null {
@@ -713,6 +726,14 @@ fn contracts() -> (Value, Vec<Control>) {
     assert!(ways.insert(way.clone()), "twice in the list: {way}");
   }
   for c in contract["controls"].as_array().unwrap() {
+    let own = controls
+      .iter()
+      .find(|v| v.name == format!("{}@{}", text(&c["id"]), text(&c["in"])));
+    let one = own.is_none_or(|v| !v.key.ends_with([':', '-']) || v.effect.ends_with("=*"));
+    assert!(
+      one || c["each"] == true,
+      "more than one, and only the first is pressed: {c}"
+    );
     let only = c["only"].as_str().unwrap_or("web");
     assert!(matches!(only, "web" | "desktop"), "no such host: {c}");
   }

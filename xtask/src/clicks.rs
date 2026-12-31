@@ -1,5 +1,6 @@
 //! What handles a press in the desktop app goes through `OnPress::on_press`, which tells the tests of the control
-//! (`oxnote-desktop/src/app/press.rs`). The rest is listed here, with how often it is there and why.
+//! (`oxnote-desktop/src/app/press.rs`). The rest is listed here, with how often it is there and why. It counts these
+//! calls by their names: one that moves within its file, or another way to hear of a press, is not noticed.
 
 use std::path::{Path, PathBuf};
 
@@ -7,13 +8,17 @@ use crate::Finding;
 
 const APP: &str = "crates/oxnote-desktop/src";
 
-const HANDLERS: [&str; 9] = [
+const HANDLERS: [&str; 13] = [
   "on_click",
   "on_aux_click",
   "on_mouse_down",
   "on_any_mouse_down",
   "on_mouse_up",
   "on_any_mouse_up",
+  "on_mouse_down_out",
+  "on_mouse_up_out",
+  "on_mouse_pressure",
+  "capture_mouse_pressure",
   "capture_any_mouse_down",
   "capture_any_mouse_up",
   "on_mouse_event",
@@ -49,6 +54,12 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
     2,
     "the window and the page: a drag ends wherever it is let go",
   ),
+  (
+    "app.rs",
+    "on_mouse_up_out",
+    5,
+    "the finger button: the end of a long press; the window and the page: a drag ends outside too",
+  ),
   ("app/card.rs", "on_mouse_event", 1, "a press beside a menu closes it"),
   (
     "app/chrome.rs",
@@ -69,6 +80,12 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
     "the sync button, as the finger button; the title bar",
   ),
   (
+    "app/chrome.rs",
+    "on_mouse_up_out",
+    1,
+    "the sync button: the end of a long press",
+  ),
+  (
     "app/hints.rs",
     "on_mouse_event",
     3,
@@ -83,13 +100,15 @@ pub fn check(files: &[(PathBuf, Vec<u8>)]) -> Vec<Finding> {
     let Ok(name) = path.strip_prefix(APP) else { continue };
     let name = name.to_string_lossy().replace('\\', "/");
     let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = text
+      .lines()
+      .enumerate()
+      .filter(|(_, l)| !l.trim_start().starts_with("//"));
+    let lines: Vec<_> = lines.map(|(i, l)| (i + 1, l.replace(KEEPS_FOCUS, ""))).collect();
     for handler in HANDLERS {
       let call = format!(".{handler}(");
-      let at = |(i, line): (usize, &&str)| {
-        (line.contains(&call) && !line.trim_start().starts_with("//") && !line.contains(KEEPS_FOCUS)).then_some(i + 1)
-      };
-      let there: Vec<usize> = lines.iter().enumerate().filter_map(at).collect();
+      let there = lines.iter().flat_map(|(n, line)| line.matches(&call).map(|_| *n));
+      let there: Vec<usize> = there.collect();
       let listed = ELSEWHERE.iter().find(|(file, h, ..)| *file == name && *h == handler);
       seen += usize::from(listed.is_some());
       let wanted = listed.map_or(0, |(_, _, n, _)| *n);
@@ -143,6 +162,23 @@ mod tests {
     let found = check(&app("\nd.on_click(act)"));
     assert_eq!((found.len(), found[0].line), (1, 2), "{found:?}");
     assert_eq!(check(&app("d.on_mouse_down(MouseButton::Left, act)")).len(), 1);
+    assert_eq!(check(&app("d.on_mouse_down_out(act)")).len(), 1);
+    // the call that is let through hides nothing beside it
+    assert_eq!(check(&app(&format!("d{KEEPS_FOCUS}.on_click(act)"))).len(), 1);
+    let found = check(&app(&format!("d{KEEPS_FOCUS}.on_mouse_down(MouseButton::Left, act)")));
+    assert_eq!(found.len(), 1, "{found:?}");
+  }
+
+  #[test]
+  fn each_call_of_a_line_counts() {
+    let with = |line: &str| {
+      let mut files = app("");
+      let press = files.iter_mut().find(|(p, _)| p.ends_with("app/press.rs")).unwrap();
+      press.1 = line.into();
+      check(&files).len()
+    };
+    assert_eq!(with("d.on_click(a).on_click(b)"), 0);
+    assert_eq!(with("d.on_click(a).on_click(b).on_click(c)"), 1);
   }
 
   #[test]

@@ -168,7 +168,9 @@ cut, as the fonts for them come from the system.
 The desktop automation test `every_control_does_what_it_says` and the browser part `ONLY=overlays` press every control
 of [`controls.json`](crates/oxnote-editor/contracts/controls.json) in the state `in`, each one of a kind in every way of
 `press`. The `effect` has to come: with `values` the one that this member stands for, with `where` at the right row; an
-edit is exactly one step, a request exactly one. The focus has to be where `focus` says (after a pointer, after a key),
+edit is exactly one step, a request exactly one. `strokes` says how many the page has more then, `leaves` what the
+clipboard and the text are. A name of the list stands for one control, but with `values` for a kind and with `each` for
+one on every row. The focus has to be where `focus` says (after a pointer, after a key),
 a command closes its menu, and nothing else may change but what `also` names. `no_key`, `no_touch` and `why` give the
 reason where a way or an effect is missing, `left_out` what is not pressed at all and where that is seen (`by`). File
 dialogs, the clipboard, links and the window buttons are caught as the last step before the system. Mistakes of today

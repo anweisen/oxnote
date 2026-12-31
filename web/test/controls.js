@@ -144,9 +144,7 @@ async function install(controls) {
     const name = mode ? entries.find((e) => (e.mode ?? "settings") === mode).label : t[label];
     const textOf = (el) => el.getAttribute("aria-label") ?? el.querySelector(".text").textContent;
     if (label) all = all.filter((el) => textOf(el) === name);
-    if (id === "expand") all = all.slice(0, 1);
     if (id === "row") all = all.filter((el) => el.item.kind === "page" && el.item !== currentItem()).slice(0, 3);
-    if (id === "add") all = all.slice(0, 1);
     return all;
   };
   const chosen = "[aria-pressed=true],[aria-current],[aria-checked=true]";
@@ -165,13 +163,18 @@ async function install(controls) {
     const all = whole[state.replace(/-menu$/, "")] + "-menu";
     return own.length ? own : of(controls.filter((c) => !menu || c.in === all));
   };
+  // of a kind, or one on each row
+  const several = new Set(controls.filter((c) => c.each || c.effect.endsWith("=*")).map(({ id }) => id));
   me.unlisted = (state) => {
     const told = (el) => `${el.tagName}#${el.id} ${el.className} ${el.textContent || el.getAttribute("aria-label")}`;
-    const all = [...document.querySelectorAll(can)].filter((el) => seen(el) && el.id !== "text-input");
+    // a label and the field in it are one, and answer to one name
+    const whole = (el) => (el.matches("input") && el.closest("label")) || el;
+    const all = [...new Set([...document.querySelectorAll(can)]
+      .filter((el) => seen(el) && el.id !== "text-input").map(whole))];
     const named = all.map((el) => [el, me.names(el, state)]);
     const wrong = named.filter(([, names]) => names.length !== 1);
-    const entries = named.filter(([el]) => el.closest("#menu")).map(([, names]) => names.join());
-    const twice = entries.filter((name, i) => entries.indexOf(name) !== i);
+    const single = named.map(([, names]) => names.join()).filter((name) => !several.has(name));
+    const twice = single.filter((name, i) => single.indexOf(name) !== i);
     return [...wrong.map(([el, names]) => `${told(el)} [${names}]`), ...twice.map((name) => "twice " + name)];
   };
   const numbers = new WeakMap();
@@ -242,10 +245,16 @@ async function install(controls) {
       if (performance.now() - began > 5000) throw Error("still waits: " + what);
     }
   };
+  const boxText = () => {
+    window.oxnote.viewer().text_select_all();
+    return window.oxnote.viewer().text_copy() ?? "";
+  };
   // begins before the press; answers with what it did once that is seen and all is quiet
   me.watch = (press, el) => {
-    const { effect, where } = press;
+    const { effect, where, strokes, leaves } = press;
     const before = me.read();
+    const ink = () => JSON.parse(window.oxnote.viewer().tree_facts(currentItem().id)).strokes;
+    const had = strokes && ink();
     const row = el.closest("#here") ? stuckItem()?.id : (el.closest(".entry") ?? $("[data-test-row]"))?.item?.id;
     if (press.value === "target") press.value = row;
     let at = null;
@@ -287,7 +296,12 @@ async function install(controls) {
         .filter((k) => ![own, ...changed].some((by) => same[by]?.includes(k)))
         .map((k) => [k, `${before[k]} -> ${now[k]}`.slice(0, 200)]);
       const came = ms !== null && (effect === "nothing" || ok[0]);
-      return { ms, ok: came, changed: others, value: JSON.stringify(now[own]), focus: me.focus(el), menu: now.menu,
+      const at = me.focus(el);
+      const drawn = strokes && ink() - had;
+      const all = { ...now, asked: now.asked.slice(before.asked.length).join(), clipboard: me.clipboard };
+      if (leaves && "text" in leaves) all.text = boxText();
+      const left = Object.keys(leaves ?? {}).filter((k) => all[k] !== leaves[k]).map((k) => `${k}: ${all[k]}`);
+      return { ms, drawn, left: left.join(), ok: came, changed: others, value: JSON.stringify(now[own]), focus: at, menu: now.menu,
         placed: !where || !came || placed(where, before, now, row), tree: `${row}: ${before.tree} -> ${now.tree}` };
     };
   };
@@ -599,7 +613,7 @@ async function enter(page, state, control) {
 }
 
 async function press(page, how, control, el, { touches, value }) {
-  const { effect, where } = control;
+  const { effect, where, strokes, leaves } = control;
   const point = async () => {
     // that line is always in view, and scrolling takes it away
     const near = { block: "nearest", inline: "nearest", behavior: "instant" };
@@ -612,7 +626,8 @@ async function press(page, how, control, el, { touches, value }) {
     assert(hit, "something lies over it");
     return [x, y];
   };
-  const watch = () => el.evaluate((el, press) => window.__press.watch(press, el), { effect, value, where, how });
+  const watch = () => el.evaluate((el, press) => window.__press.watch(press, el),
+    { effect, value, where, how, strokes, leaves });
   const has = () => el.evaluate((el) => el === document.activeElement);
   if (how === "tab") {
     await page.evaluate(() => /** @type {HTMLElement} */ (document.activeElement).blur());
@@ -769,6 +784,7 @@ module.exports = async (tools) => {
               break;
             }
             if (kind) n = els.length;
+            if (!kind && !control.each && els.length > 1) fail(control, how, "count", String(els.length));
             if (control.values && n !== control.values.length) fail(control, how, "count", String(n));
             if (kind && await els[i].evaluate((el) => window.__press.on(el))) {
               await els[(i + 1) % els.length].click();
@@ -787,6 +803,8 @@ module.exports = async (tools) => {
             }
             if (!result.ok) fail(control, how, "effect", `${value ?? ""} ${result.value}`);
             else times.push([result.ms, what]);
+            if (control.strokes && result.drawn !== control.strokes) fail(control, how, "strokes=" + result.drawn);
+            if (result.left) fail(control, how, "leaves", result.left);
             if (!result.placed) fail(control, how, "where", result.tree);
             // a command closes the menu it is in
             const command = /-menu$/.test(control.in) && !control.disabled;
