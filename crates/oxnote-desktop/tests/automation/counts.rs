@@ -22,9 +22,8 @@ const WALKED: usize = 6;
 
 /// GPUI draws all of the window again when the focus or the pointer comes or goes, which the windows of other tests
 /// cause. An action with more of those than its own is done again, and the quietest try counts: what the app itself does
-/// is in every try. So many may be left in it, fewer than the steps of any action.
-const FROM_OUTSIDE: u64 = 8;
-const TRIES: usize = 6;
+/// is in every try, so one more than today's is too many.
+const TRIES: usize = 20;
 const ROW: f64 = 32.0;
 
 struct Limit {
@@ -316,7 +315,7 @@ fn an_action_builds_no_more_than_today() {
         list + refreshes,
         dock + refreshes,
         draws,
-        own + FROM_OUTSIDE,
+        own,
         tree * cost.screen,
         l.walks * cost.rows,
       ];

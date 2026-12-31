@@ -265,6 +265,11 @@ async function measure(page, notebook, pages) {
   const widths = async (first) => {
     for (let i = 0; i < 10; i++) await resize(first - i * 6);
   };
+  // the rows on screen, five more, and those that hold the focus and an edit
+  const list = await page.evaluate(() => {
+    const [tree, row] = [document.getElementById("tree"), document.getElementById("row-size")];
+    return Math.ceil(tree.clientHeight / row.getBoundingClientRect().height) + 7;
+  });
   const wide = await layout();
   await count("resize inside", () => widths(1194));
   assert.equal(await layout(), wide, "the layout stays");
@@ -273,12 +278,6 @@ async function measure(page, notebook, pages) {
   // the list lies over the page below 42 rem, which is 672 px
   await count("resize over", () => widths(696));
   assert.notEqual(await layout(), wide, "the layout changes");
-  // the rows on screen, five more, and those that hold the focus and an edit
-  const list = await page.evaluate(() => {
-    const [tree, row] = [document.getElementById("tree"), document.getElementById("row-size")];
-    document.getElementById("pane").hidden = false;
-    return Math.ceil(tree.clientHeight / row.getBoundingClientRect().height) + 7;
-  });
   for (const name in out) out[name].list = list;
   return out;
 }
