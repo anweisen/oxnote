@@ -33,7 +33,7 @@ use oxnote_editor::pen::PenFlags;
 pub(super) mod layout {
   use std::cell::RefCell;
 
-  use gpui::{Bounds, Pixels, Window, canvas, fill, point, prelude::*, px, rgb, size};
+  use gpui::{App, Bounds, FocusHandle, Pixels, Window, canvas, fill, point, prelude::*, px, rgb, size};
   use serde_json::json;
 
   use super::{Response, Viewer, rect};
@@ -58,6 +58,8 @@ pub(super) mod layout {
     /// What the scrolled parts around it let through.
     clip: Bounds<Pixels>,
     cut: bool,
+    /// Inside the control, to tell whether the focus is on it.
+    inside: FocusHandle,
   }
 
   /// The text a control shows, with the width that is taken beside it.
@@ -174,7 +176,7 @@ pub(super) mod layout {
       Text::Wraps(text, beside) => (Some(text.to_owned()), beside, true),
     };
     let probe = canvas(
-      move |b, window, _| {
+      move |b, window, cx| {
         let text = match &words {
           None => Text::Told,
           Some(text) if wraps => Text::Wraps(text, beside),
@@ -183,11 +185,14 @@ pub(super) mod layout {
         let inner = size(b.size.width - px(2. * border), b.size.height - px(2. * border));
         // a control that cuts off its own text is clipped inside its border
         let clip = window.content_mask().bounds.dilate(px(border));
+        let inside = cx.focus_handle();
+        window.set_focus_handle(&inside, cx);
         let hit = Hit {
           key,
           area: b,
           clip,
           cut: cuts(text, inner, window),
+          inside,
         };
         FRAME.with_borrow_mut(|f| {
           let hits = &mut f.as_mut().unwrap().hits;
@@ -218,6 +223,17 @@ pub(super) mod layout {
     )
     .absolute()
     .size_0()
+  }
+
+  /// The control that has the focus; what has several in it is not one.
+  pub fn focused(window: &Window, cx: &App) -> Option<String> {
+    let focus = window.focused(cx)?;
+    FRAME.with_borrow(|f| {
+      let hits = f.iter().flat_map(|f| &f.hits);
+      let mut on = hits.filter(|h| focus.contains(&h.inside, window));
+      let first = on.next()?;
+      on.all(|h| h.key == first.key).then(|| first.key.clone())
+    })
   }
 
   pub(super) fn read(viewer: &Viewer, window: &Window) -> Response {
@@ -332,6 +348,23 @@ pub fn start_polling(window: &Window, cx: &mut Context<Viewer>) {
   .detach();
 }
 
+/// What a test points with, until it is dropped.
+#[cfg(gui_test)]
+fn pointing(by: Option<WireKind>) -> impl Drop {
+  struct Reset;
+  impl Drop for Reset {
+    fn drop(&mut self) {
+      crate::pen::TEST_POINTER.set(None);
+    }
+  }
+  crate::pen::TEST_POINTER.set(by.map(|by| match by {
+    WireKind::Pen => By::Pen,
+    WireKind::Touch => By::Finger,
+    WireKind::Mouse => By::Mouse,
+  }));
+  Reset
+}
+
 /// Router pointer ids for automation input, far from real `WM_POINTER` ids; each mouse button is its own pointer.
 fn pointer_id(kind: WireKind, button: WireButton, finger: u8) -> u32 {
   match (kind, button) {
@@ -410,7 +443,13 @@ impl Viewer {
         Response::ok()
       }
       #[cfg(gui_test)]
-      Request::Mouse { phase, x, y, button } => {
+      Request::Mouse {
+        phase,
+        x,
+        y,
+        button,
+        by,
+      } => {
         let button = match button {
           WireButton::Left => MouseButton::Left,
           WireButton::Middle => MouseButton::Middle,
@@ -438,6 +477,7 @@ impl Viewer {
           }),
         };
         window.defer(cx, move |window, cx| {
+          let _by = pointing(by);
           window.dispatch_event(event, cx);
           let _ = reply.send(Response::ok());
         });
@@ -689,19 +729,13 @@ impl Viewer {
         let position = point(px(x), px(y));
         window.defer(cx, move |window, cx| {
           #[cfg(gui_test)]
-          crate::pen::TEST_POINTER.set(by.map(|by| match by {
-            WireKind::Pen => By::Pen,
-            WireKind::Touch => By::Finger,
-            WireKind::Mouse => By::Mouse,
-          }));
+          let _by = pointing(by);
           let event = MouseMoveEvent {
             position,
             pressed_button: None,
             modifiers: Default::default(),
           };
           window.dispatch_event(PlatformInput::MouseMove(event), cx);
-          #[cfg(gui_test)]
-          crate::pen::TEST_POINTER.set(None);
           let _ = reply.send(Response::ok());
         });
         return;
@@ -788,6 +822,47 @@ impl Viewer {
       }
       #[cfg(gui_test)]
       Request::ReadLayout => layout::read(self, window),
+      #[cfg(gui_test)]
+      Request::TabTo { key } => {
+        let mut seen = Vec::new();
+        loop {
+          if key == "page" {
+            window.focus(&self.focus, cx);
+            break Response::ok();
+          }
+          window.focus_next(cx);
+          if layout::focused(window, cx).as_ref() == Some(&key) {
+            cx.notify();
+            break Response::ok();
+          }
+          let stop = window.focused(cx);
+          if seen.contains(&stop) {
+            break Response::err(format!("Tab does not come to {key}"));
+          }
+          seen.push(stop);
+        }
+      }
+      #[cfg(gui_test)]
+      Request::Several { mut requests } => {
+        let last = requests.pop();
+        for request in requests {
+          let (tx, rx) = std::sync::mpsc::channel();
+          self.run_request(request, tx, window, cx);
+          if let Ok(Response::Err(message)) = rx.try_recv() {
+            let _ = reply.send(Response::Err(message));
+            return;
+          }
+        }
+        if let Some(last) = last {
+          self.run_request(last, reply, window, cx);
+        }
+        return;
+      }
+      #[cfg(gui_test)]
+      Request::CatchAsks => {
+        self.asked = Some(Vec::new());
+        Response::ok()
+      }
       Request::Resize {
         width,
         height,
@@ -804,7 +879,7 @@ impl Viewer {
         cx.notify();
         Response::ok()
       }
-      Request::State => self.auto_state(window),
+      Request::State => self.auto_state(window, cx),
       Request::WaitIdle => {
         if let Some(a) = &mut self.automation {
           a.idle.push((Instant::now(), reply));
@@ -1156,7 +1231,7 @@ impl Viewer {
   }
 
   /// Pan, zoom, tools and pen mode as the viewer has them now.
-  fn auto_state(&mut self, window: &Window) -> Response {
+  fn auto_state(&mut self, window: &Window, _cx: &Context<Self>) -> Response {
     let Some(view) = self.current_view() else {
       return Response::err("the canvas has not been painted yet");
     };
@@ -1279,6 +1354,12 @@ impl Viewer {
       state["failures"] = json!(self.failures.texts());
       let shown = [self.around.failure.is_some(), self.around.notice.is_some()];
       let banners = self.banners.iter().zip(shown);
+      state["focus_key"] = json!(layout::focused(window, _cx));
+      state["list"] = json!(self.nav_shown());
+      state["sync_open"] = json!(self.sync_open);
+      state["asked"] = json!(self.asked);
+      state["undone"] = json!(self.doc.as_ref().map(|d| [d.editor.can_undo(), d.editor.can_redo()]));
+      state["folded"] = json!(self.doc.as_ref().map(|d| d.tree.collapsed.len()));
       state["give_up"] = json!(
         self
           .give_up_button

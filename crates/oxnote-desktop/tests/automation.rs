@@ -18,6 +18,8 @@ use oxnote_store::{FsStorage, Op, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "automation/controls.rs"]
+mod controls;
 #[path = "automation/counts.rs"]
 mod counts;
 #[cfg(target_os = "linux")]

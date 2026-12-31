@@ -20,6 +20,21 @@ pub enum Request {
   /// After a scroll: what `ReadLayout` reads next is drawn from now on.
   #[cfg(gui_test)]
   LayoutAgain,
+  /// The focus goes from one Tab stop to the next until it is on the control with this key, or
+  /// goes to the `page`; an error if Tab does not come there.
+  #[cfg(gui_test)]
+  TabTo {
+    key: String,
+  },
+  /// All of them before the next frame, with the answer of the last, or of the first that fails. For those that answer at
+  /// once, and events of the mouse, which come after the others.
+  #[cfg(gui_test)]
+  Several {
+    requests: Vec<Request>,
+  },
+  /// From now on what the system would be asked for (a file dialog, the window) is only written down, see `asked`.
+  #[cfg(gui_test)]
+  CatchAsks,
   /// Simulate an asynchronous status update during an input gesture.
   #[cfg(gui_test)]
   Notice {
@@ -41,6 +56,9 @@ pub enum Request {
     y: f32,
     #[serde(default)]
     button: WireButton,
+    /// What Windows made the mouse event from, while it is handled.
+    #[serde(default)]
+    by: Option<WireKind>,
   },
   /// Preview a sync state and/or reduced-motion override for GUI tests and screenshots.
   #[cfg(gui_test)]

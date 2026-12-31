@@ -418,7 +418,16 @@ impl Palette {
       .when(!more.is_empty(), |d| {
         d.child(div().flex_none().py(px(7.)).text_color(rgb(self.muted)).child(more))
       })
-      .child(self.button(dismiss, msg::dismiss(lang)).on_click(on_dismiss))
+      .child(
+        self
+          .button(dismiss, msg::dismiss(lang))
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = super::automation::layout::button(d, dismiss, 2., super::automation::layout::Text::Told);
+            d
+          })
+          .on_click(on_dismiss),
+      )
   }
 
   pub fn toggle(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
@@ -864,11 +873,17 @@ impl Viewer {
             .hover(look(hover))
             .active(look(pressed))
             .when(!cfg!(windows), |d| {
-              d.on_click(cx.listener(move |this, _, w, cx| match id {
-                "minimize" => w.minimize_window(),
-                "maximize" => w.zoom_window(),
-                _ => {
-                  this.try_shutdown(w, cx);
+              d.on_click(cx.listener(move |this, _, w, cx| {
+                #[cfg(gui_test)]
+                if this.asks(id) {
+                  return;
+                }
+                match id {
+                  "minimize" => w.minimize_window(),
+                  "maximize" => w.zoom_window(),
+                  _ => {
+                    this.try_shutdown(w, cx);
+                  }
                 }
               }))
             })

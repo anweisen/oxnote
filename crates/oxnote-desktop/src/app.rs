@@ -399,6 +399,9 @@ struct Viewer {
   /// Those told to GPUI for the last frame.
   #[cfg(gui_test)]
   caption_told: Vec<(gpui::WindowControlArea, gpui::Hitbox)>,
+  /// What the system would have been asked for, if a test catches that.
+  #[cfg(gui_test)]
+  asked: Option<Vec<&'static str>>,
   #[cfg(gui_test)]
   notch_queries: u64,
   #[cfg(gui_test)]
@@ -882,6 +885,10 @@ impl Viewer {
   }
 
   fn prompt_open(&mut self, directories: bool, cx: &mut Context<Self>) {
+    #[cfg(gui_test)]
+    if self.asks(if directories { "open-folder" } else { "open-file" }) {
+      return;
+    }
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: !directories,
       directories,
@@ -898,6 +905,12 @@ impl Viewer {
       });
     })
     .detach();
+  }
+
+  /// Whether a test catches what the system is asked for here.
+  #[cfg(gui_test)]
+  fn asks(&mut self, what: &'static str) -> bool {
+    self.asked.as_mut().map(|asked| asked.push(what)).is_some()
   }
 
   fn to_canvas(&self, p: gpui::Point<Pixels>, window: &Window) -> (f32, f32) {
@@ -2824,6 +2837,10 @@ impl Viewer {
     if self.refuse_paused(cx) {
       return;
     }
+    #[cfg(gui_test)]
+    if self.asks("insert") {
+      return;
+    }
     let place = self.place();
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: true,
@@ -3045,6 +3062,8 @@ impl Viewer {
     if self.inking || !self.commands.is_empty() {
       return;
     }
+    #[cfg(gui_test)]
+    self.asks("folder");
     self.look_at_folder(cx);
     self.update_sync();
     cx.notify();
@@ -3300,6 +3319,8 @@ impl Viewer {
         .when_some(a.close_error.clone(), |d, message| {
           let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
           let button = p.button("give-up", msg::close_lose(self.lang)).on_click(give_up);
+          #[cfg(gui_test)]
+          let button = automation::layout::button(button, "give-up", 2., automation::layout::Text::Told); // i18n-ok: control id
           d.child(
             div()
               .flex()
@@ -4011,6 +4032,10 @@ impl Viewer {
   /// The user closes the notebook all the same, and what they were asked about is lost. If they made more since then, or
   /// that is saved by now, this is one more try to close: it loses nothing without asking.
   fn give_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(gui_test)]
+    if self.asks("close") {
+      return;
+    }
     let Some(closing) = self.closing.take() else { return };
     if decide_give_up(&mut ViewerGiveUp { viewer: self, cx }) {
       self.close_error = None;
@@ -4260,6 +4285,10 @@ impl Viewer {
       cx.notify();
       return;
     };
+    #[cfg(gui_test)]
+    if self.asks("replace-pdf") {
+      return;
+    }
     let watch = self.watch;
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: true,
@@ -5483,6 +5512,8 @@ pub fn run(mut opts: Options) {
               caption: Default::default(),
               #[cfg(gui_test)]
               caption_told: Vec::new(),
+              #[cfg(gui_test)]
+              asked: None,
               #[cfg(gui_test)]
               notch_queries: 0,
               #[cfg(gui_test)]

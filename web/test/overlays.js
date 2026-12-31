@@ -2250,4 +2250,7 @@ const cases = {
   },
 };
 
-module.exports = (tools) => runCases({ ...cases, ...keys.cases }, tools);
+module.exports = async (tools) => {
+  await runCases({ ...cases, ...keys.cases }, tools);
+  await require("./controls.js")(tools);
+};

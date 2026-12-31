@@ -260,6 +260,11 @@ fn serve(
   tx: &Sender<(Request, Sender<Response>)>,
   written: &Written,
 ) -> io::Result<Served> {
+  // an answer is several small writes, held back for 40 ms: a test with thousands of requests asks for them at once
+  #[cfg(gui_test)]
+  if std::env::var_os("OXNOTE_TEST_QUICK").is_some() {
+    stream.set_nodelay(true)?;
+  }
   let mut reader = BufReader::new(stream.try_clone()?);
   let mut writer = stream;
   let deadline = Instant::now() + limits.auth_timeout;
