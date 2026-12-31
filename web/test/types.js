@@ -12,8 +12,11 @@ const UNCHECKED_LINES = new Map([
 const sources = new Map();
 for (const name of readdirSync("..").filter((name) => name.endsWith(".js"))) {
   const source = readFileSync("../" + name, "utf8");
-  assert.equal(source.includes("@ts-nocheck"), UNCHECKED.has(name), name + ": check UNCHECKED");
-  const lines = source.match(/@ts-(ignore|expect-error)/g)?.length ?? 0;
+  // the compiler does not care about the case
+  assert.equal(/@ts-nocheck/i.test(source), UNCHECKED.has(name), name + ": check UNCHECKED");
+  // this one would stay silent once the line below it is right
+  assert(!/@ts-ignore/i.test(source), name + ": @ts-expect-error instead of @ts-ignore");
+  const lines = source.match(/@ts-expect-error/gi)?.length ?? 0;
   assert.equal(lines, UNCHECKED_LINES.get(name)?.[0] ?? 0, name + ": check UNCHECKED_LINES");
   sources.set(name, source);
 }
@@ -247,6 +250,7 @@ try {
     ["shell.js", '{ do: "indent",', '{ do: "move",', "TS2322"],
     ["settings.js", "app.touchMode()", "app.touchMod()", "TS2551"],
     ["scrollbars.js", "app.scrollTo(", "app.scrollsTo(", "TS2551"],
+    ["hints.js", "tips.due(t)", "tips.dues(t)", "TS2551"],
     ["tree.js", "act.rename(", "act.renam(", "TS2551"],
     ["beat-worker.js", "return at.slice(1).map((ms, i) => ms - at[i]);", "", "TS2322"],
   ]) {

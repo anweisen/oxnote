@@ -9,6 +9,7 @@ const BY = { mouse: 0, pen: 1, touch: 2 };
 const SIDE = { top: 0, left: 2, right: 3 };
 const BELOW = 0;
 
+/** @type {Tooltips | null} */
 let tips = null;
 let box = null;
 let busy = () => false;
