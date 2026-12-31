@@ -5736,6 +5736,49 @@ fn nothing_squeezes_the_page_in_a_narrow_window() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notice_leaves_the_zoom_in_sight() {
+  let (_dir, _, _, app, mut c) = open_fixture("notice-zoom");
+  let mut hidden = Vec::new();
+  for width in [390.0, 700.0, 768.0, 900.0, 1280.0] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let before = state(&mut c);
+    let [zoom] = &before["overlays"].as_array().unwrap()[..] else {
+      panic!("not the zoom alone: {}", before["overlays"]);
+    };
+    for words in [1, 10, 60] {
+      c.ok(json!({"cmd": "notice", "message": "something happened ".repeat(words)}));
+      until_messages(&mut c, true);
+      let s = state(&mut c);
+      assert_eq!(s["canvas"], before["canvas"], "{width}: the page moved");
+      assert!(
+        s["overlays"].as_array().unwrap().contains(zoom),
+        "{width}: the zoom moved"
+      );
+      let (messages, page) = (&s["messages"], &s["canvas"]);
+      let [ends, begins] = [|r: &Value, i| side(r, i) + side(r, i + 2), |r: &Value, i| side(r, i)];
+      let apart = (0..2).any(|i| ends(messages, i) <= begins(zoom, i) || ends(zoom, i) <= begins(messages, i));
+      if !apart {
+        hidden.push(format!("{width}, {words} times: {messages} over {zoom}"));
+      }
+      assert!((0..2).all(|i| begins(messages, i) >= begins(page, i) && ends(messages, i) <= ends(page, i)));
+      if words == 60 {
+        let wide = (side(page, 2) - 26.0).min(478.0);
+        assert!(
+          side(messages, 2) >= wide - 1.0,
+          "{width}: narrower than it could be: {messages}"
+        );
+      }
+      c.ok(json!({"cmd": "notice", "message": null}));
+      until_messages(&mut c, false);
+    }
+  }
+  assert!(hidden.is_empty(), "{hidden:#?}");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_press_beside_the_drawer_closes_it_and_draws_nothing() {
   let (_dir, _, _, app, mut c) = open_fixture("drawer");
   c.ok(json!({"cmd": "tool", "name": "pen"}));

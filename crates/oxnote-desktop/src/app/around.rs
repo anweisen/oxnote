@@ -4,6 +4,9 @@
 use super::*;
 use gpui::DispatchPhase;
 
+/// The room of the zoom at the lower right of the page, with that around it.
+const ZOOM: gpui::Size<f32> = size(80., 48.);
+
 impl Viewer {
   /// What decides where the page list and the panels are.
   pub(super) fn around_page(&self, window: &Window) -> layout::Input {
@@ -156,12 +159,24 @@ impl Viewer {
   }
 
   /// What happened, over the lower edge of the page. It scrolls rather than cover the page in a low window.
-  pub(super) fn messages(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+  pub(super) fn messages(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
     let (a, p) = (&self.around, self.palette());
     if !a.messages() {
       return None;
     }
     let most = a.plan.notices;
+    let beside = |place| match place {
+      Spot::Beside(width) => width,
+      _ => 0.,
+    };
+    let now = self.around_page(window);
+    let page = now.width - now.beside - beside(a.plan.list) - beside(a.plan.panel);
+    // in the middle of the page, and above the zoom where they could reach it
+    let bottom = if page < most.width + 2. * ZOOM.width {
+      ZOOM.height
+    } else {
+      12.
+    };
     let messages = div()
       .id("messages")
       .max_h(px(most.height))
@@ -220,7 +235,7 @@ impl Viewer {
     Some(
       div()
         .absolute()
-        .bottom(px(12.))
+        .bottom(px(bottom))
         .left_0()
         .w_full()
         .px(px(12.))

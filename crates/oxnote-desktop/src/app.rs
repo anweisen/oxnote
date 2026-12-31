@@ -5370,7 +5370,7 @@ impl Render for Viewer {
                       .child(over_probe(entity, Over::Lets))
                       .child(msg::zoom_level(self.lang, (self.view.zoom * 100.0).round() as u64)),
                   )
-                  .children(self.messages(cx)),
+                  .children(self.messages(window, cx)),
               )
               .children(right)
               .children(panel_beside),
