@@ -4,8 +4,8 @@ Question: how long does a user wait for the interface today, on the web and on t
 any of it slower? The tools measure any two builds against each other, so the same question can be asked after each
 step.
 
-State 2026-12-31: tools and scenarios are ready and proven with builds that were made slower on purpose (below). **The
-numbers of today are not measured yet**, the tables under "Results" are empty.
+State 2026-12-31: tools and scenarios are ready and proven with builds that were made slower on purpose (below). Today's
+numbers are under "Results", first in short, then every row.
 
 ## How to run it
 
@@ -216,24 +216,443 @@ in the desktop run (`resize`, `pen`). In milliseconds, bold is what the tool cal
 
 ## Results
 
-Not measured yet. To be filled in from the first two commands above, 5 rounds on a quiet machine, with processor,
-graphics and browser version as the report prints them.
+Build `c632afea`, 2026-12-31, the first two commands above, 5 whole rounds each. Processor Intel Core Ultra 7 255H, Linux
+6.12, **no graphics chip used on either host**: Chromium 158 draws with SwiftShader, the desktop with Mesa's lavapipe. No
+build or test of ours ran beside it, but the machine is shared: the highest load before a visit was 10.3 (web) and 9.0
+(desktop) on 16 threads. The number after ± is the distance of today's build to itself; the rows "today again" are left
+out. Times in milliseconds.
+
+### In short
+
+Median, and 95 % after the stroke. Web and desktop have different start and end marks (table above), so a row compares the
+hosts only roughly.
+
+| What | Notebook | Web | Web, slowed 6 times | Desktop |
+|---|---|---:|---:|---:|
+| a sample of the pen | `one-page` | 23 / 34 | 25 / 35 | 23 / 30 |
+| first point of the first stroke, warm | `one-page` | 87 / 183 | 135 / 158 | 17 / 25 |
+| first point of the next stroke, warm | `one-page` | 22 / 58 | 24 / 37 | 18 / 20 |
+| first control that answers, cold | `one-page` | 1012 / 1082 | 1578 / 1660 | 373 / 397 |
+| change of page, first time | `many-30000` | 41 / 101 | 47 / 121 | 33 / 41 |
+| scrolling the list | `many-30000` | 90 / 219 | 88 / 221 | 12 / 19 |
+| its missed frames | `many-30000` | 43 % | 49 % | 0 % |
+| opening the settings | `many-30000` | 155 / 206 | 196 / 283 | 21 / 35 |
+
+- **A running stroke is equal on both hosts** and hardly suffers from the slower processor: 0 to 0.7 % missed frames.
+- **Scrolling the list on the web is the worst row.** Its work is only about 4 ms a turn, and six times less processor
+  changes the times by nothing, so most of the wait is outside the page's own thread. Whether it is the drawing without a
+  graphics chip or something real is open: M26-1 has to measure it on a real one before and after.
+- **The first stroke on the web** waits 85 to 170 ms, most of it again not our work at full speed. Desktop: 16 to 19.
+- **The start on the web** is work of the page itself (about 0.9 of 1.0 s, cold), so that is ours to shorten.
+- Numbers with a large ± (first strokes and first pictures on the web, 10 values each) are only an order of magnitude.
 
 ### Web, processor at full speed
 
-*(empty)*
+| Notebook | Scenario | Median | 95 % | Worst | Missed | Work | Values |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| one-page | start: first picture, cold | 346 ±301 | 647 ±295 | 647 ±295 |  | 61 ±278 | 10 |
+| one-page | start: first control that answers, cold | 1012 ±262 | 1082 ±278 | 1082 ±278 |  | 919 ±229 | 10 |
+| one-page | open the notebook: its page is there, cold | 303 ±95 | 393 ±172 | 393 ±172 |  | 144 ±89 | 10 |
+| one-page | first point of the first stroke, cold | 172 ±96 | 215 ±82 | 215 ±82 |  | 9.6 ±6.3 | 10 |
+| one-page | first point of the next stroke, cold | 23 ±17 | 69 ±29 | 69 ±29 |  | 3.4 ±1.9 | 10 |
+| one-page | start: first picture, warm | 123 ±109 | 282 ±177 | 282 ±177 |  | 79 ±72 | 10 |
+| one-page | start: first control that answers, warm | 553 ±154 | 678 ±212 | 678 ±212 |  | 491 ±182 | 10 |
+| one-page | open the notebook: its page is there, warm | 201 ±82 | 233 ±72 | 233 ±72 |  | 69 ±39 | 10 |
+| one-page | first point of the first stroke, warm | 87 ±102 | 183 ±184 | 183 ±184 |  | 6.6 ±99 | 10 |
+| one-page | first point of the next stroke, warm | 22 ±18 | 58 ±36 | 58 ±36 |  | 3.2 ±1.4 | 10 |
+| one-page | a letter in the search | 32 ±1.8 | 76 ±33 | 149 ±59 |  | 3.2 ±2.2 | 120 |
+| one-page | F2 opens the field for a name | 24 ±4.5 | 68 ±18 | 73 ±18 |  | 2.5 ±0.5 | 30 |
+| one-page | a letter in a name | 24 ±1.7 | 54 ±7.9 | 67 ±14 |  | 1.9 ±0.2 | 120 |
+| one-page | Enter: the new name is in the list and above | 27 ±5.9 | 38 ±2.6 | 45 ±2.6 |  | 4.6 ±1.4 | 30 |
+| one-page | narrower: steps without a change | 33 ±2.9 | 80 ±20 | 105 ±20 |  | 17 ±2.2 | 160 |
+| one-page | narrower: 1160 to 1120 | 38 ±4.6 | 46 ±16 | 47 ±16 |  | 7.4 ±5.6 | 20 |
+| one-page | narrower: 1000 to 960 | 30 ±3.0 | 34 ±2.4 | 36 ±2.4 |  | 3.7 ±0.7 | 20 |
+| one-page | narrower: 680 to 640 | 23 ±1.1 | 26 ±3.0 | 29 ±3.0 |  | 5.1 ±1.0 | 20 |
+| one-page | wider: steps without a change | 35 ±3.6 | 77 ±4.8 | 90 ±13 |  | 20 ±2.4 | 160 |
+| one-page | wider: 640 to 680 | 36 ±6.5 | 48 ±4.4 | 53 ±4.4 |  | 11 ±2.4 | 20 |
+| one-page | wider: 960 to 1000 | 30 ±3.8 | 38 ±9.3 | 39 ±9.3 |  | 4.0 ±1.4 | 20 |
+| one-page | wider: 1120 to 1160 | 33 ±2.4 | 39 ±6.8 | 44 ±6.8 |  | 4.0 ±0.8 | 20 |
+| one-page | menu open: 1160 to 1120 | 84 ±18 | 113 ±32 | 113 ±32 |  | 42 ±29 | 10 |
+| one-page | menu open: 1120 to 1160 | 35 ±4.4 | 39 ±5.9 | 39 ±5.9 |  | 3.4 ±1.8 | 10 |
+| one-page | menu open: 1000 to 960 | 32 ±8.7 | 35 ±8.4 | 35 ±8.4 |  | 4.0 ±1.9 | 10 |
+| one-page | menu open: 960 to 1000 | 31 ±2.8 | 34 ±3.3 | 34 ±3.3 |  | 3.5 ±0.7 | 10 |
+| one-page | menu open: 680 to 640 | 22 ±2.7 | 25 ±4.7 | 25 ±4.7 |  | 4.6 ±2.4 | 10 |
+| one-page | menu open: 640 to 680 | 50 ±12 | 55 ±11 | 55 ±11 |  | 20 ±16 | 10 |
+| one-page | narrower, settings open: steps without a change | 39 ±1.8 | 49 ±6.0 | 55 ±3.7 |  | 4.3 ±0.5 | 160 |
+| one-page | narrower, settings open: 1160 to 1120 | 43 ±8.0 | 55 ±13 | 60 ±13 |  | 4.2 ±0.6 | 20 |
+| one-page | narrower, settings open: 1000 to 960 | 42 ±4.6 | 47 ±6.6 | 48 ±6.6 |  | 4.2 ±0.8 | 20 |
+| one-page | narrower, settings open: 680 to 640 | 35 ±5.9 | 44 ±5.9 | 45 ±5.9 |  | 4.8 ±0.8 | 20 |
+| one-page | wider, settings open: steps without a change | 40 ±1.5 | 49 ±6.6 | 53 ±6.7 |  | 4.1 ±0.4 | 160 |
+| one-page | wider, settings open: 640 to 680 | 37 ±4.8 | 41 ±6.0 | 42 ±6.0 |  | 6.5 ±1.2 | 20 |
+| one-page | wider, settings open: 960 to 1000 | 42 ±2.9 | 48 ±3.6 | 48 ±3.6 |  | 4.3 ±2.3 | 20 |
+| one-page | wider, settings open: 1120 to 1160 | 45 ±8.4 | 53 ±11 | 55 ±11 |  | 3.9 ±1.3 | 20 |
+| one-page | open: settings | 125 ±52 | 182 ±57 | 229 ±57 |  | 11 ±4.3 | 50 |
+| one-page | open: menu of the sync button | 43 ±2.7 | 124 ±48 | 161 ±48 |  | 6.5 ±2.1 | 50 |
+| one-page | open: menu of the touch switch | 63 ±4.8 | 128 ±41 | 165 ±41 |  | 8.2 ±2.0 | 50 |
+| one-page | open: sync details, from its menu | 39 ±1.5 | 61 ±32 | 78 ±32 |  | 8.3 ±5.9 | 50 |
+| one-page | open: page list | 41 ±2.5 | 54 ±17 | 81 ±17 |  | 8.6 ±1.2 | 50 |
+| one-page | a sample of the pen | 23 ±2.3 | 34 ±2.6 | 38 ±6.7 | 0.4 % ±0.5 | 1.1 ±0.1 | 3600 |
+| one-page | screen reader on: a letter in the search | 71 ±20 | 132 ±118 | 190 ±118 |  | 5.2 ±5.9 | 30 |
+| one-page | screen reader on: open: settings | 139 ±10 | 188 ±30 | 192 ±30 |  | 16 ±4.9 | 30 |
+| one-page | JavaScript, notebook open, at rest | 4.5 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, notebook open, at rest | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), notebook open, at rest | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, most after any step of the walk | 5.0 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, most after any step of the walk | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), most after any step of the walk | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, after the walk | 4.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, after the walk | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), after the walk | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | start: first picture, cold | 357 ±127 | 632 ±256 | 632 ±256 |  | 79 ±128 | 10 |
+| many-30000 | start: first control that answers, cold | 1040 ±152 | 1118 ±79 | 1118 ±79 |  | 910 ±171 | 10 |
+| many-30000 | open the notebook: its page is there, cold | 485 ±73 | 544 ±59 | 544 ±59 |  | 318 ±50 | 10 |
+| many-30000 | first point of the first stroke, cold | 123 ±109 | 228 ±121 | 228 ±121 |  | 24 ±21 | 10 |
+| many-30000 | first point of the next stroke, cold | 68 ±29 | 101 ±61 | 101 ±61 |  | 12 ±11 | 10 |
+| many-30000 | start: first picture, warm | 144 ±74 | 339 ±126 | 339 ±126 |  | 94 ±66 | 10 |
+| many-30000 | start: first control that answers, warm | 513 ±79 | 605 ±105 | 605 ±105 |  | 449 ±88 | 10 |
+| many-30000 | open the notebook: its page is there, warm | 366 ±50 | 386 ±113 | 386 ±113 |  | 224 ±77 | 10 |
+| many-30000 | first point of the first stroke, warm | 106 ±37 | 172 ±43 | 172 ±43 |  | 34 ±36 | 10 |
+| many-30000 | first point of the next stroke, warm | 41 ±20 | 87 ±24 | 87 ±24 |  | 4.9 ±2.7 | 10 |
+| many-30000 | change of page, for the first time: first picture | 41 ±4.0 | 101 ±29 | 107 ±29 |  | 5.9 ±2.5 | 70 |
+| many-30000 | change of page, again: first picture | 39 ±2.3 | 46 ±5.3 | 49 ±5.3 |  | 4.7 ±2.4 | 70 |
+| many-30000 | a letter in the search | 38 ±3.0 | 159 ±25 | 169 ±25 |  | 14 ±5.4 | 120 |
+| many-30000 | F2 opens the field for a name | 24 ±3.0 | 37 ±4.7 | 39 ±4.7 |  | 2.8 ±0.9 | 30 |
+| many-30000 | a letter in a name | 24 ±3.4 | 45 ±7.5 | 49 ±16 |  | 1.9 ±0.5 | 120 |
+| many-30000 | Enter: the new name is in the list and above | 85 ±9.2 | 111 ±17 | 111 ±17 |  | 65 ±8.0 | 30 |
+| many-30000 | scrolling the list | 90 ±9.8 | 219 ±35 | 256 ±43 | 43 % ±9.7 | 4.2 ±1.3 | 916 of 1200 |
+| many-30000 | jump to the end or the start of the list | 53 ±10 | 107 ±19 | 130 ±19 |  | 6.5 ±2.1 | 60 |
+| many-30000 | narrower: steps without a change | 36 ±4.4 | 83 ±7.0 | 102 ±18 |  | 17 ±2.5 | 160 |
+| many-30000 | narrower: 1160 to 1120 | 38 ±5.1 | 53 ±11 | 58 ±11 |  | 9.2 ±8.2 | 20 |
+| many-30000 | narrower: 1000 to 960 | 34 ±2.7 | 40 ±4.4 | 41 ±4.4 |  | 4.3 ±1.2 | 20 |
+| many-30000 | narrower: 680 to 640 | 23 ±2.3 | 25 ±4.5 | 27 ±4.5 |  | 5.1 ±1.4 | 20 |
+| many-30000 | wider: steps without a change | 37 ±3.5 | 82 ±8.8 | 104 ±15 |  | 19 ±3.8 | 160 |
+| many-30000 | wider: 640 to 680 | 43 ±8.4 | 50 ±7.6 | 53 ±7.6 |  | 16 ±5.4 | 20 |
+| many-30000 | wider: 960 to 1000 | 35 ±5.5 | 40 ±6.9 | 42 ±6.9 |  | 5.0 ±2.0 | 20 |
+| many-30000 | wider: 1120 to 1160 | 36 ±4.2 | 45 ±8.4 | 46 ±8.4 |  | 4.3 ±1.0 | 20 |
+| many-30000 | menu open: 1160 to 1120 | 89 ±32 | 121 ±35 | 121 ±35 |  | 46 ±29 | 10 |
+| many-30000 | menu open: 1120 to 1160 | 37 ±3.5 | 46 ±6.5 | 46 ±6.5 |  | 4.9 ±0.6 | 10 |
+| many-30000 | menu open: 1000 to 960 | 33 ±7.4 | 40 ±9.0 | 40 ±9.0 |  | 5.0 ±2.6 | 10 |
+| many-30000 | menu open: 960 to 1000 | 34 ±11 | 47 ±13 | 47 ±13 |  | 3.9 ±1.5 | 10 |
+| many-30000 | menu open: 680 to 640 | 23 ±7.1 | 24 ±17 | 24 ±17 |  | 5.0 ±7.5 | 10 |
+| many-30000 | menu open: 640 to 680 | 49 ±12 | 57 ±5.2 | 57 ±5.2 |  | 20 ±16 | 10 |
+| many-30000 | narrower, settings open: steps without a change | 42 ±1.6 | 50 ±3.7 | 58 ±6.7 |  | 4.3 ±0.5 | 160 |
+| many-30000 | narrower, settings open: 1160 to 1120 | 46 ±4.4 | 52 ±8.3 | 54 ±8.3 |  | 4.6 ±1.4 | 20 |
+| many-30000 | narrower, settings open: 1000 to 960 | 44 ±5.2 | 49 ±7.7 | 55 ±7.7 |  | 4.5 ±1.8 | 20 |
+| many-30000 | narrower, settings open: 680 to 640 | 40 ±6.0 | 43 ±4.7 | 43 ±4.7 |  | 4.9 ±1.7 | 20 |
+| many-30000 | wider, settings open: steps without a change | 43 ±1.4 | 51 ±3.5 | 56 ±4.4 |  | 4.1 ±0.6 | 160 |
+| many-30000 | wider, settings open: 640 to 680 | 41 ±3.3 | 46 ±8.5 | 48 ±8.5 |  | 8.3 ±3.4 | 20 |
+| many-30000 | wider, settings open: 960 to 1000 | 45 ±3.4 | 52 ±5.1 | 56 ±5.1 |  | 4.9 ±1.2 | 20 |
+| many-30000 | wider, settings open: 1120 to 1160 | 50 ±4.0 | 52 ±2.4 | 56 ±2.4 |  | 5.4 ±2.1 | 20 |
+| many-30000 | open: settings | 155 ±36 | 206 ±61 | 240 ±61 |  | 13 ±6.2 | 50 |
+| many-30000 | open: menu of the sync button | 44 ±13 | 126 ±49 | 130 ±49 |  | 6.7 ±1.4 | 50 |
+| many-30000 | open: menu of the touch switch | 66 ±4.1 | 130 ±35 | 144 ±35 |  | 8.4 ±1.3 | 50 |
+| many-30000 | open: sync details, from its menu | 45 ±24 | 83 ±30 | 104 ±30 |  | 18 ±15 | 50 |
+| many-30000 | open: page list | 44 ±1.6 | 56 ±13 | 58 ±13 |  | 11 ±1.8 | 50 |
+| many-30000 | screen reader on: a letter in the search | 137 ±18 | 170 ±24 | 176 ±24 |  | 32 ±9.9 | 30 |
+| many-30000 | screen reader on: open: settings | 138 ±5.7 | 180 ±42 | 181 ±42 |  | 16 ±7.5 | 30 |
+| many-30000 | screen reader on: change of page | 65 ±10 | 92 ±18 | 93 ±18 |  | 7.7 ±2.2 | 40 |
+| many-30000 | screen reader on: jump to the end or the start of the list | 53 ±6.1 | 119 ±14 | 127 ±14 |  | 9.8 ±5.1 | 40 |
+| many-30000 | JavaScript, notebook open, at rest | 12 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, notebook open, at rest | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), notebook open, at rest | 49 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, most after any step of the walk | 16 MB ±0.3 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, most after any step of the walk | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), most after any step of the walk | 49 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, after the walk | 13 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, after the walk | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), after the walk | 49 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | start: first picture, cold | 357 ±144 | 645 ±273 | 645 ±273 |  | 105 ±129 | 10 |
+| ink-20000 | start: first control that answers, cold | 999 ±226 | 1151 ±263 | 1151 ±263 |  | 889 ±199 | 10 |
+| ink-20000 | open the notebook: its page is there, cold | 481 ±54 | 563 ±61 | 563 ±61 |  | 322 ±48 | 10 |
+| ink-20000 | first point of the first stroke, cold | 85 ±42 | 184 ±74 | 184 ±74 |  | 10 ±8.5 | 10 |
+| ink-20000 | first point of the next stroke, cold | 25 ±27 | 88 ±52 | 88 ±52 |  | 5.7 ±8.1 | 10 |
+| ink-20000 | start: first picture, warm | 182 ±51 | 240 ±40 | 240 ±40 |  | 130 ±41 | 10 |
+| ink-20000 | start: first control that answers, warm | 583 ±93 | 648 ±94 | 648 ±94 |  | 483 ±144 | 10 |
+| ink-20000 | open the notebook: its page is there, warm | 350 ±59 | 455 ±89 | 455 ±89 |  | 237 ±81 | 10 |
+| ink-20000 | first point of the first stroke, warm | 89 ±47 | 121 ±63 | 121 ±63 |  | 21 ±51 | 10 |
+| ink-20000 | first point of the next stroke, warm | 54 ±67 | 113 ±93 | 113 ±93 |  | 7.4 ±13 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: first picture | 916 ±18 | 944 ±26 | 944 ±26 |  | 492 ±10 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: nothing left to do | 916 ±18 | 944 ±26 | 944 ±26 |  | 505 ±10 | 10 |
+| ink-20000 | to the empty page, again: first picture | 40 ±4.7 | 45 ±4.6 | 48 ±4.6 |  | 5.9 ±0.8 | 30 |
+| ink-20000 | to the page with 20,000 strokes, again: first picture | 835 ±17 | 892 ±64 | 910 ±64 |  | 432 ±8.9 | 20 |
+| ink-20000 | to the page with 20,000 strokes, again: nothing left to do | 835 ±17 | 892 ±64 | 910 ±64 |  | 439 ±8.3 | 20 |
+| ink-20000 | a sample of the pen | 22 ±1.6 | 32 ±2.3 | 41 ±2.6 | 0.2 % ±0.5 | 1.2 ±0.1 | 3600 |
+| ink-20000 | JavaScript, notebook open, at rest | 4.5 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, notebook open, at rest | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), notebook open, at rest | 52 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, most after any step of the walk | 5.0 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, most after any step of the walk | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), most after any step of the walk | 101 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, after the walk | 4.7 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, after the walk | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), after the walk | 101 MB ±0.0 |  |  |  |  | 10 |
 
 ### Web, processor slowed 6 times
 
-*(empty)*
+| Notebook | Scenario | Median | 95 % | Worst | Missed | Work | Values |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| one-page | start: first picture, cold | 465 ±68 | 484 ±65 | 484 ±65 |  | 307 ±96 | 10 |
+| one-page | start: first control that answers, cold | 1578 ±65 | 1660 ±54 | 1660 ±54 |  | 1320 ±262 | 10 |
+| one-page | open the notebook: its page is there, cold | 431 ±49 | 499 ±64 | 499 ±64 |  | 364 ±59 | 10 |
+| one-page | first point of the first stroke, cold | 148 ±29 | 162 ±44 | 162 ±44 |  | 55 ±30 | 10 |
+| one-page | first point of the next stroke, cold | 28 ±19 | 60 ±22 | 60 ±22 |  | 12 ±3.4 | 10 |
+| one-page | start: first picture, warm | 140 ±68 | 317 ±162 | 317 ±162 |  | 139 ±100 | 10 |
+| one-page | start: first control that answers, warm | 1175 ±137 | 1226 ±180 | 1226 ±180 |  | 1035 ±183 | 10 |
+| one-page | open the notebook: its page is there, warm | 279 ±47 | 379 ±81 | 379 ±81 |  | 156 ±38 | 10 |
+| one-page | first point of the first stroke, warm | 135 ±33 | 158 ±43 | 158 ±43 |  | 52 ±33 | 10 |
+| one-page | first point of the next stroke, warm | 24 ±38 | 37 ±72 | 37 ±72 |  | 11 ±14 | 10 |
+| one-page | a letter in the search | 35 ±3.0 | 104 ±51 | 155 ±12 |  | 13 ±2.4 | 120 |
+| one-page | F2 opens the field for a name | 27 ±5.4 | 82 ±38 | 88 ±38 |  | 9.8 ±1.3 | 30 |
+| one-page | a letter in a name | 24 ±2.1 | 58 ±10 | 65 ±4.9 |  | 6.7 ±0.8 | 120 |
+| one-page | Enter: the new name is in the list and above | 33 ±15 | 52 ±13 | 53 ±13 |  | 22 ±1.5 | 30 |
+| one-page | narrower: steps without a change | 39 ±2.2 | 86 ±9.9 | 104 ±29 |  | 25 ±2.4 | 160 |
+| one-page | narrower: 1160 to 1120 | 39 ±4.2 | 46 ±5.4 | 46 ±5.4 |  | 12 ±0.9 | 20 |
+| one-page | narrower: 1000 to 960 | 37 ±2.8 | 44 ±9.0 | 45 ±9.0 |  | 11 ±0.8 | 20 |
+| one-page | narrower: 680 to 640 | 31 ±1.3 | 34 ±4.9 | 34 ±4.9 |  | 15 ±1.8 | 20 |
+| one-page | wider: steps without a change | 42 ±5.0 | 80 ±23 | 85 ±29 |  | 26 ±1.9 | 160 |
+| one-page | wider: 640 to 680 | 42 ±6.3 | 45 ±5.8 | 47 ±5.8 |  | 20 ±3.1 | 20 |
+| one-page | wider: 960 to 1000 | 37 ±6.2 | 44 ±7.7 | 45 ±7.7 |  | 11 ±1.0 | 20 |
+| one-page | wider: 1120 to 1160 | 42 ±4.0 | 50 ±8.2 | 52 ±8.2 |  | 11 ±1.0 | 20 |
+| one-page | menu open: 1160 to 1120 | 100 ±51 | 141 ±61 | 141 ±61 |  | 65 ±49 | 10 |
+| one-page | menu open: 1120 to 1160 | 41 ±3.0 | 47 ±5.5 | 47 ±5.5 |  | 14 ±2.0 | 10 |
+| one-page | menu open: 1000 to 960 | 42 ±7.7 | 49 ±11 | 49 ±11 |  | 17 ±7.5 | 10 |
+| one-page | menu open: 960 to 1000 | 43 ±3.6 | 47 ±3.3 | 47 ±3.3 |  | 16 ±4.5 | 10 |
+| one-page | menu open: 680 to 640 | 32 ±1.4 | 37 ±4.2 | 37 ±4.2 |  | 16 ±2.0 | 10 |
+| one-page | menu open: 640 to 680 | 57 ±10 | 69 ±14 | 69 ±14 |  | 34 ±9.0 | 10 |
+| one-page | narrower, settings open: steps without a change | 47 ±3.0 | 54 ±5.9 | 58 ±5.5 |  | 12 ±0.3 | 160 |
+| one-page | narrower, settings open: 1160 to 1120 | 51 ±2.5 | 59 ±4.6 | 60 ±4.6 |  | 12 ±0.8 | 20 |
+| one-page | narrower, settings open: 1000 to 960 | 50 ±3.4 | 55 ±5.4 | 56 ±5.4 |  | 13 ±1.0 | 20 |
+| one-page | narrower, settings open: 680 to 640 | 44 ±4.7 | 48 ±3.2 | 49 ±3.2 |  | 15 ±1.0 | 20 |
+| one-page | wider, settings open: steps without a change | 47 ±0.9 | 55 ±2.0 | 59 ±4.7 |  | 12 ±0.6 | 160 |
+| one-page | wider, settings open: 640 to 680 | 50 ±3.2 | 55 ±5.5 | 57 ±5.5 |  | 19 ±1.6 | 20 |
+| one-page | wider, settings open: 960 to 1000 | 51 ±3.4 | 57 ±6.2 | 60 ±6.2 |  | 12 ±1.2 | 20 |
+| one-page | wider, settings open: 1120 to 1160 | 54 ±4.3 | 63 ±9.5 | 67 ±9.5 |  | 13 ±0.7 | 20 |
+| one-page | open: settings | 190 ±39 | 228 ±28 | 260 ±28 |  | 54 ±11 | 50 |
+| one-page | open: menu of the sync button | 44 ±5.4 | 126 ±57 | 165 ±57 |  | 21 ±0.7 | 50 |
+| one-page | open: menu of the touch switch | 64 ±3.9 | 119 ±43 | 132 ±43 |  | 27 ±1.7 | 50 |
+| one-page | open: sync details, from its menu | 53 ±13 | 90 ±11 | 96 ±11 |  | 35 ±4.3 | 50 |
+| one-page | open: page list | 44 ±3.0 | 55 ±14 | 64 ±14 |  | 20 ±2.0 | 50 |
+| one-page | a sample of the pen | 25 ±1.1 | 35 ±1.2 | 47 ±9.5 | 0.4 % ±0.5 | 3.9 ±0.3 | 3600 |
+| one-page | screen reader on: a letter in the search | 91 ±9.2 | 106 ±40 | 106 ±40 |  | 22 ±5.3 | 30 |
+| one-page | screen reader on: open: settings | 144 ±42 | 185 ±12 | 199 ±12 |  | 56 ±6.1 | 30 |
+| one-page | JavaScript, notebook open, at rest | 4.5 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, notebook open, at rest | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), notebook open, at rest | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, most after any step of the walk | 5.0 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, most after any step of the walk | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), most after any step of the walk | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, after the walk | 4.6 MB ±0.0 |  |  |  |  | 10 |
+| one-page | JavaScript, buffers, after the walk | 1.1 MB ±0.0 |  |  |  |  | 10 |
+| one-page | Rust (wasm), after the walk | 6.6 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | start: first picture, cold | 482 ±50 | 554 ±68 | 554 ±68 |  | 317 ±22 | 10 |
+| many-30000 | start: first control that answers, cold | 1603 ±47 | 1677 ±31 | 1677 ±31 |  | 1380 ±172 | 10 |
+| many-30000 | open the notebook: its page is there, cold | 1322 ±60 | 1358 ±32 | 1358 ±32 |  | 1243 ±47 | 10 |
+| many-30000 | first point of the first stroke, cold | 158 ±35 | 191 ±25 | 191 ±25 |  | 63 ±32 | 10 |
+| many-30000 | first point of the next stroke, cold | 23 ±24 | 56 ±23 | 56 ±23 |  | 12 ±6.5 | 10 |
+| many-30000 | start: first picture, warm | 141 ±40 | 165 ±38 | 165 ±38 |  | 100 ±3.6 | 10 |
+| many-30000 | start: first control that answers, warm | 1147 ±124 | 1191 ±198 | 1191 ±198 |  | 1009 ±183 | 10 |
+| many-30000 | open the notebook: its page is there, warm | 876 ±43 | 947 ±48 | 947 ±48 |  | 755 ±47 | 10 |
+| many-30000 | first point of the first stroke, warm | 146 ±26 | 174 ±38 | 174 ±38 |  | 49 ±8.5 | 10 |
+| many-30000 | first point of the next stroke, warm | 42 ±13 | 77 ±31 | 77 ±31 |  | 17 ±4.6 | 10 |
+| many-30000 | change of page, for the first time: first picture | 47 ±2.7 | 121 ±14 | 125 ±14 |  | 21 ±0.9 | 70 |
+| many-30000 | change of page, again: first picture | 41 ±2.3 | 45 ±3.6 | 47 ±3.6 |  | 15 ±0.6 | 70 |
+| many-30000 | a letter in the search | 61 ±1.6 | 155 ±15 | 204 ±34 |  | 38 ±1.6 | 120 |
+| many-30000 | F2 opens the field for a name | 37 ±7.0 | 69 ±24 | 87 ±24 |  | 12 ±1.6 | 30 |
+| many-30000 | a letter in a name | 32 ±2.9 | 65 ±29 | 99 ±15 |  | 8.7 ±0.7 | 120 |
+| many-30000 | Enter: the new name is in the list and above | 377 ±22 | 451 ±14 | 455 ±14 |  | 372 ±5.1 | 30 |
+| many-30000 | scrolling the list | 88 ±7.5 | 221 ±33 | 263 ±44 | 49 % ±2.9 | 5.8 ±0.4 | 906 of 1200 |
+| many-30000 | jump to the end or the start of the list | 64 ±3.3 | 122 ±36 | 140 ±36 |  | 25 ±1.9 | 60 |
+| many-30000 | narrower: steps without a change | 42 ±2.4 | 89 ±12 | 135 ±41 |  | 25 ±1.8 | 160 |
+| many-30000 | narrower: 1160 to 1120 | 44 ±3.7 | 49 ±5.3 | 54 ±5.3 |  | 15 ±0.9 | 20 |
+| many-30000 | narrower: 1000 to 960 | 42 ±3.6 | 46 ±1.8 | 46 ±1.8 |  | 13 ±0.9 | 20 |
+| many-30000 | narrower: 680 to 640 | 32 ±3.0 | 35 ±2.4 | 36 ±2.4 |  | 16 ±3.5 | 20 |
+| many-30000 | wider: steps without a change | 44 ±1.2 | 87 ±17 | 106 ±20 |  | 28 ±2.3 | 160 |
+| many-30000 | wider: 640 to 680 | 49 ±3.6 | 54 ±6.2 | 55 ±6.2 |  | 26 ±1.1 | 20 |
+| many-30000 | wider: 960 to 1000 | 42 ±2.8 | 49 ±7.5 | 51 ±7.5 |  | 13 ±0.7 | 20 |
+| many-30000 | wider: 1120 to 1160 | 44 ±1.6 | 47 ±6.3 | 49 ±6.3 |  | 13 ±1.6 | 20 |
+| many-30000 | menu open: 1160 to 1120 | 87 ±12 | 129 ±23 | 129 ±23 |  | 56 ±11 | 10 |
+| many-30000 | menu open: 1120 to 1160 | 46 ±4.5 | 54 ±9.8 | 54 ±9.8 |  | 14 ±2.2 | 10 |
+| many-30000 | menu open: 1000 to 960 | 43 ±5.0 | 53 ±10 | 53 ±10 |  | 15 ±1.1 | 10 |
+| many-30000 | menu open: 960 to 1000 | 44 ±5.6 | 53 ±10 | 53 ±10 |  | 16 ±4.9 | 10 |
+| many-30000 | menu open: 680 to 640 | 32 ±3.6 | 36 ±3.6 | 36 ±3.6 |  | 17 ±3.1 | 10 |
+| many-30000 | menu open: 640 to 680 | 59 ±10 | 71 ±17 | 71 ±17 |  | 36 ±11 | 10 |
+| many-30000 | narrower, settings open: steps without a change | 50 ±2.4 | 58 ±7.9 | 62 ±7.2 |  | 13 ±0.5 | 160 |
+| many-30000 | narrower, settings open: 1160 to 1120 | 56 ±3.7 | 61 ±5.2 | 62 ±5.2 |  | 14 ±0.8 | 20 |
+| many-30000 | narrower, settings open: 1000 to 960 | 53 ±8.6 | 59 ±14 | 60 ±14 |  | 15 ±0.4 | 20 |
+| many-30000 | narrower, settings open: 680 to 640 | 46 ±5.0 | 53 ±8.7 | 57 ±8.7 |  | 15 ±2.1 | 20 |
+| many-30000 | wider, settings open: steps without a change | 50 ±1.5 | 56 ±6.2 | 61 ±7.1 |  | 12 ±0.4 | 160 |
+| many-30000 | wider, settings open: 640 to 680 | 58 ±4.0 | 61 ±3.4 | 66 ±3.4 |  | 24 ±1.6 | 20 |
+| many-30000 | wider, settings open: 960 to 1000 | 55 ±8.2 | 60 ±2.6 | 64 ±2.6 |  | 14 ±2.1 | 20 |
+| many-30000 | wider, settings open: 1120 to 1160 | 56 ±4.3 | 64 ±7.4 | 65 ±7.4 |  | 15 ±3.3 | 20 |
+| many-30000 | open: settings | 196 ±16 | 283 ±43 | 287 ±43 |  | 57 ±7.0 | 50 |
+| many-30000 | open: menu of the sync button | 46 ±6.0 | 137 ±66 | 179 ±66 |  | 23 ±3.9 | 50 |
+| many-30000 | open: menu of the touch switch | 69 ±5.5 | 118 ±36 | 159 ±36 |  | 27 ±4.7 | 50 |
+| many-30000 | open: sync details, from its menu | 66 ±17 | 110 ±36 | 112 ±36 |  | 42 ±8.0 | 50 |
+| many-30000 | open: page list | 50 ±3.2 | 60 ±11 | 72 ±11 |  | 25 ±1.1 | 50 |
+| many-30000 | screen reader on: a letter in the search | 122 ±4.0 | 173 ±21 | 174 ±21 |  | 58 ±4.0 | 30 |
+| many-30000 | screen reader on: open: settings | 170 ±38 | 207 ±31 | 217 ±31 |  | 63 ±7.4 | 30 |
+| many-30000 | screen reader on: change of page | 49 ±10 | 100 ±42 | 114 ±42 |  | 23 ±2.9 | 40 |
+| many-30000 | screen reader on: jump to the end or the start of the list | 74 ±11 | 157 ±33 | 174 ±33 |  | 29 ±3.3 | 40 |
+| many-30000 | JavaScript, notebook open, at rest | 12 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, notebook open, at rest | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), notebook open, at rest | 49 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, most after any step of the walk | 16 MB ±0.3 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, most after any step of the walk | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), most after any step of the walk | 49 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, after the walk | 13 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | JavaScript, buffers, after the walk | 7.7 MB ±0.0 |  |  |  |  | 10 |
+| many-30000 | Rust (wasm), after the walk | 49 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | start: first picture, cold | 473 ±22 | 484 ±17 | 484 ±17 |  | 311 ±19 | 10 |
+| ink-20000 | start: first control that answers, cold | 1555 ±89 | 1632 ±96 | 1632 ±96 |  | 1349 ±103 | 10 |
+| ink-20000 | open the notebook: its page is there, cold | 1745 ±33 | 1783 ±38 | 1783 ±38 |  | 1693 ±26 | 10 |
+| ink-20000 | first point of the first stroke, cold | 138 ±13 | 158 ±16 | 158 ±16 |  | 44 ±7.9 | 10 |
+| ink-20000 | first point of the next stroke, cold | 34 ±26 | 62 ±38 | 62 ±38 |  | 15 ±9.2 | 10 |
+| ink-20000 | start: first picture, warm | 142 ±151 | 334 ±169 | 334 ±169 |  | 132 ±178 | 10 |
+| ink-20000 | start: first control that answers, warm | 999 ±225 | 1215 ±235 | 1215 ±235 |  | 929 ±333 | 10 |
+| ink-20000 | open the notebook: its page is there, warm | 1400 ±84 | 1490 ±60 | 1490 ±60 |  | 1297 ±47 | 10 |
+| ink-20000 | first point of the first stroke, warm | 145 ±27 | 160 ±20 | 160 ±20 |  | 49 ±13 | 10 |
+| ink-20000 | first point of the next stroke, warm | 38 ±13 | 65 ±26 | 65 ±26 |  | 16 ±7.2 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: first picture | 3523 ±39 | 3564 ±51 | 3564 ±51 |  | 3089 ±37 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: nothing left to do | 3523 ±39 | 3564 ±51 | 3564 ±51 |  | 3156 ±42 | 10 |
+| ink-20000 | to the empty page, again: first picture | 56 ±7.2 | 70 ±14 | 72 ±14 |  | 30 ±7.2 | 30 |
+| ink-20000 | to the page with 20,000 strokes, again: first picture | 3254 ±62 | 3310 ±62 | 3337 ±62 |  | 2820 ±36 | 20 |
+| ink-20000 | to the page with 20,000 strokes, again: nothing left to do | 3254 ±62 | 3310 ±62 | 3337 ±62 |  | 2871 ±28 | 20 |
+| ink-20000 | a sample of the pen | 26 ±2.2 | 37 ±4.0 | 48 ±6.2 | 0.7 % ±0.8 | 4.0 ±0.4 | 3600 |
+| ink-20000 | JavaScript, notebook open, at rest | 4.5 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, notebook open, at rest | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), notebook open, at rest | 52 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, most after any step of the walk | 5.0 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, most after any step of the walk | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), most after any step of the walk | 101 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, after the walk | 4.7 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | JavaScript, buffers, after the walk | 19 MB ±0.0 |  |  |  |  | 10 |
+| ink-20000 | Rust (wasm), after the walk | 101 MB ±0.0 |  |  |  |  | 10 |
 
 ### Desktop (Linux)
 
-*(empty)*
+| Notebook | Scenario | Median | 95 % | Worst | Missed | Work | Values |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| one-page | start: first picture, cold | 373 ±21 | 397 ±29 | 397 ±29 |  | 131 ±14 | 10 |
+| one-page | start: first control that answers, cold | 373 ±21 | 397 ±29 | 397 ±29 |  | 131 ±14 | 10 |
+| one-page | start with a notebook: its page and list are there, cold | 515 ±47 | 549 ±60 | 549 ±60 |  | 142 ±16 | 10 |
+| one-page | first point of the first stroke, cold | 17 ±8.3 | 27 ±9.4 | 27 ±9.4 |  | 4.1 ±1.9 | 10 |
+| one-page | first point of the next stroke, cold | 17 ±2.1 | 19 ±1.3 | 19 ±1.3 |  | 3.0 ±1.2 | 10 |
+| one-page | start: first picture, warm | 154 ±33 | 181 ±38 | 181 ±38 |  | 113 ±12 | 10 |
+| one-page | start: first control that answers, warm | 154 ±33 | 181 ±38 | 181 ±38 |  | 113 ±12 | 10 |
+| one-page | start with a notebook: its page and list are there, warm | 210 ±39 | 242 ±39 | 242 ±39 |  | 124 ±12 | 10 |
+| one-page | first point of the first stroke, warm | 17 ±4.4 | 25 ±9.2 | 25 ±9.2 |  | 3.8 ±1.7 | 10 |
+| one-page | first point of the next stroke, warm | 18 ±0.9 | 20 ±1.3 | 20 ±1.3 |  | 2.8 ±0.4 | 10 |
+| one-page | narrower: steps without a change | 17 ±1.8 | 31 ±5.6 | 39 ±7.9 |  | 3.0 ±0.4 | 140 |
+| one-page | narrower: 1160 to 1120 | 19 ±1.8 | 27 ±16 | 32 ±16 |  | 3.5 ±0.6 | 20 |
+| one-page | narrower: 1080 to 1040 | 18 ±2.2 | 31 ±7.4 | 33 ±7.4 |  | 3.0 ±1.3 | 20 |
+| one-page | narrower: 840 to 800 | 16 ±1.5 | 24 ±9.3 | 25 ±9.3 |  | 2.6 ±0.5 | 20 |
+| one-page | narrower: 640 to 600 | 14 ±2.5 | 25 ±12 | 29 ±12 |  | 2.3 ±0.3 | 20 |
+| one-page | wider: 600 to 640 | 8.3 ±0.7 | 8.8 ±0.6 | 8.9 ±0.6 |  | 2.3 ±0.4 | 20 |
+| one-page | wider: steps without a change | 10 ±0.6 | 13 ±1.1 | 15 ±2.0 |  | 3.0 ±0.2 | 140 |
+| one-page | wider: 800 to 840 | 9.2 ±1.6 | 11 ±2.2 | 11 ±2.2 |  | 3.0 ±1.1 | 20 |
+| one-page | wider: 1040 to 1080 | 10 ±0.5 | 11 ±1.6 | 13 ±1.6 |  | 3.0 ±0.6 | 20 |
+| one-page | wider: 1120 to 1160 | 11 ±0.6 | 12 ±0.9 | 13 ±0.9 |  | 3.3 ±0.4 | 20 |
+| one-page | menu open: 1160 to 1120 | 11 ±1.4 | 12 ±2.8 | 12 ±2.8 |  | 3.6 ±0.5 | 10 |
+| one-page | menu open: 1120 to 1160 | 12 ±2.1 | 15 ±3.7 | 15 ±3.7 |  | 4.3 ±2.0 | 10 |
+| one-page | menu open: 1080 to 1040 | 11 ±3.1 | 15 ±4.5 | 15 ±4.5 |  | 3.8 ±2.4 | 10 |
+| one-page | menu open: 1040 to 1080 | 11 ±0.2 | 14 ±1.1 | 14 ±1.1 |  | 3.7 ±0.3 | 10 |
+| one-page | menu open: 840 to 800 | 9.3 ±1.5 | 10 ±3.2 | 10 ±3.2 |  | 3.0 ±1.2 | 10 |
+| one-page | menu open: 800 to 840 | 9.9 ±1.1 | 11 ±0.8 | 11 ±0.8 |  | 3.3 ±0.6 | 10 |
+| one-page | menu open: 640 to 600 | 8.8 ±2.2 | 11 ±2.7 | 11 ±2.7 |  | 2.9 ±1.8 | 10 |
+| one-page | menu open: 600 to 640 | 8.6 ±2.0 | 11 ±2.5 | 11 ±2.5 |  | 3.1 ±1.0 | 10 |
+| one-page | narrower, settings open: steps without a change | 16 ±1.9 | 27 ±6.0 | 33 ±5.9 |  | 3.0 ±0.4 | 140 |
+| one-page | narrower, settings open: 1160 to 1120 | 17 ±2.3 | 25 ±3.1 | 25 ±3.1 |  | 3.5 ±1.4 | 20 |
+| one-page | narrower, settings open: 1080 to 1040 | 17 ±2.1 | 25 ±12 | 33 ±12 |  | 2.9 ±0.4 | 20 |
+| one-page | narrower, settings open: 840 to 800 | 8.7 ±1.4 | 9.7 ±2.6 | 11 ±2.6 |  | 3.0 ±0.8 | 20 |
+| one-page | narrower, settings open: 640 to 600 | 7.7 ±0.7 | 9.1 ±0.9 | 9.2 ±0.9 |  | 2.4 ±0.4 | 20 |
+| one-page | wider, settings open: 600 to 640 | 7.8 ±0.4 | 8.6 ±0.5 | 9.3 ±0.5 |  | 2.3 ±0.3 | 20 |
+| one-page | wider, settings open: steps without a change | 9.6 ±0.4 | 12 ±1.6 | 14 ±1.9 |  | 3.0 ±0.4 | 140 |
+| one-page | wider, settings open: 800 to 840 | 8.8 ±1.2 | 10 ±2.0 | 11 ±2.0 |  | 3.1 ±0.6 | 20 |
+| one-page | wider, settings open: 1040 to 1080 | 9.7 ±1.3 | 11 ±2.1 | 12 ±2.1 |  | 3.0 ±1.2 | 20 |
+| one-page | wider, settings open: 1120 to 1160 | 11 ±1.3 | 12 ±2.9 | 15 ±2.9 |  | 3.4 ±1.2 | 20 |
+| one-page | open: settings | 22 ±2.7 | 32 ±8.7 | 37 ±8.7 |  | 4.7 ±0.5 | 50 |
+| one-page | open: menu of the sync button | 14 ±2.3 | 57 ±40 | 87 ±40 |  | 1.8 ±0.2 | 50 |
+| one-page | open: menu of the touch switch | 13 ±2.5 | 20 ±2.5 | 21 ±2.5 |  | 1.9 ±0.5 | 50 |
+| one-page | open: sync details, from its menu | 14 ±0.8 | 25 ±3.2 | 25 ±3.2 |  | 4.6 ±0.7 | 50 |
+| one-page | open: page list | 16 ±4.5 | 26 ±3.0 | 28 ±3.0 |  | 4.2 ±1.1 | 50 |
+| one-page | a sample of the pen | 23 ±0.2 | 30 ±0.3 | 33 ±0.9 | 0.0 % ±0.0 | 1.2 ±0.1 | 3600 |
+| one-page | whole program, notebook open, at rest | 256 MB ±1.5 |  |  |  |  | 10 |
+| one-page | whole program, after the walk | 256 MB ±1.6 |  |  |  |  | 10 |
+| one-page | whole program, most since its start | 256 MB ±1.6 |  |  |  |  | 10 |
+| many-30000 | start: first picture, cold | 371 ±30 | 378 ±49 | 378 ±49 |  | 132 ±15 | 10 |
+| many-30000 | start: first control that answers, cold | 371 ±30 | 378 ±49 | 378 ±49 |  | 132 ±15 | 10 |
+| many-30000 | start with a notebook: its page and list are there, cold | 632 ±48 | 647 ±54 | 647 ±54 |  | 167 ±29 | 10 |
+| many-30000 | first point of the first stroke, cold | 16 ±6.6 | 24 ±7.3 | 24 ±7.3 |  | 3.1 ±1.5 | 10 |
+| many-30000 | first point of the next stroke, cold | 19 ±1.8 | 21 ±2.1 | 21 ±2.1 |  | 3.2 ±1.9 | 10 |
+| many-30000 | start: first picture, warm | 149 ±17 | 170 ±18 | 170 ±18 |  | 111 ±12 | 10 |
+| many-30000 | start: first control that answers, warm | 149 ±17 | 170 ±18 | 170 ±18 |  | 111 ±12 | 10 |
+| many-30000 | start with a notebook: its page and list are there, warm | 289 ±22 | 309 ±46 | 309 ±46 |  | 143 ±16 | 10 |
+| many-30000 | first point of the first stroke, warm | 19 ±4.4 | 24 ±6.8 | 24 ±6.8 |  | 3.2 ±1.0 | 10 |
+| many-30000 | first point of the next stroke, warm | 19 ±1.3 | 20 ±1.2 | 20 ±1.2 |  | 2.9 ±0.4 | 10 |
+| many-30000 | change of page, for the first time: first picture | 33 ±2.1 | 41 ±3.0 | 46 ±3.0 |  | 6.8 ±1.2 | 70 |
+| many-30000 | change of page, again: first picture | 34 ±1.6 | 42 ±1.8 | 43 ±1.8 |  | 6.3 ±1.0 | 70 |
+| many-30000 | scrolling the list | 12 ±0.7 | 19 ±0.5 | 21 ±2.0 | 0.0 % ±0.0 | 0.6 ±0.0 | 1200 |
+| many-30000 | jump to the end or the start of the list | 12 ±2.9 | 19 ±3.2 | 20 ±3.2 |  | 1.7 ±0.3 | 60 |
+| many-30000 | narrower: steps without a change | 18 ±1.9 | 30 ±2.5 | 39 ±9.2 |  | 3.4 ±0.3 | 140 |
+| many-30000 | narrower: 1160 to 1120 | 20 ±0.5 | 34 ±9.2 | 36 ±9.2 |  | 3.9 ±0.7 | 20 |
+| many-30000 | narrower: 1080 to 1040 | 17 ±1.5 | 28 ±13 | 38 ±13 |  | 3.4 ±0.9 | 20 |
+| many-30000 | narrower: 840 to 800 | 16 ±2.2 | 24 ±3.8 | 25 ±3.8 |  | 2.9 ±0.6 | 20 |
+| many-30000 | narrower: 640 to 600 | 16 ±0.8 | 24 ±6.2 | 28 ±6.2 |  | 3.0 ±0.2 | 20 |
+| many-30000 | wider: 600 to 640 | 8.5 ±1.3 | 9.3 ±4.1 | 9.6 ±4.1 |  | 2.7 ±1.2 | 20 |
+| many-30000 | wider: steps without a change | 10 ±0.5 | 13 ±1.1 | 15 ±1.3 |  | 3.3 ±0.4 | 140 |
+| many-30000 | wider: 800 to 840 | 9.1 ±0.5 | 10 ±1.6 | 11 ±1.6 |  | 3.0 ±0.5 | 20 |
+| many-30000 | wider: 1040 to 1080 | 11 ±0.9 | 14 ±2.0 | 14 ±2.0 |  | 3.6 ±0.6 | 20 |
+| many-30000 | wider: 1120 to 1160 | 11 ±1.8 | 14 ±3.6 | 14 ±3.6 |  | 3.8 ±1.2 | 20 |
+| many-30000 | menu open: 1160 to 1120 | 11 ±3.3 | 16 ±4.3 | 16 ±4.3 |  | 4.1 ±2.2 | 10 |
+| many-30000 | menu open: 1120 to 1160 | 12 ±1.7 | 16 ±3.1 | 16 ±3.1 |  | 4.9 ±1.7 | 10 |
+| many-30000 | menu open: 1080 to 1040 | 11 ±1.0 | 13 ±1.2 | 13 ±1.2 |  | 3.9 ±0.5 | 10 |
+| many-30000 | menu open: 1040 to 1080 | 12 ±2.4 | 16 ±3.7 | 16 ±3.7 |  | 4.4 ±2.0 | 10 |
+| many-30000 | menu open: 840 to 800 | 10 ±3.0 | 15 ±4.5 | 15 ±4.5 |  | 4.5 ±2.6 | 10 |
+| many-30000 | menu open: 800 to 840 | 11 ±2.2 | 14 ±2.6 | 14 ±2.6 |  | 4.2 ±2.4 | 10 |
+| many-30000 | menu open: 640 to 600 | 8.9 ±3.2 | 13 ±3.9 | 13 ±3.9 |  | 3.8 ±3.0 | 10 |
+| many-30000 | menu open: 600 to 640 | 9.2 ±3.7 | 13 ±6.3 | 13 ±6.3 |  | 3.8 ±2.2 | 10 |
+| many-30000 | narrower, settings open: steps without a change | 17 ±1.2 | 29 ±9.0 | 38 ±8.2 |  | 3.3 ±0.6 | 140 |
+| many-30000 | narrower, settings open: 1160 to 1120 | 17 ±1.6 | 32 ±8.4 | 35 ±8.4 |  | 3.8 ±0.8 | 20 |
+| many-30000 | narrower, settings open: 1080 to 1040 | 17 ±1.8 | 26 ±6.9 | 34 ±6.9 |  | 3.2 ±1.1 | 20 |
+| many-30000 | narrower, settings open: 840 to 800 | 8.9 ±3.5 | 12 ±3.7 | 13 ±3.7 |  | 3.2 ±2.5 | 20 |
+| many-30000 | narrower, settings open: 640 to 600 | 7.7 ±0.8 | 9.2 ±1.6 | 10 ±1.6 |  | 2.5 ±0.8 | 20 |
+| many-30000 | wider, settings open: 600 to 640 | 8.1 ±0.8 | 12 ±3.2 | 12 ±3.2 |  | 3.0 ±0.8 | 20 |
+| many-30000 | wider, settings open: steps without a change | 9.7 ±0.5 | 13 ±1.6 | 15 ±1.3 |  | 3.4 ±0.5 | 140 |
+| many-30000 | wider, settings open: 800 to 840 | 9.5 ±1.7 | 11 ±4.6 | 11 ±4.6 |  | 3.5 ±1.9 | 20 |
+| many-30000 | wider, settings open: 1040 to 1080 | 11 ±1.2 | 13 ±3.0 | 13 ±3.0 |  | 3.7 ±1.0 | 20 |
+| many-30000 | wider, settings open: 1120 to 1160 | 11 ±1.3 | 15 ±2.2 | 16 ±2.2 |  | 4.4 ±1.8 | 20 |
+| many-30000 | open: settings | 21 ±3.2 | 35 ±5.7 | 36 ±5.7 |  | 4.5 ±0.6 | 50 |
+| many-30000 | open: menu of the sync button | 15 ±3.0 | 58 ±13 | 60 ±13 |  | 2.1 ±0.4 | 50 |
+| many-30000 | open: menu of the touch switch | 14 ±3.1 | 20 ±2.1 | 21 ±2.1 |  | 2.1 ±0.8 | 50 |
+| many-30000 | open: sync details, from its menu | 14 ±2.2 | 24 ±1.2 | 25 ±1.2 |  | 4.4 ±1.3 | 50 |
+| many-30000 | open: page list | 15 ±6.5 | 27 ±2.2 | 28 ±2.2 |  | 3.9 ±0.5 | 50 |
+| many-30000 | whole program, notebook open, at rest | 315 MB ±0.9 |  |  |  |  | 10 |
+| many-30000 | whole program, after the walk | 319 MB ±1.6 |  |  |  |  | 10 |
+| many-30000 | whole program, most since its start | 319 MB ±1.6 |  |  |  |  | 10 |
+| ink-20000 | start: first picture, cold | 363 ±14 | 376 ±17 | 376 ±17 |  | 128 ±4.3 | 10 |
+| ink-20000 | start: first control that answers, cold | 363 ±14 | 376 ±17 | 376 ±17 |  | 128 ±4.3 | 10 |
+| ink-20000 | start with a notebook: its page and list are there, cold | 663 ±17 | 676 ±12 | 676 ±12 |  | 146 ±2.9 | 10 |
+| ink-20000 | first point of the first stroke, cold | 18 ±4.2 | 19 ±1.7 | 19 ±1.7 |  | 3.9 ±1.0 | 10 |
+| ink-20000 | first point of the next stroke, cold | 19 ±1.3 | 21 ±2.0 | 21 ±2.0 |  | 2.6 ±0.6 | 10 |
+| ink-20000 | start: first picture, warm | 153 ±20 | 165 ±16 | 165 ±16 |  | 114 ±11 | 10 |
+| ink-20000 | start: first control that answers, warm | 153 ±20 | 165 ±16 | 165 ±16 |  | 114 ±11 | 10 |
+| ink-20000 | start with a notebook: its page and list are there, warm | 227 ±30 | 241 ±17 | 241 ±17 |  | 126 ±11 | 10 |
+| ink-20000 | first point of the first stroke, warm | 17 ±6.4 | 24 ±8.2 | 24 ±8.2 |  | 3.8 ±1.4 | 10 |
+| ink-20000 | first point of the next stroke, warm | 19 ±0.4 | 21 ±1.9 | 21 ±1.9 |  | 2.8 ±0.9 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: first picture | 335 ±7.4 | 340 ±8.8 | 340 ±8.8 |  | 12 ±2.8 | 10 |
+| ink-20000 | to the page with 20,000 strokes, for the first time: nothing left to do | 335 ±7.4 | 340 ±8.8 | 340 ±8.8 |  | 12 ±2.8 | 10 |
+| ink-20000 | to the empty page, again: first picture | 32 ±5.4 | 41 ±4.5 | 42 ±4.5 |  | 6.8 ±2.0 | 30 |
+| ink-20000 | to the page with 20,000 strokes, again: first picture | 291 ±8.6 | 296 ±31 | 307 ±31 |  | 8.4 ±0.9 | 20 |
+| ink-20000 | to the page with 20,000 strokes, again: nothing left to do | 291 ±8.6 | 296 ±31 | 307 ±31 |  | 8.4 ±0.9 | 20 |
+| ink-20000 | a sample of the pen | 23 ±0.4 | 31 ±0.5 | 33 ±6.7 | 0.0 % ±0.3 | 1.2 ±0.1 | 2070 of 3600 |
+| ink-20000 | whole program, notebook open, at rest | 289 MB ±1.2 |  |  |  |  | 10 |
+| ink-20000 | whole program, after the walk | 389 MB ±0.9 |  |  |  |  | 10 |
+| ink-20000 | whole program, most since its start | 389 MB ±0.9 |  |  |  |  | 10 |
 
 ### Size of the download
 
-*(empty)*
+Web, a first start without a notebook: 25 files, 16.00 MB plain, 6.18 MB with gzip, 4.50 MB with brotli. Desktop: the
+program has 76 MB, not compressed.
 
 ## What is open
 

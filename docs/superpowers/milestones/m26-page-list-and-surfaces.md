@@ -5,6 +5,9 @@ Spec: [design](../specs/2026-12-30-m25-one-interface-design.md), steps 6 to 10
 Plan: none
 
 - **M26-1** Page list, model: one model for both platforms, changes instead of the whole list. Open.
+  - Scrolling the list on the web misses 43 % of its frames in the baseline (`docs/research/interface-baseline.md`,
+    30,000 pages, no graphics chip), with only 4 ms of work a turn. First find out where the rest goes, on a machine with a
+    graphics chip too. Desktop: not affected, none missed.
 - **M26-2** Page list on the desktop: search, renaming, creating, moving, deleting as on the web. Open.
 - **M26-3** Overlays: one stack, right-click menus on the desktop, dialogs and notices. Open. Found 2026-12-31:
   - The press that closes a menu should do nothing else (M20 design). Web: so it is, with a test. Desktop: the
