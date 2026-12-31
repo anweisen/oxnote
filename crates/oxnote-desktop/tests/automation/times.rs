@@ -657,7 +657,18 @@ fn around(width: u32) -> [Area; 2] {
   [(0, 0, width as u16, 116), (0, 300, width as u16, 24)]
 }
 
+/// Opens the page with the strokes, if the notebook has one.
+fn to_the_strokes(v: &mut Visit) {
+  let s = v.state();
+  if s["tree_rows"].as_u64() == Some(3) {
+    v.user.click(page_row(&s, 1));
+    v.idle();
+    assert_eq!(v.text("page"), "Written");
+  }
+}
+
 fn resize(v: &mut Visit) {
+  to_the_strokes(v);
   let narrower: Vec<_> = WIDTHS.windows(2).map(|w| (w[0], w[1])).collect();
   let wider: Vec<_> = narrower.iter().rev().map(|&(a, b)| (b, a)).collect();
   let sweep = |v: &mut Visit, more: &str| {
@@ -749,13 +760,8 @@ fn pen_samples(v: &mut Visit) {
   // new ink further than `REACH` from the sample before: only the last one can bring ink there.
   const JUMP: usize = 44;
   const REACH: usize = 12;
+  to_the_strokes(v);
   let s = v.state();
-  if s["tree_rows"].as_u64() == Some(3) {
-    // the page with the strokes
-    v.user.click(page_row(&s, 1));
-    v.idle();
-    assert_eq!(v.text("page"), "Written");
-  }
   let (cx, cy, ..) = canvas(&s);
   for k in 0..4 {
     let (x, y) = (f32::from(cx) + 200.0, f32::from(cy) + 150.0 + 60.0 * k as f32);
