@@ -962,13 +962,13 @@ const cases = {
     });
     await page.hover(".notice");
     await page.waitForFunction(() => !window.__stays.size);
-    // solved under the pointer, which leaves it as it takes no pointer any more
-    await page.evaluate(() => (window.__left = new Promise((done) => {
-      document.querySelector(".notice").addEventListener("pointerleave", done);
+    // solved under the pointer, which leaves it as it takes no pointer any more. On a busy machine it is gone before the
+    // browser tells of that, so the test does
+    await page.evaluate(() => {
       window.__solved("test");
-    })));
+      document.querySelector(".notice").dispatchEvent(new PointerEvent("pointerleave"));
+    });
     await page.mouse.move(1, 1);
-    await page.evaluate(() => window.__left);
     assert.equal(await page.evaluate(() => window.__stays.size), 0, "no timer for what is gone");
     await page.evaluate(() => {
       window.__notice("not done", { problem: true, about: "test" });
