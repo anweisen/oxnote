@@ -206,12 +206,18 @@ fn value(line: &str, rust: bool) -> Option<&'static str> {
       let n = hex(i + 2);
       [6, 8].contains(&n) && alone(i, i + 2 + n)
     });
+  // CSS knows no case
+  let lower = if rust {
+    line.to_string()
+  } else {
+    line.to_ascii_lowercase()
+  };
   let call = ["rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch"]
     .iter()
     .any(|name| {
-      line.match_indices(&format!("{name}(")).any(|(i, all)| {
-        let inside = line[i + all.len()..].trim_start();
-        let first = |c: char| c.is_ascii_digit() || c == '.';
+      lower.match_indices(&format!("{name}(")).any(|(i, all)| {
+        let inside = lower[i + all.len()..].trim_start();
+        let first = |c: char| c.is_ascii_digit() || ".-+".contains(c);
         // `rgba(0)` is no colour at all
         alone(i, i + name.len()) && inside.starts_with(first) && !(rust && inside.starts_with("0)"))
       })
@@ -257,6 +263,8 @@ mod tests {
       ("web/new.css", "a { color: rgb(27 27 29 / .5); }"),
       ("web/new.css", "a { background: white; }"),
       ("web/new.css", "a { color: hsl(20 10% 5%); }"),
+      ("web/new.css", "a { color: RGB(255 0 0); }"),
+      ("web/new.css", "a { color: hsl(-30 80% 50%); }"),
       ("web/new.html", r##"<i style="color:#fff">"##),
       ("web/new.js", "x.style.color = `rgba(1, 2, 3, .4)`;"),
       ("web/new.ts", r#"const path = "M3 4h18v16H3z";"#),

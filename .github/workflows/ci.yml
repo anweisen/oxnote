@@ -28,9 +28,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust and the web jobs, changes in web/ alone the Rust jobs: no
-  # Rust code reads web/ but `xtask i18n` and `xtask values`, which the gate runs. An unknown range (new branch, force push,
-  # manual run) runs everything.
+  # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust and the web jobs, changes in web/ alone the Rust jobs: Rust
+  # code reads nothing of web/ but shell.css (a test of oxnote-ui) and what `xtask i18n` and `xtask values` read, which
+  # the gate runs. An unknown range (new branch, force push, manual run) runs everything.
   changes:
     name: changes
     runs-on: ubuntu-latest
@@ -67,7 +67,7 @@ jobs:
             printf '%s\n' "$files"
             code=$(printf '%s\n' "$files" | grep -vE '(\.md$|^docs/|^LICENSE)' || true)
             [ -n "$code" ] || web=false
-            [ -n "$(printf '%s\n' "$code" | grep -v '^web/' || true)" ] || rust=false
+            [ -n "$(printf '%s\n' "$code" | grep -vP '^web/(?!shell\.css$)' || true)" ] || rust=false
           fi
           echo "range=${range:-unknown} rust=$rust web=$web"
           printf 'rust=%s\nweb=%s\n' "$rust" "$web" >> "$GITHUB_OUTPUT"
