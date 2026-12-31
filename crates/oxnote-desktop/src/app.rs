@@ -281,6 +281,8 @@ struct Viewer {
   list: List,
   /// Where in the edge of the page list the mouse holds it, while it is dragged.
   list_edge: Option<Pixels>,
+  /// What the layout was asked with last.
+  around_page: layout::Input,
   sync_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   nav_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   /// The page list where it was drawn last.
@@ -1475,6 +1477,7 @@ impl Viewer {
   fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let now = self.around_page(window);
     self.list = layout::kept(now);
+    self.around_page = now;
     let plan = layout::plan(now);
     let a = &self.around;
     if (
@@ -1689,7 +1692,8 @@ impl Viewer {
     self.show_paused();
     // this touch does nothing, so it says why at once
     self.around.sync = true;
-    self.around.plan.panel = Spot::Over(layout::PANEL_WIDTH);
+    self.around_page.panel = true;
+    self.around.plan = layout::plan(self.around_page);
     cx.notify();
     true
   }
@@ -5447,6 +5451,7 @@ pub fn run(mut opts: Options) {
               tree_scroll: Default::default(),
               list: List::default(),
               list_edge: None,
+              around_page: layout::Input::default(),
               list_bounds: Rc::default(),
               messages_bounds: Rc::default(),
               sync_button: Rc::default(),

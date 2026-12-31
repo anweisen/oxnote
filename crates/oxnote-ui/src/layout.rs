@@ -49,7 +49,7 @@ impl Default for List {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Input {
   /// Of the window, in its pixels.
   pub width: f32,

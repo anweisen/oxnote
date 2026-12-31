@@ -7785,9 +7785,7 @@ fn one_message_tells_that_changes_wait() {
     std::thread::sleep(Duration::from_millis(1300));
   }
   assert_eq!(failures(&mut c).len(), 1);
-  let banner = state(&mut c)["banners"][0].clone();
-  let canvas = state(&mut c)["canvas"].clone();
-  let at = (side(&canvas, 0) + side(&canvas, 2) - 40.0, side(&banner, 1) + 18.0);
+  let at = dismiss_button(&mut c);
   c.ok(mouse("down", at));
   std::thread::sleep(Duration::from_millis(200));
   c.ok(mouse("up", at));
@@ -8499,6 +8497,11 @@ fn the_tooltip_of_a_long_name_wraps() {
   for width in [1200.0, 600.0] {
     c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
     c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    if s["list"] == false {
+      // over the page in a narrow window
+      shell_click(&mut c, &s["nav_button"]);
+    }
     let shown = state(&mut c)["controls"].clone();
     let rows = shown.as_object().unwrap().keys().filter(|k| k.starts_with("expand:"));
     let mut wrapped = 0;
