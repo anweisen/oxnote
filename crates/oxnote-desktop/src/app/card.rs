@@ -16,7 +16,7 @@ use oxnote_ui::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_action, sy
 use oxnote_ui::motion;
 
 use super::chrome::Palette;
-use super::glyph::{static_svg_bytes, static_sync_glyph, static_touch_glyph};
+use super::glyph::{static_icon_svg_bytes, static_sync_glyph, static_touch_glyph};
 use super::*;
 
 const CARD_WIDTH: f32 = 304.0;
@@ -162,7 +162,7 @@ fn card_row(
     .when(ticked, |d| {
       d.child(
         svg()
-          .data(static_svg_bytes(Icon::Tick.path()))
+          .data(static_icon_svg_bytes(Icon::Tick))
           .size(px(16.0))
           .text_color(rgb(p.accent))
           .with_transformation(Transformation::scale(size(scale, scale)))
@@ -360,7 +360,7 @@ impl Viewer {
           SyncAction::ShowDetails => ("card-details", "show_details"),
         };
         let icon = svg()
-          .data(static_svg_bytes(action.icon().path()))
+          .data(static_icon_svg_bytes(action.icon()))
           .size(px(size::ICON))
           .text_color(rgb(p.muted))
           .with_transformation(Transformation::scale(size(scale, scale)))
@@ -461,7 +461,7 @@ impl Viewer {
         }
         TouchMenuEntry::OpenSettings => {
           let gear = svg()
-            .data(static_svg_bytes(Icon::Gear.path()))
+            .data(static_icon_svg_bytes(Icon::Gear))
             .size(px(size::ICON))
             .text_color(rgb(p.muted))
             .with_transformation(Transformation::scale(size(scale, scale)))

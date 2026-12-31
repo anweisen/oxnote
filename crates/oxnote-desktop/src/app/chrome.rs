@@ -267,8 +267,8 @@ impl PartState for DockState {
 }
 
 /// The icon of a control, if it has one.
-fn icon_of(id: &str) -> Option<&'static str> {
-  let icon = match id {
+fn icon_of(id: &str) -> Option<Icon> {
+  Some(match id {
     "navigation" => Icon::Rail,
     "open-file" => Icon::File,
     "open-folder" => Icon::Folder,
@@ -285,22 +285,17 @@ fn icon_of(id: &str) -> Option<&'static str> {
     "t-lasso" => Icon::Lasso,
     "t-text" => Icon::Text,
     "close" => Icon::Close,
-    "minimize" => return Some(icons::WINDOW_MINIMIZE),
-    "maximize" => return Some(icons::WINDOW_MAXIMIZE),
     _ => return None,
-  };
-  Some(icon.path())
+  })
 }
 
 fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
-  let path = icon_of(id)?;
-  Some(
-    svg()
-      .text_color(rgb(color))
-      .data(glyph::static_svg_bytes(path))
-      .size(px(size::ICON))
-      .flex_none(),
-  )
+  let data = match id {
+    "minimize" => glyph::static_svg_bytes(icons::WINDOW_MINIMIZE),
+    "maximize" => glyph::static_svg_bytes(icons::WINDOW_MAXIMIZE),
+    _ => glyph::static_icon_svg_bytes(icon_of(id)?),
+  };
+  Some(svg().text_color(rgb(color)).data(data).size(px(size::ICON)).flex_none())
 }
 
 impl Palette {

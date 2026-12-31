@@ -117,6 +117,7 @@ macro_rules! icons {
   ($($icon:ident $name:literal $path:literal;)+) => {
     /// The icons of controls and menus: one path each, drawn as a line.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
     pub enum Icon {
       $($icon),+
     }

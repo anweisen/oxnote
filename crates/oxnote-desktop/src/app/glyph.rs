@@ -15,7 +15,7 @@ use gpui::{
 };
 use oxnote_editor::route::TouchMode;
 use oxnote_store::SyncState;
-use oxnote_ui::icons::{self, Tone};
+use oxnote_ui::icons::{self, Icon, Tone};
 use oxnote_ui::motion::{self, morph};
 use oxnote_ui::values::size as values;
 
@@ -32,6 +32,11 @@ pub(super) fn static_svg_bytes(d: &'static str) -> &'static [u8] {
   map
     .entry(d)
     .or_insert_with(|| Box::leak(icons::svg_doc(&[d]).into_boxed_str()).as_bytes())
+}
+
+pub(super) fn static_icon_svg_bytes(icon: Icon) -> &'static [u8] {
+  static CACHE: [OnceLock<&'static [u8]>; Icon::ALL.len()] = [const { OnceLock::new() }; Icon::ALL.len()];
+  CACHE[icon as usize].get_or_init(|| Box::leak(icons::svg_doc(&[icon.path()]).into_boxed_str()).as_bytes())
 }
 
 pub(super) fn tone_rgb(p: Palette, tone: Tone) -> u32 {
@@ -805,6 +810,17 @@ fn draw_ink(state: SyncState, elapsed_ms: f32, color: u32, scale: f32, opacity: 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn each_icon_svg_document_is_cached_by_variant() {
+    for icon in Icon::ALL {
+      let first = static_icon_svg_bytes(*icon);
+      let second = static_icon_svg_bytes(*icon);
+      assert!(std::str::from_utf8(first).unwrap().contains(icon.path()));
+      assert_eq!(first, second);
+      assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+  }
 
   #[test]
   fn press_reverses_at_the_visible_scale_and_stops() {
