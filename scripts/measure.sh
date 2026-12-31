@@ -20,10 +20,11 @@ exec 8> "$WORK/lock"
 flock -n 8 || { echo "$WORK is in use by another measurement" >&2; exit 2; }
 
 # only what a build needs: no profile, flag or language of the caller gets into it
+# A program of the checkout in the folder of another commit would be made of that one's crates: cargo compares only times.
 clean() {
   env -i PATH="$PATH" HOME="$HOME" ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"} ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} \
     ${CARGO_NET_OFFLINE:+CARGO_NET_OFFLINE="$CARGO_NET_OFFLINE"} \
-    CARGO_TARGET_DIR="$WORK/target" CARGO_BUILD_BUILD_DIR="$WORK/build" "$@" 8>&-
+    CARGO_TARGET_DIR="$WORK/target${tools:+-tools}" CARGO_BUILD_BUILD_DIR="$WORK/build${tools:+-tools}" "$@" 8>&-
 }
 sum() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 
@@ -55,6 +56,7 @@ build() {
 
 args=()
 builds=0
+tools=
 while [ $# -gt 0 ]; do
   case $1 in
     --*) args+=("$1" "${2:?$1 needs a value}"); shift ;;
@@ -71,6 +73,7 @@ fi
 
 # the notebooks and the test program are those of the checkout, made anew each time: the same source gives the same files
 cd "$repo"
+tools=1
 rm -rf "$WORK/notebooks"
 clean cargo run --locked --release -q -p oxnote-store --example hard_notebooks -- "$WORK/notebooks" --large >&2
 args+=(--notebooks-in "$WORK/notebooks")
