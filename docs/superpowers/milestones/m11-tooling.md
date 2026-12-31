@@ -26,7 +26,7 @@ Expected: every binary and the web bundle show version, short commit, `-dirty` f
 `oxnote --version`, web footer), so a stale build is visible on screen. A manual workflow (optionally nightly) builds
 release `oxnote-desktop` and `oxnote` for Windows and Linux plus the web bundle with `--locked`, names artifacts with
 the commit, attaches SHA-256 sums and a build provenance attestation, and a release step publishes exactly those
-artifacts without rebuilding. Windows code signing later (needs a certificate).
+artifacts without rebuilding. Windows code signing: M23-6.
 
 Verify: run the workflow once; the Windows build started on the test machine shows the same commit as the workflow
 run; `gh attestation verify` passes on a downloaded artifact.

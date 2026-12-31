@@ -58,7 +58,7 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M20 | UI redesign | in progress | [m20](milestones/m20-ui-redesign.md) | [spec](specs/2026-12-28-m20-ui-redesign-design.md) | [plan](plans/2026-12-28-m20-ui-redesign.md) |
 | M21 | Languages | in progress (desktop and web in German and English) | [m21](milestones/m21-languages.md) | [spec](specs/2026-12-29-m21-languages-design.md) | in the spec |
 | M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
-| M23 | First release | open (after the design is final) | [m23](milestones/m23-first-release.md) | none | none |
+| M23 | First release | on hold, only when the user explicitly asks (after the design is final) | [m23](milestones/m23-first-release.md) | none | none |
 | M24 | Always saved | open (before the design is final) | [m24](milestones/m24-always-saved.md) | none | none |
 | M25 | One interface for all platforms | in progress | [m25](milestones/m25-one-interface.md) | [spec](specs/2026-12-30-m25-one-interface-design.md) | [plan](plans/2026-12-30-m25-one-interface.md) |
 | M26 | Page list and surfaces, once | open (after M25 and the revision of the look) | [m26](milestones/m26-page-list-and-surfaces.md) | [spec](specs/2026-12-30-m25-one-interface-design.md) | none |
