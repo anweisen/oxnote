@@ -93,6 +93,10 @@ pub trait Host {
   fn owes_frame(&self) -> bool {
     false
   }
+  /// Something opaque lay over all of the canvas in the last paint, which drew nothing: the next one in sight does.
+  fn covered(&self) -> bool {
+    false
+  }
   /// The frame on screen shows this view already: the window procedure moved it with a finger.
   fn shows(&self, _view: &View) -> bool {
     false
