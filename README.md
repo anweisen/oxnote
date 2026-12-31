@@ -148,7 +148,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 The desktop automation test `layout_at_every_size` and the browser part `ONLY=layout` read
 [`layout.json`](crates/oxnote-editor/contracts/layout.json). They resize a real window or tab, open the list, settings,
-sync menu and panel, and rename and search on the web. The desktop also opens More. The cases include both sides of each
+sync menu and panel, and show messages. The web also renames, searches, asks a question, points at rows and scrolls the
+list until its heading stays on top. The desktop also opens More. The cases include both sides of each
 layout change, larger text, touch targets, German, the pseudo-language and difficult titles. The browser uses a pseudo
 build and creates the synthetic folders under `target/webtest/hard` if missing. CI includes them in the web build.
 
@@ -161,7 +162,8 @@ wholly in the window, covered, over another one, too small, wider than what it s
 hint tells. `may_cover` names what a menu or panel may lie over (`by`: what has to lie there). `known` lists the mistakes of today, each with its size
 in px, in the cases (`profile/width/height`, or the name of a list in `sets`) they occur in; `width#3` is one of several.
 A new mistake fails the test, and so does a case that no longer has its mistake: when a fix lands, take out what it
-fixes. With `OXNOTE_LAYOUT_ISSUES=<file>` all that was found is written there. A trailing colon or hyphen on a desktop
+fixes. With `OXNOTE_LAYOUT_ISSUES=<file>` all that was found is written there. Each id of `controls.json` is in `controls` or, with the
+reason, in `not_read` (`cargo test -p oxnote-editor --test contracts`). A trailing colon or hyphen on a desktop
 key names a family of controls. A null selector or key needs a reason. Titles in other scripts are not checked for being
 cut, as the fonts for them come from the system.
 
@@ -175,7 +177,8 @@ a command closes its menu, and nothing else may change but what `also` names. `n
 reason where a way or an effect is missing, `left_out` what is not pressed at all and where that is seen (`by`). File
 dialogs, the clipboard, links and the window buttons are caught as the last step before the system. Mistakes of today
 are in `known`, as for the layout. `OXNOTE_CONTROL=<part of the name>` runs some of them on the desktop, `CASE=<part of
-the name>` some groups in the browser.
+the name>` some groups in the browser; one that nothing has fails. The log names the twelve slowest controls of each
+host.
 
 A control nobody listed fails. In the browser that is anything visible that is a button, a field or a link or takes the
 focus, or an arrow or "+" of a row; a click handler on any other element is not noticed. On the desktop it is all that

@@ -29,12 +29,17 @@
     {"id": "width", "state": "plain", "web": "#pen-row>.width", "desktop": "width:", "count": {"web": 5, "desktop": 5}},
     {"id": "previous", "state": "plain", "web": "#previous", "desktop": null, "at": {"web": {"scrolls": true}}, "missing": "Desktop wraps the dock."},
     {"id": "next", "state": "plain", "web": "#next", "desktop": null, "at": {"web": {"scrolls": true}}, "missing": "Desktop wraps the dock."},
+    {"id": "notebook", "state": "list", "web": "#notebook", "desktop": null, "missing": "Desktop has no such row."},
     {"id": "filter", "state": "list", "web": "#filter", "desktop": null, "missing": "Desktop has no filter."},
     {"id": "clear-filter", "state": "filter", "web": "#clear-filter", "desktop": null, "missing": "Desktop has no filter."},
     {"id": "new-page", "state": "list", "web": "#new-page", "desktop": null, "missing": "Desktop has no page creation button."},
     {"id": "row", "state": "list", "web": "#tree .entry", "desktop": "row:"},
     {"id": "expand", "state": "list", "web": ".entry[aria-expanded]>.arrow", "desktop": "expand:"},
     {"id": "add", "state": "list", "web": ".entry.selected>.add", "desktop": null, "missing": "Desktop has no inline add button."},
+    {"id": "add-hovered", "state": "hovered-page", "web": ".entry.page:not(.selected)>.add", "desktop": null, "missing": "Desktop has no inline add button."},
+    {"id": "add-section", "state": "hovered-section", "web": ".entry.section>.add", "desktop": null, "missing": "Desktop has no inline add button."},
+    {"id": "here", "state": "here", "web": "#here>div", "desktop": null, "missing": "Desktop has no such line."},
+    {"id": "here-add", "state": "here", "web": "#here .add", "desktop": null, "missing": "Desktop has no such line."},
     {"id": "resize", "state": "list", "web": "#resize", "desktop": null, "at": {"web": {"above": 672}}, "missing": "Desktop has a fixed pane."},
     {"id": "search", "state": "settings", "web": "#setting-search", "desktop": null, "missing": "Desktop shows a single settings list."},
     {"id": "clear-search", "state": "search", "web": "#clear-search", "desktop": null, "missing": "Desktop has no settings search."},
@@ -58,14 +63,42 @@
     {"id": "panel-seen", "state": "sync", "web": "#sync-actions>[data-sync-action=mark_seen]", "desktop": "sync-panel-seen", "sync": "seen"},
     {"id": "close-sync", "state": "sync", "web": "#close-sync", "desktop": null, "missing": "Desktop toggles Sync."},
     {"id": "sync-panel", "state": "sync", "web": "#sync", "desktop": "sync-panel", "region": true},
-    {"id": "rename", "state": "rename", "web": ".entry.editing>input", "desktop": null, "missing": "Desktop has no rename field."}
+    {"id": "rename", "state": "rename", "web": ".entry.editing>input", "desktop": null, "missing": "Desktop has no rename field."},
+    {"id": "answer-no", "state": "question", "web": "#ask button[value='']", "desktop": null, "missing": "Desktop asks nothing: it has no commands that delete pages."},
+    {"id": "answer-other", "state": "question", "web": "#ask button[value=other]", "desktop": null, "missing": "Desktop asks nothing: it has no commands that delete pages."},
+    {"id": "answer-yes", "state": "question", "web": "#ask button[value=yes]", "desktop": null, "missing": "Desktop asks nothing: it has no commands that delete pages."},
+    {"id": "dismiss", "state": "notice", "web": ".notice:not(.leaving)>button:not(.action)", "desktop": "dismiss-notice"},
+    {"id": "notice-action", "state": "notice", "web": ".notice:not(.leaving)>.action", "desktop": null, "missing": "Desktop has no notice with a command."},
+    {"id": "dismiss-failure", "state": "notice", "web": null, "desktop": "dismiss-failure", "missing": "On the web a failure is a notice."},
+    {"id": "give-up", "state": "notice", "web": null, "desktop": "give-up", "missing": "The browser asks before a tab with edits closes."}
+  ],
+  "not_read": [
+    {"ids": ["section"], "as": "row", "why": "It is the row of a section."},
+    {"ids": ["delete-no"], "as": "answer-no", "why": "Another question in the same dialog."},
+    {"ids": ["delete-yes"], "as": "answer-yes", "why": "Another question in the same dialog."},
+    {"ids": [
+        "touch-auto", "touch-draw", "touch-pan", "touch-settings",
+        "row.new-page", "row.new-subpage", "row.rename", "row.indent", "row.outdent", "row.delete",
+        "first.indent", "subpage.outdent",
+        "section.new-page", "section.new-section", "section.rename", "section.delete",
+        "group.new-section", "group.new-group", "group.rename", "group.delete",
+        "list.new-page", "list.new-section", "list.new-group", "list.expand", "list.collapse",
+        "reader.open", "reader.expand", "reader.collapse",
+        "canvas.hand", "canvas.pen", "canvas.pencil", "canvas.marker", "canvas.eraser", "canvas.lasso", "canvas.text",
+        "canvas.undo", "canvas.redo", "canvas.new-page", "canvas.insert", "canvas.fit", "undone.redo", "selection.delete",
+        "dock.top", "dock.left", "dock.right", "dock.settings",
+        "window.new-page", "window.rename", "window.list", "window.settings", "window-list.list",
+        "field.cut", "field.copy", "field.paste", "field.all", "box.cut", "box.copy", "box.paste", "box.all", "text.copy"
+      ],
+      "why": "Entries of other menus. All menus are made by one function and look alike, and that of Sync is read; each other one would need its own press at every size, and what it has depends on the page. Not covered by this: whether a longer menu fits into a low window."}
   ],
   "hidden": [
     {"host": "web", "states": ["rename"], "ids": ["add"], "why": "The row whose name is edited shows only the field."}
   ],
   "may_cover": [
-    {"host": "web", "states": ["settings", "search"], "by": "#settings", "ids": ["navigation", "open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "sync", "settings", "hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The settings are a dialog over the whole window."},
-    {"host": "web", "states": ["list", "filter", "rename"], "up_to": 672, "by": "#pane", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "previous", "next"], "why": "In a narrow window the list lies over the page and the tools."},
+    {"host": "web", "states": ["settings", "search", "question"], "by": "#settings,#ask", "ids": ["navigation", "open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "sync", "settings", "hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The settings and a question are dialogs over the whole window."},
+    {"host": "web", "states": ["list", "filter", "rename", "hovered-page", "hovered-section", "here"], "up_to": 672, "by": "#pane", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "previous", "next"], "why": "In a narrow window the list lies over the page and the tools."},
+    {"host": "web", "states": ["list", "hovered-page", "hovered-section", "here"], "by": "#here", "ids": ["row", "expand", "add"], "why": "The rows scroll away under the heading that stays."},
     {"host": "web", "states": ["sync", "sync-seen"], "up_to": 960, "by": "#sync", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "In a narrow window the panel lies over the page and the tools."},
     {"host": "web", "states": ["menu", "menu-seen"], "by": "#menu", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next", "sync", "navigation"], "why": "The menu opens below its button, over the tools."},
     {"host": "desktop", "states": ["menu", "menu-seen"], "ids": ["pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width"], "why": "The menu opens below its button, over the tools."},
@@ -105,6 +138,10 @@
     }
   },
   "known": [
+    {"host": "desktop", "state": "notice", "rule": "canvas", "ids": ["notice"], "cases": ["mouse/640/360", "mouse/844/390"],
+      "why": "In a low window the messages below the page leave it less than 200 px."},
+    {"host": "desktop", "state": "notice", "rule": "small=32", "ids": ["dismiss", "dismiss-failure", "give-up"], "cases": ["touch"],
+      "why": "Buttons keep their size for a mouse when a finger is used."},
     {"host": "desktop", "state": "plain", "rule": "small=26", "ids": ["color", "width"], "cases": [
         "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
       ],
@@ -211,6 +248,28 @@
       "why": "Buttons keep their size for a mouse when a finger is used."},
     {"host": "desktop", "state": "plain", "rule": "small=32", "ids": ["more"], "cases": ["touch/320/568", "touch/768/1024"],
       "why": "Buttons keep their size for a mouse when a finger is used."},
+    {"host": "web", "state": "list", "rule": "overlap=3x26", "ids": ["here+resize"], "cases": [
+        "de/768/1024", "de/1280/800", "deep/1280/800", "long-titles/1280/800", "mouse/673/800", "mouse/768/1024",
+        "mouse/844/390", "mouse/959/800", "mouse/960/800", "mouse/961/800", "mouse/1119/800", "mouse/1120/800",
+        "mouse/1121/800", "mouse/1280/800", "mouse/1920/1080", "mouse/2560/1440", "pseudo/768/1024", "pseudo/1280/800",
+        "scripts/1280/800"
+      ],
+      "why": "The edge that sets the width of the list lies 3 px over the heading that stays, so a press there does not open the section."},
+    {"host": "web", "state": "list", "rule": "overlap=3x34", "ids": ["here+resize"], "cases": ["touch/768/1024", "touch/1280/800"],
+      "why": "The edge that sets the width of the list lies 3 px over the heading that stays, so a press there does not open the section."},
+    {"host": "web", "state": "notice", "rule": "small=24", "ids": ["dismiss"], "cases": [
+        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
+      ],
+      "why": "Buttons of a message are 24 px, with a finger too."},
+    {"host": "web", "state": "notice", "rule": "small=24", "ids": ["notice-action"], "cases": [
+        "mouse", "touch", "long-titles", "scripts", "deep", "de/768/1024", "de/1280/800", "pseudo/768/1024",
+        "pseudo/1280/800"
+      ],
+      "why": "Buttons of a message are 24 px, with a finger too."},
+    {"host": "web", "state": "question", "rule": "outside", "ids": ["answer-yes"], "cases": ["double/320/568"],
+      "why": "With text at 200 % the question is higher than the smallest window: the last answer comes into view only by scrolling."},
+    {"host": "web", "state": "question", "rule": "small=40", "ids": ["answer-no", "answer-other", "answer-yes"], "cases": ["touch"],
+      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
     {"host": "web", "state": "filter", "rule": "overlap=24x24", "ids": ["clear-filter+filter"], "cases": [
         "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
       ],

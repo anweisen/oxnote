@@ -1,6 +1,8 @@
 //! The contract cases of `contracts/` against the shared rules. The desktop runs the same files through its translation
 //! and its automation channel.
 
+use std::collections::BTreeSet;
+
 use oxnote_core::{Block, BlockContent, InkTool, Notebook, Page, Point, Section, SectionEntry, SectionId};
 use oxnote_editor::capability::{Host, Need, missing};
 use oxnote_editor::pen::{PenButtons, PenFlags, PenStep, PenTip, usages_erase};
@@ -34,6 +36,35 @@ fn every_need_of_a_case_is_known_and_the_desktop_runs_them_all() {
     }
   }
   assert!(Need::ALL.iter().all(|n| used.contains(n)), "no case needs one of them");
+}
+
+/// What is pressed has a place that the layout test reads, or `not_read` says why it has none there.
+#[test]
+fn every_control_that_is_pressed_is_read_by_the_layout_too() {
+  let [pressed, layout]: [Value; 2] = [
+    include_str!("../contracts/controls.json"),
+    include_str!("../contracts/layout.json"),
+  ]
+  .map(|text| serde_json::from_str(text).unwrap());
+  fn ids(file: &Value) -> BTreeSet<&str> {
+    let all = file["controls"].as_array().unwrap().iter();
+    all.map(|c| c["id"].as_str().unwrap()).collect()
+  }
+  let (pressed, read) = (ids(&pressed), ids(&layout));
+  let mut told = read.clone();
+  for v in layout["not_read"].as_array().unwrap() {
+    assert!(v["why"].as_str().is_some_and(|why| !why.is_empty()), "no reason: {v}");
+    assert!(
+      v["as"].is_null() || v["as"].as_str().is_some_and(|id| read.contains(id)),
+      "not read either: {v}"
+    );
+    for id in v["ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()) {
+      assert!(pressed.contains(id), "not pressed any more: {id}");
+      assert!(told.insert(id), "told twice: {id}");
+    }
+  }
+  let missing: Vec<_> = pressed.difference(&told).collect();
+  assert!(missing.is_empty(), "neither read nor in `not_read`: {missing:?}");
 }
 
 #[test]

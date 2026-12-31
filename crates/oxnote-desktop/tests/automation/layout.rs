@@ -3,6 +3,7 @@
 //! the window can be read.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::synthetic::{Hard, hard_notebook};
 use x11rb::connection::Connection;
@@ -12,7 +13,7 @@ use x11rb::rust_connection::RustConnection;
 
 use super::*;
 
-const STATES: [&str; 8] = [
+const STATES: [&str; 9] = [
   "plain",
   "list",
   "settings",
@@ -21,6 +22,7 @@ const STATES: [&str; 8] = [
   "menu-seen",
   "sync-seen",
   "more",
+  "notice",
 ];
 
 /// The window as it is seen, also where it is larger than the screen.
@@ -139,18 +141,60 @@ fn controls(frame: &Value) -> &Vec<Value> {
   frame["controls"].as_array().unwrap()
 }
 
+const MESSAGES: [&str; 3] = ["give-up", "dismiss-failure", "dismiss-notice"];
+
+/// Shows all messages that there are below the page. The app takes back that it cannot close once it sees that nothing
+/// waits to be written, so they are shown again until a frame has them all.
+fn show_messages(c: &mut Client, size: [u32; 2]) -> Value {
+  let start = Instant::now();
+  loop {
+    let all = [
+      json!({"cmd": "notice", "message": "A message"}),
+      json!({"cmd": "notice", "message": "A message", "close": true}),
+      json!({"cmd": "refreshed", "error": "A message"}),
+      json!({"cmd": "layout_again"}),
+    ];
+    c.ok(json!({"cmd": "several", "requests": all}));
+    let frame = drawn(c, size);
+    if MESSAGES
+      .iter()
+      .all(|key| controls(&frame).iter().any(|v| v["key"] == *key))
+    {
+      return frame;
+    }
+    assert!(start.elapsed() < QUICK, "not all messages: {frame}");
+  }
+}
+
+fn dismiss_messages(c: &mut Client) {
+  c.ok(json!({"cmd": "refreshed", "error": null}));
+  // a failure goes only when it is dismissed
+  c.ok(json!({"cmd": "tab_to", "key": "dismiss-failure"}));
+  c.ok(json!({"cmd": "key", "keys": "enter"}));
+  c.ok(json!({"cmd": "key_up", "keys": "enter"}));
+  c.ok(json!({"cmd": "tab_to", "key": "page"}));
+  c.ok(json!({"cmd": "notice", "message": null}));
+  c.ok(json!({"cmd": "notice", "message": null, "close": true}));
+}
+
 /// Opens `state` and reads it, from the top of what scrolls to its end.
 fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u32; 2]) -> Vec<(Value, Pixels)> {
   let (name, lost) = match state.strip_suffix("-seen") {
     Some(name) => (name, true),
     None => (state, false),
   };
-  c.ok(json!({"cmd": "layout", "state": name, "double": profile == "double", "lost": lost}));
-  let mut frame = drawn(c, size);
+  let opened = if name == "notice" { "plain" } else { name };
+  c.ok(json!({"cmd": "layout", "state": opened, "double": profile == "double", "lost": lost}));
+  let mut frame = if name == "notice" {
+    show_messages(c, size)
+  } else {
+    drawn(c, size)
+  };
   let inside = match name {
     "list" => "row:",
     "settings" => "language:",
     "sync" => "sync-panel",
+    "notice" => "give-up",
     _ => "",
   };
   let scrolls = controls(&frame)
@@ -158,8 +202,16 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
     .find(|v| !inside.is_empty() && v["key"].as_str().unwrap().starts_with(inside));
   let scrolls = scrolls.map(|v| rect_of(&v["clip"]));
   let mut frames = Vec::new();
+  let start = Instant::now();
   loop {
     let pixels = picture.show(&frame);
+    // taken back between the frame and its picture
+    if name == "notice" && super::state(c)["close_error"].is_null() {
+      assert!(start.elapsed() < QUICK, "the messages do not stay");
+      frame = show_messages(c, size);
+      frames.clear();
+      continue;
+    }
     frames.push((frame, pixels));
     let Some([x, y, w, h]) = scrolls else {
       return frames;
@@ -474,7 +526,12 @@ fn known(contract: &Value, cases: &BTreeSet<String>, skipped: &BTreeSet<String>)
       Some(set) => list(set).iter().map(|v| text(v).to_owned()).collect(),
       None => vec![text(v).to_owned()],
     };
-    for case in list(&k["cases"]).iter().flat_map(of) {
+    let cases_of: Vec<_> = list(&k["cases"]).iter().flat_map(of).collect();
+    assert!(
+      !cases_of.is_empty() && !list(&k["ids"]).is_empty(),
+      "known of nothing: {k}"
+    );
+    for case in cases_of {
       assert!(cases.contains(&case) || skipped.contains(&case), "no case {case}: {k}");
       for id in list(&k["ids"]) {
         let key = format!("{case}/{}/{}/{}", text(&k["state"]), text(&k["rule"]), text(id));
@@ -492,7 +549,11 @@ fn known(contract: &Value, cases: &BTreeSet<String>, skipped: &BTreeSet<String>)
 
 type Profile<'a> = (&'a str, Hard, &'a [[u32; 2]]);
 
-fn read_all<'a>(contract: &'a Value, profiles: &[Profile]) -> Results<'a> {
+/// Apps at the same time.
+const APPS: usize = 4;
+
+/// Takes one profile after the other, until all are read.
+fn read_all<'a>(contract: &'a Value, profiles: &[Profile], next: &AtomicUsize) -> Results<'a> {
   let mut results = Results {
     contract,
     found: BTreeSet::new(),
@@ -501,7 +562,7 @@ fn read_all<'a>(contract: &'a Value, profiles: &[Profile]) -> Results<'a> {
     cases: BTreeSet::new(),
     skipped: BTreeSet::new(),
   };
-  for &(profile, kind, sizes) in profiles {
+  while let Some(&(profile, kind, sizes)) = profiles.get(next.fetch_add(1, Ordering::Relaxed)) {
     let dir = TempDir::new("layout");
     let path = fixture(&dir, kind);
     let lang = if matches!(profile, "de" | "pseudo") {
@@ -533,6 +594,9 @@ fn read_all<'a>(contract: &'a Value, profiles: &[Profile]) -> Results<'a> {
           break;
         }
         results.scan(state, profile, [w, h], &frames);
+        if state == "notice" {
+          dismiss_messages(&mut c);
+        }
       }
     }
     stop(app, c);
@@ -550,8 +614,10 @@ fn layout_at_every_size() {
   let edges: Vec<u32> = serde_json::from_value(contract["breakpoints"]["desktop"].clone()).unwrap();
   let edges = edges.iter().flat_map(|w| [w - 1, *w, w + 1].map(|w| [w, 800]));
   let all: Vec<_> = sizes.iter().copied().chain(edges).collect();
+  let (small, large) = all.split_at(all.len() / 2);
   let profiles = [
-    ("mouse", Hard::OnePage, &all[..]),
+    ("mouse", Hard::OnePage, small),
+    ("mouse", Hard::OnePage, large),
     ("touch", Hard::OnePage, &few),
     ("double", Hard::OnePage, &few),
     ("de", Hard::OnePage, &few),
@@ -560,11 +626,11 @@ fn layout_at_every_size() {
     ("scripts", Hard::Scripts, &[few[0], few[2]]),
     ("deep", Hard::Deep, &[few[0], few[2]]),
   ];
-  // the first is half of the work
-  let (first, others) = profiles.split_at(1);
+  let next = AtomicUsize::new(0);
   let results = std::thread::scope(|s| {
-    let first = s.spawn(|| read_all(&contract, first));
-    read_all(&contract, others).and(first.join().unwrap())
+    let lanes = [(); APPS].map(|()| s.spawn(|| read_all(&contract, &profiles, &next)));
+    let lanes = lanes.map(|lane| lane.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+    lanes.into_iter().reduce(Results::and).unwrap()
   });
   let skipped = &results.skipped;
   // xvfb gives every size

@@ -8,14 +8,21 @@ const contract = require("../../crates/oxnote-editor/contracts/layout.json");
 
 // what a state is opened on top of: what is wrong there already is told once
 const BEFORE = { list: "plain", settings: "plain", menu: "plain", "menu-seen": "plain", sync: "plain",
-  "sync-seen": "plain", filter: "list", rename: "list", search: "settings" };
-const STATES = ["plain", "list", "filter", "rename", "settings", "search", "menu", "sync", "menu-seen", "sync-seen"];
+  "sync-seen": "plain", filter: "list", rename: "list", "hovered-page": "list", "hovered-section": "list", here: "list",
+  search: "settings", question: "plain", notice: "plain" };
+const STATES = ["plain", "list", "hovered-page", "hovered-section", "here", "filter", "rename", "settings", "search",
+  "menu", "sync", "menu-seen", "sync-seen", "question", "notice"];
+// more than fit into the highest window, so that the list scrolls
+const PAGES = 60;
 
 // runs in the page: opens every state in turn and answers which controls were found and which rules they break
 async function read({ controls, mayCover, hidden, states, before, profile, width, height, lang }) {
-  const { currentItem, rename } = await import("./tree.js");
+  const { currentItem, rename, reveal } = await import("./tree.js");
+  const { ask } = await import("./modal.js");
+  const { notice, solved } = await import("./notices.js");
   const $ = (selector) => document.querySelector(selector);
   const touch = matchMedia("(pointer: coarse)").matches;
+  const hovers = matchMedia("(hover: hover)").matches;
   const viewer = window.oxnote.viewer();
   if (touch !== (profile === "touch") || innerWidth !== width || innerHeight !== height) throw Error("wrong viewport");
   if (window.oxLang.lang() !== lang) throw Error("not in " + lang + ": built without PSEUDO=1?");
@@ -176,11 +183,13 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       const when = at?.web ?? {};
       if (width / scale <= (when.above ?? 0)) continue;
       if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
-      // the list stays while a name is edited
-      if (!["plain", state.replace("-seen", ""), state === "rename" && "list"].includes(inState)) continue;
+      // the list stays in these
+      const listed = ["rename", "hovered-page", "hovered-section", "here"].includes(state) && "list";
+      if (!["plain", state.replace("-seen", ""), listed].includes(inState)) continue;
       if (named(hidden, state, id)) continue;
       const rows = $("#tree .rows");
-      const wanted = id === "row" ? Math.round(rows.getBoundingClientRect().height / $("#row-size").offsetHeight)
+      // all of them only where the list is scrolled to its end
+      const wanted = id === "row" && state === "list" ? Math.round(rows.getBoundingClientRect().height / $("#row-size").offsetHeight)
         : count?.web ?? 1;
       const there = parts[id]?.size ?? 0;
       if (there < wanted) fail("missing=" + (wanted - there), id);
@@ -200,8 +209,9 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       if (a.cut && !(profile === "scripts" && a.id === "row")) fail("cut", a.id, a.part);
       const high = Math.min(...a.rects.map((r) => r.bottom - r.top));
       const wide = Math.max(...a.rects.map((r) => r.right - r.left));
-      const row = ["row", "expand", "add"].includes(a.id);
-      const side = row ? high : Math.min(high, wide);
+      const row = ["row", "expand", "add", "add-hovered", "add-section", "here", "here-add", "notebook"].includes(a.id);
+      // the arrow is narrow on both hosts, its row counts
+      const side = a.id === "expand" ? high : Math.min(high, wide);
       // what its arrow and its button leave of it
       const inside = areas.filter((b) => b.shot === a.shot && b.el !== a.el && a.el.contains(b.el));
       const free = inside.reduce((n, b) => n - (b.rects[0].right - b.rects[0].left), wide);
@@ -243,6 +253,11 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     el.dispatchEvent(new Event("input", { bubbles: true }));
     return drawn();
   }
+  const section = () => {
+    let item = currentItem();
+    while (item.kind !== "section") item = item.parent;
+    return item;
+  };
   // the list opens and closes with the width
   await drawn();
   for (const state of states) {
@@ -255,6 +270,33 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         await pane(true);
         if (!$(".entry.page")) throw Error("no page row");
         await scan(state);
+        break;
+      case "hovered-page":
+      case "hovered-section": {
+        // without a mouse nothing shows there
+        if (!hovers) break;
+        const next = () => [...document.querySelectorAll("#tree .entry")].find((el) => el.item.pos === currentItem().pos + 1);
+        reveal(currentItem());
+        await drawn();
+        const item = state === "hovered-page" ? next().item : section();
+        reveal(item);
+        await drawn();
+        const { x, y, width: wide, height: high } = item.el.getBoundingClientRect();
+        await window.pointAt(x + wide / 2, y + high / 2);
+        await drawn();
+        if (!item.el.matches(":hover")) throw Error("not under the pointer: " + state);
+        await scan(state);
+        await window.pointAt(0, 0);
+        $("#tree").scrollTop = 0;
+        break;
+      }
+      case "here":
+        $("#tree").scrollTop = section().pos * $("#row-size").offsetHeight + 5;
+        await drawn();
+        if ($("#here").hidden || $("#here .add").hidden) throw Error("no section stays on top");
+        await scan(state);
+        $("#tree").scrollTop = 0;
+        await drawn();
         break;
       case "filter":
         await search("#filter", "a");
@@ -315,9 +357,41 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         delete viewer.sync_status;
         await drawn();
         break;
+      case "question": {
+        // the longest one
+        const { t } = window.oxLang;
+        const why = t.edits_paused;
+        ask(() => t.lose_title, () => t.lose_since_opened({ name: "Notebook", why }), () => t.lose_edits,
+          { cancel: () => t.stay, other: () => t.save_and_open });
+        await drawn();
+        await scan(state);
+        $("#ask button[value='']").click();
+        break;
+      }
+      case "notice":
+        notice(window.oxLang.t.edits_paused,
+          { problem: true, about: "test", action: { label: window.oxLang.t.save_and_open, run() {} } });
+        await drawn();
+        await scan(state);
+        solved("test");
+        break;
     }
   }
   return { found: [...found], covered: [...covered], issues: [...issues] };
+}
+
+// in the page: pages below the open one, which stays open
+async function fill(pages) {
+  const { currentItem, itemOf, reveal } = await import("./tree.js");
+  const { newPage } = await import("./shell.js");
+  const { id } = currentItem();
+  for (let i = 0; i < pages; i++) {
+    newPage();
+    document.querySelector(".entry.editing input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  }
+  reveal(itemOf(id));
+  itemOf(id).el.querySelector(".label").click();
+  if (currentItem().id !== id) throw Error("another page is open");
 }
 
 // the mistakes that are known, each case by its name; `sets` has names for lists of them
@@ -330,7 +404,9 @@ function knownOf(cases) {
     if (k.host !== "web") continue;
     assert(STATES.includes(k.state), "no such state: " + text);
     assert(!k.rule.startsWith("missing"), "a control that is not there is no known mistake: " + text);
-    for (const name of k.cases.flatMap((c) => contract.sets.web[c] ?? [c])) {
+    const names = k.cases.flatMap((c) => contract.sets.web[c] ?? [c]);
+    assert(names.length, "known nowhere: " + text);
+    for (const name of names) {
       assert(cases.has(name), `no case ${name}: ${text}`);
       all.push(...k.ids.map((id) => [name, k.state, k.rule, id].join("/")));
     }
@@ -366,12 +442,14 @@ module.exports = async ({ start, pickFolder, check }) => {
     const cdp = await page.context().newCDPSession(page);
     try {
       await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.exposeFunction("pointAt", (x, y) => page.mouse.move(x, y));
       for (const profile of profiles) {
         const hard = ["long-titles", "scripts", "deep"].includes(profile);
         const lang = ["de", "pseudo"].includes(profile) ? profile : "en";
         if (hard || profile === profiles[0]) {
           await page.setViewportSize({ width: 1280, height: 800 });
           await pickFolder(page, dir + "/" + (hard ? profile : "one-page") + ".oxnote", { layout: true });
+          await page.evaluate(fill, PAGES);
         }
         // the text size of the browser, which the widths in rem of the style sheet follow too
         await cdp.send("Page.setFontSizes", { fontSizes: { standard: profile === "double" ? 32 : 16 } });
