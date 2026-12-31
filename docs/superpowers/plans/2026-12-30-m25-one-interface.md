@@ -149,8 +149,8 @@ with what the spec lists under "Settled before the code of a step".
 
 ## Closing step 1
 
-- [ ] Review by another provider over the whole range, `land.sh`-equivalent checks green, CI green.
-- [ ] M25-1 `done`, with the number of known errors found per host in one line. The tasks of step 2 are added to this plan.
+- [x] Review by another provider over the whole range, CI green.
+- [x] M25-1 `landed`, device checks open, with the number of known errors found per host in one line. The tasks of step 2 are added to this plan.
 
 # Step 2: values (M25-2)
 
@@ -163,9 +163,10 @@ Settled for this step, where it differs from the spec or fills a gap:
 - **The web's values win** where the hosts differ: its dark theme and icons are those the user has looked at last. The revision of the look (after step 5) can change every one of them in one place.
 - Focus rules and "off" states that M25-2 collected are behaviour, not values: they move to M25-3 (focus after opening and closing, Tab inside Settings, keys for every control, deep rows) and M25-4 (Undo and Redo with nothing to do).
 
-Constraints as above, but: product code changes. In addition:
+Constraints as above, but: product code changes, and since 2026-12-31 the rules under "Pace" in `AGENTS.md` hold: `cargo xtask check` before a
+commit, everything on CI, no red proofs but for bug fixes, one review at the end of the step. In addition:
 
-- Compared with `c632afea` by `scripts/measure.sh` before each merge that touches a running host: groups `start`, `panels`, `resize`. Web download, brotli: at most 1 kB more.
+- Compared with `c632afea` by `scripts/measure.sh`: group `start` before the merge of a task that touches it, `panels` and `resize` once at the end of M25. Web download, brotli: at most 1 kB more.
 - `oxnote-ui` depends on `oxnote-editor`, `oxnote-store` and `oxnote-i18n` at most; none of them on it; no platform crate (`CORE` in `xtask/src/layers.rs`).
 - Every UI task: look first at `~/.local/share/oxnote-ui-tools/.agents/skills` where it exists, and at `specs/2026-12-30-m20-motion-and-hints-design.md`.
 
@@ -226,7 +227,7 @@ Review focus of this step:
 - [ ] **Step 3:** The pictures are the same, byte for byte.
 - [ ] **Step 4:** `cargo xtask values` fails for a colour (`#rgb`, `rgb(`, `rgba(`, `hsl(`, `0xrrggbb` in a colour call) or icon path outside `oxnote-ui` in `web/*.{js,ts,css,html}` and `crates/oxnote-{desktop,web}/src`. Exceptions stand in a list with the reason (ink colours, the caption buttons of Windows, tests), and an unused exception fails. Tests: one made-up file for each kind, one comment that does not count.
 - [ ] **Step 5:** The job that runs for changes in `web/` alone runs it too (`gate` in `ci.yml`, beside `xtask i18n`).
-- [ ] **Step 6:** `scripts/measure.sh desktop` against `c632afea`, groups `start`, `panels`, `resize`.
+- [ ] **Step 6:** `scripts/measure.sh desktop` against `c632afea`, group `start`.
 - [ ] **Step 7:** Commit `refactor(desktop): colours and icons come from the shared crate (M25-2)` and `test: no new colours or icons in the shells (M25-2)`.
 
 ### Task 10: One dark theme and one set of icons

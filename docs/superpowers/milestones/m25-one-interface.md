@@ -10,8 +10,9 @@ revised the look.
 
 ### M25-1 Measure what there is
 
-Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
+Status: landed (2026-12-31), checks on real devices open (iPhone, Android, Windows, macOS, Safari). Type check of the web layer, layout tests of today's interface with its known errors, difficult
 notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes but five repairs below.
+Known errors found: web 31 in the layout and 3 in the controls, desktop 36 and 6.
 
 Pressing every control found five mistakes that are repaired (2026-12-31):
 
