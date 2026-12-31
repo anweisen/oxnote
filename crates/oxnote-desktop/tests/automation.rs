@@ -6164,6 +6164,10 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
   let (x, y) = centre(&canvas);
   let pad = |c: &mut Client, pad: &str, phase: &str, d: f32| {
     c.ok(json!({"cmd": "trackpad", "pad": pad, "phase": phase, "x": x, "y": y, "d": d}));
+    // what the host sees counts from the next frame on
+    if phase == "down" {
+      until_state(c, "touched", json!(true));
+    }
   };
   let notice = |c: &mut Client, message: Option<&str>| {
     c.ok(json!({"cmd": "notice", "message": message}));

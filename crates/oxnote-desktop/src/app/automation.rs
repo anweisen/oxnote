@@ -1356,6 +1356,7 @@ impl Viewer {
       let banners = self.banners.iter().zip(shown);
       state["focus_key"] = json!(layout::focused(window, _cx));
       state["list"] = json!(self.nav_shown());
+      state["touched"] = json!(self.touched());
       state["sync_open"] = json!(self.sync_open);
       state["asked"] = json!(self.asked);
       state["undone"] = json!(self.doc.as_ref().map(|d| [d.editor.can_undo(), d.editor.can_redo()]));

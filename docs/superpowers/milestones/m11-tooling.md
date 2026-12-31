@@ -208,6 +208,10 @@ Two cases looked for a tooltip 700 ms after the pointer came: too early on a pag
 before); the test waited 15 seconds for each of four looks, now 6 seconds for each of up to eleven.
 "Controls kept between frames show every change" (desktop): the test waited until the app knew the new sync state and read
 the title bar at once, which shows it a frame later.
+"A notice waits for fingers on a trackpad" (desktop, 2026-12-31): the app asks the host for a touchpad gesture once per
+frame, and the test sent the notice before the first frame that knew of the resting finger. Answers held back for 40 ms on
+the test's socket hid that. With quick answers (`OXNOTE_TEST_QUICK=1`) it failed in 4 of 16 runs. The test waits now until
+the app says that it is touched.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 
