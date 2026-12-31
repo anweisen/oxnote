@@ -1,57 +1,74 @@
 # What the interface costs
 
 Question: how long does a user wait for the interface today, on the web and on the desktop, and does a step of M25 make
-any of it slower? The tools measure two builds of any age against each other, so the same question can be asked after
-each step.
+any of it slower? The tools measure any two builds against each other, so the same question can be asked after each
+step.
 
-State 2026-12-31: tools and scenarios are ready and proven with a build that was made slower on purpose (below). **The
+State 2026-12-31: tools and scenarios are ready and proven with builds that were made slower on purpose (below). **The
 numbers of today are not measured yet**, the tables under "Results" are empty.
 
 ## How to run it
 
 ```sh
-sh scripts/measure.sh web                        # today, against itself
-sh scripts/measure.sh desktop
-sh scripts/measure.sh web before=main after=HEAD # any two commits; a path of a build works too
+scripts/measure.sh web                        # today, against itself
+scripts/measure.sh desktop
+scripts/measure.sh web before=main after=HEAD # any two commits
+scripts/measure.sh report target/interface-web.jsonl
 ```
 
-The script builds the commits, makes the notebooks, says how long the measurement takes (with the 5 rounds it does by
-itself, building not included: about 70 minutes for the web, 40 for the desktop, half as much again per further build),
-runs it and prints the tables below as Markdown. The first build is the one the others are compared with.
+The script builds the commits as they are shipped, each in a source folder of its own and without any setting of the
+caller, makes the notebooks, says how long the measurement takes, runs it and prints the tables below as Markdown. The
+first build is the one the others are compared with. A finished build is used again only if its files still have the sum
+they had.
 
-- Stopped (Ctrl+C, power, usage limit)? The same command goes on after the last visit that came to its end. All values
-  are in `target/interface-web.jsonl` and `target/interface-desktop.jsonl` (`OUT`), the builds in
-  `$TMPDIR/oxnote-measure` (`WORK`; about 5 GB, may be deleted). `--report` prints the tables of a file without
-  measuring.
-- Only a part: `--groups pen,type`, `--notebooks one-page`, `--slow 1`. Another run with the other part and the same
-  `OUT` adds to the same table.
-- `--rounds 3` is the least for a comparison: with fewer, chance alone explains any difference.
-- The web part needs Playwright (`npm ci --ignore-scripts` in `web/test`, or `NODE_PATH`), the desktop part `Xvfb`.
-- Nothing else may run on the machine. The report names the highest load it saw before a visit.
+- **One file of values is one experiment.** Its first line says what is measured: the builds in their order with the sum
+  of their files, rounds, notebooks, groups, speeds, the sums of the notebooks and of the tool, processor, system,
+  browser and what draws. If any of that differs, the file is refused; take another one with `OUT=<file>`.
+- **Stopped** (Ctrl+C, power, usage limit)? The same command goes on after the last whole round of a notebook. A round
+  that was not finished is measured again.
+- **Any failure ends the run** with an error and what the program said: a visit that does not answer within its time, a
+  browser that dies, a result that never shows. Nothing is tried twice, and no browser or app stays behind.
+- Only a part, in a file of its own: `--groups pen,type`, `--notebooks one-page`, `--slow 1`. A group finds the same
+  whether it runs alone or with others: each has a new browser or program and a new copy of the notebook.
+- The web part needs Playwright (`npm ci --ignore-scripts` in `web/test`, or `NODE_PATH`), the desktop part `Xvfb`; both
+  run on Linux only. Builds and notebooks are in `$TMPDIR/oxnote-measure` (`WORK`; about 5 GB, may be deleted).
+- Nothing else may run on the machine. The report names the highest load it saw before a visit; a part of that comes
+  from the measurement itself.
+
+**Time:** the full run takes about two hours on the web and 50 minutes on the desktop, 5 rounds each, and half as much
+again with a second build to compare; building comes on top. The script says it before it starts.
 
 ## How it is measured
 
-**A time ends with the picture, not with a function.** A click handler that returns after 1 ms says nothing about when
-the user sees the result.
+**A time ends with the picture that shows the result, not with a function.** A click handler that returns after 1 ms
+says nothing about when the user sees anything.
 
-- Web: Chromium 60 Hz, headless, window of 1280 x 800, WebGL2 drawn by the processor (SwiftShader). A script in the page
-  looks in each frame, after the layout and before the painting, whether the result is there; the end is the moment
-  Chromium presented that frame, taken from its own frame trace. The start is the time the browser gave the event.
-- Desktop: the released program on a display of its own (Xvfb), drawing with the processor, `--readback` canvas
-  (`VK_LOADER_DRIVERS_SELECT` chooses another driver than Mesa's lavapipe). Keys, buttons and the pointer come through
-  the X server as from a hand; the end is the moment the X server has the new pixels in the part of the window that
-  shows the result. The program is not changed and does not know that it is measured. (The tests talk to the X server
-  with `x11rb`, which GPUI brings along anyway; it is a dependency of the tests only.)
+- Web: Chromium, headless, 60 Hz, window of 1280 x 800, WebGL2 drawn by the processor (SwiftShader). A script in the
+  page looks in each frame, after the layout and before the painting, whether the result is there. Chromium's own trace
+  says which picture that frame became and when it was presented. A frame that was dropped or shown only in part does
+  not count: its content is in the next whole picture. If the frame had nothing new to draw, the result is in the
+  picture of the last one that had. A trace that cannot answer ends the run. The start is the time stamp the browser
+  gave the input.
+- Desktop: the released program on a display of its own (Xvfb), drawing with the processor (Mesa lavapipe, unless
+  `VK_LOADER_DRIVERS_SELECT` says otherwise), `--readback` canvas. Keys, buttons and the pointer come through the X
+  server as from a hand. The end is the moment the X server has the pixels of the result in the part of the window that
+  is meant. The program is not changed and does not know that it is measured; its automation channel is asked only
+  between the times. (The test talks to the X server with `x11rb`, which GPUI brings along anyway; it is a dependency of
+  the tests only.)
 
-What every time leaves out: the way from the device to the browser or X server, and from there to the glass. Both are
-the same for all builds. A real graphics chip draws faster than the processor does here: the numbers compare builds,
-they are not what a user with a graphics chip waits.
+Every time leaves out the way from the device to the browser or X server, and from there to the glass. A real graphics
+chip draws faster than the processor does here: the numbers compare builds, they are not what a user with a graphics
+chip waits.
 
-**Work** is the time the main thread was busy for one action. It is steadier than the time to the picture, which is
-rounded up to the next frame: a change that costs 3 ms may not move the picture at all today and lose a frame tomorrow.
+**Work** is what the main thread did for one action. It is steadier than the time to the picture, which is rounded up to
+the next frame: a change that costs 3 ms may not move the picture today and lose a frame tomorrow. Web: the time from
+the input to the end of the frame with the result that lies in tasks of the page's main thread, waiting inside a task
+included. Desktop: the processor time of the program's main thread until the picture was there. The two cannot be
+compared with each other. What a build does after the picture is not in it.
 
 **Missed frames** are the pictures a display of 60 Hz did not get while scrolling and drawing, as a share of those it
-had room for.
+had room for. Only pictures that show something new of the list or the ink count, from the first input until the last
+one is shown, so a stall at the start or the end counts too. One frame between an input and its picture is no miss.
 
 ### Notebooks
 
@@ -61,82 +78,110 @@ in each run.
 
 ### Scenarios
 
-"Drawn" means presented as described above. A group can be measured alone.
+| Group | Scenario | Starts | Ends: this is in a picture |
+|---|---|---|---|
+| start | first picture | web: the page is asked for. Desktop: the program is started | web: the gear in the bar. Desktop: the title bar has more than one colour |
+| start | first control that answers | as above | web: the settings, no longer transparent; the gear is pressed in each frame until they open. Desktop: the colours of the pen in the tool bar; the pen is pressed in each frame |
+| start | open the notebook (web) | the button of the folder picker is released | the page, and its row marked in the list |
+| start | start with a notebook (desktop) | the program is started with the folder | page and list as they stay |
+| start | first point of the first stroke, of the next | the pen goes down | the first piece of ink, after one move of 7 points (web) or 14 (desktop) |
+| page | change of page, first picture; for the first time and again | web: button released on the row. Desktop: pressed, released at once | web: the first drawing of the canvas for that page, its title in the bar. Desktop: its title on the page |
+| page | the page with 20,000 strokes, nothing left to do | as above | web: the last picture before nothing was loading or waiting to be drawn. Desktop: the page as it stays |
+| type | a letter in the search (web) | key down | the letter in the field and the first hit marked in the list |
+| type | F2, a letter in a name, Enter (web) | key down | the field; the letter in it; the new name in the list and in the bar |
+| list | scrolling | each turn of the wheel, 60 turns of 40 points down and as many up on the web, at most to the end of the list; 60 notches each way on the desktop; both 120 a second | the list moved at least as far as up to this turn, filled at both edges (desktop: at the one where rows come in) |
+| list | jump to the end or the start | key down (End, Home) | the list at that end, filled at both edges |
+| resize | narrower and wider, without and with the settings open | web: the page hears of its new size. Desktop: the window has it | web: everything around the page is where it was at this size in a walk before the times, and the canvas has a picture of its new size. Desktop: the bars and a line across list, page and settings are as they stay |
+| resize | menu open | as above | as above. The menu was open before; on the web it closes with the first step, so each change is one step |
+| panels | settings, menu of the sync button, sync details, menu of the touch switch (right click), page list | web: button released (right click: pressed). Desktop: pressed, released at once; the sync details by Enter in the menu | the panel can be seen at all; the rest of an animation is not inside |
+| pen | a sample of the pen (in `ink-20000` on the page with the strokes) | each of 120 samples a second for one second, three strokes | web: the first drawing after the viewer was given the sample. Desktop: ink at the place of the sample |
+| reader | a letter in the search, change of page, jumps in the list, opening the settings, with a screen reader on (web) | as above | as above |
+| memory | at rest, during and after a walk through the list and ten pages | | see below |
 
-| Group | Scenario | Starts | Ends: drawn is | Not inside |
-|---|---|---|---|---|
-| start | first picture | web: the page is asked for. Desktop: the program is started | web: the gear in the bar. Desktop: the title bar has its content | installing; the network (web: files come from the same machine) |
-| start | first control that answers | as above | the settings, opened by the first press of the gear that is not lost (web: tried in each frame; desktop: a click every 4 frames) | |
-| start | open the notebook (web) | the button of the folder picker is released | the page, and its row marked in the list | choosing the folder |
-| start | start with a notebook (desktop) | the program is started with the folder | page and list, nothing changes any more | |
-| start | first point of the first stroke, of the next | the pen goes down | the first piece of ink, after a move of 7 points (web) or 14 (desktop) | |
-| page | change of page, first picture | web: button released on the row. Desktop: pressed, released at once | the page | |
-| page | page with 20,000 strokes, nothing left to do | as above | web: nothing is loading or waiting to be drawn. Desktop: the page looks as in the end | |
-| type | a letter in the search (web) | key down | the letter in the field and the first hit marked in the list | hits further down, not in view |
-| type | F2, a letter in a name, Enter (web) | key down | the field; the letter in it; the new name in the list and in the bar | writing to the folder |
-| list | scrolling | each turn of the wheel, one per frame, 30 down and 20 up | the first picture after it with the list moved and filled to both edges | a picture that was already on its way when the wheel turned counts for it too, so the smallest times mean little; the median and the missed frames do |
-| list | jump to the end or the start | key down (End, Home) | the list at its end, filled | |
-| resize | narrower, wider, both with the settings open | the window has the new size, 20 points further (desktop: 40), 1280 to 600 and back over every change of the layout | every part follows from the new width, the canvas has a picture in it | the window manager |
-| resize | over a change of the layout, menu open | as above, at three changes in both directions | as above, on the web with the menu closed (it closes at the first step, which is why this is one step only) | |
-| panels | settings, menu of the sync button, menu of the touch switch (web, right click), page list | web: button released (right click: pressed). Desktop: pressed, released at once | the panel. Desktop: its first picture, web: from when it can be seen at all; what is left of an animation is not inside | |
-| pen | a sample of the pen (in `ink-20000` on the page with the strokes) | each of 120 samples a second for one second, three strokes | the ink of it. Web: the first picture drawn after the sample came | what the pen itself takes |
-| memory | at rest, after a walk through ten pages and the list, at most | | web: JavaScript after a collection, and the memory of the Rust code, apart. Desktop: the whole program | web: the browser itself and the graphics memory |
-
-Cold is a start with nothing kept from before (web: a new browser; desktop: empty folders for settings and caches,
-though the system may still have the program in memory). Warm is the start after it.
-
-The size of the download is that of all files a first start asks for, plain and compressed (gzip 9, brotli 11).
-
-Not on the desktop, because it does not exist there: a search in the page list, a field for the name of a page. Not
-measured there: a slower processor (Chromium can do that for a page, nothing does it reliably for a program).
+- **Steps of the resizing:** 1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600 and back, twice. A step
+  over a change of the layout has a row of its own in each direction, the others are put together. Today it changes at
+  1120, 960 and 672 on the web, at 1140, 1050, 820 and 610 on the desktop.
+- **Cold** is a start with nothing kept from before (web: a new browser; desktop: empty folders for settings and caches,
+  though the system may still have the program in memory). **Warm** is the start after it, with the notebook as it was
+  then.
+- **Not counted on the desktop:** samples of the pen over ink that is there already, which cannot be seen, and the last
+  one of a stroke, where the line ends. The number of values says how many were left.
+- **The list on the web** has only the pages of the open section open, so in `many-3000` it is just about 500 points
+  longer than its window; `many-30000` is long enough.
+- **Not on the desktop,** because it does not exist there: a search in the page list, a field for the name of a page.
+  Not measured there: a slower processor (Chromium can do that for a page, nothing does it reliably for a program).
+- **Screen reader:** the browser is told that one is there and keeps its tree of the page up to date
+  (`--force-renderer-accessibility`); the trace has to show that work. What a real screen reader asks for and says is
+  not in it.
+- **Memory, web:** what V8 holds for the page, the memory of its buffers (this includes the copy of the notebook that
+  stands in for the folder), and that of the Rust code, which only ever grows. At rest it is read after a collection,
+  during the walk after each step without one. Not in it: workers, the browser itself, the graphics memory. **Desktop:**
+  what the whole program has in memory, and the most it ever had since its start, the start itself included.
+- **Size of the download:** every file the first start asks for until nothing has been asked for during 2 seconds, no
+  notebook open, each counted once: plain, and compressed one by one (gzip 9, brotli 11). The report lists them.
 
 ## How to read it
 
-Machines have moods: the same program is some percent slower a minute later. Three things keep that out of the results.
+Machines have moods: the same program is some percent slower a minute later.
 
-1. **Order.** Each visit has a browser or program of its own. In a round the builds take turns, then again in the
-   opposite order (A B A', then A' B A), so a machine that gets slower meets all alike.
-2. **The first build runs twice**, as A and as A'. How far these two are apart is noise by definition. The report gives
-   it for each scenario, and at the end how far apart they were in half and in 95 % of all scenarios.
-3. **A difference counts only if** it is larger than the distance of the two equal builds and if hardly any random
-   mixture of the visits of a round (2 in 1000) shows one as large. Everything else is listed as "no difference beyond
-   chance".
+1. **Order.** In a round the builds take turns, then again in the opposite order (A B A', then A' B A), so a machine
+   that gets slower meets all alike.
+2. **The first build runs as if it were two,** A and A'. The number after ± is the largest distance those two had in any
+   round. That is noise by definition: nothing smaller can be seen in this run.
+3. **Each number is judged for itself:** median, 95 %, worst, missed frames and work. The difference in brackets is the
+   middle one of the rounds. It counts, and is printed bold and listed at the end, only if it is larger than the noise
+   and the build lay on the same side of both A and A' in every round.
+4. **Below 5 whole rounds nothing is judged.** With equal builds and 5 rounds, chance passes this test in about 2 of
+   1000 numbers (tried with made-up values), and a report has several hundred. So one false alarm is to be expected now
+   and then: measure that group again, and believe it if it is there again.
 
-So the numbers of a run are reliable if the last line says that the equal builds were not told apart and the distance is
-small against what one wants to see. If it is not, the machine was busy: run it again, not longer. With hundreds of
-comparisons one false alarm now and then is to be expected; a build is called slower when the scenario is still slower
-in a second run of its group.
+A row that says nothing is not a proof that nothing changed; the ± says how large a change could hide. If it is large
+against what one wants to see, the machine was busy: run it again. Starts have one value per visit, so their 95 % is the
+worst of all.
 
 ## Proof that it sees a difference
 
-A tool that never reports anything looks just as calm. So today's build was compared with a copy that is slower on
-purpose: every move of the pointer costs 5 ms more, and every step of a new size makes one more layout (web: the whole
-page is laid out once more and back; desktop: one more frame is built). 3 rounds, `one-page`, processor at full speed,
-2026-12-31. The machine was shared: the load before a visit was up to 8.7 in the web runs and 1.9 in the desktop run.
+A tool that never reports anything looks just as calm. So today's build was compared with two copies that were made
+worse on purpose, 5 rounds, `one-page`, processor at full speed, 2026-12-31:
 
-| Host | Scenario | Today | Slowed | Difference | Work today | Difference | Reported as |
-|---|---|---:|---:|---:|---:|---:|---|
-| web | a sample of the pen | 23 | 28 | **+5.3** | 1.1 | **+3.8** | slower, more work |
-| web | narrower | 42 | 44 | +1.4 | 9.7 | **+2.4** | more work |
-| web | wider | 41 | 45 | +3.4 | 9.1 | **+2.4** | more work |
-| web | narrower, settings open | 50 | 55 | **+4.5** | 6.9 | **+3.8** | slower, more work |
-| web | wider, settings open | 51 | 54 | **+3.3** | 5.7 | **+3.8** | slower, more work |
-| web | over a change of the layout, menu open | 61 | not told | not told | 24 | not told | nothing |
-| desktop | a sample of the pen | 23 | 28 | **+5.1** | 1.2 | **+4.7** | slower, more work |
-| desktop | narrower, wider | 24, 9.6 | 23, 10 | -0.6, +0.4 | 3.6, 3.4 | **+1.2, +1.1** | more work |
-| desktop | narrower, wider, settings open | 22, 9.4 | 22, 9.5 | -0.3, +0.2 | 3.7, 3.6 | **+1.6, +1.3** | more work |
-| desktop | over a change of the layout, menu open | 12 | 12 | 0.0 | 4.7 | **+1.1** | more work |
+- **slowed:** each move of the pointer costs 5 ms more, and each step of a new size makes one more layout (web: the
+  whole page is laid out once more and back; desktop: one more frame is built).
+- **late:** only one move of the pointer in 20 costs 60 ms more, which makes about one frame in 10 late. Resizing is as
+  today.
 
-All in milliseconds, bold is what the tool counts as a difference.
+The machine was shared: the load before a visit was up to 9.2 in the web run (groups `resize`, `panels`, `pen`) and 5.9
+in the desktop run (`resize`, `pen`). In milliseconds, bold is what the tool called a difference:
 
-- The delay shows up in the scenarios it belongs to and in no other: opening panels on both hosts, and the search and
-  the names on the web, were reported as unchanged.
-- The equal builds were never told apart. In half of the scenarios they were at most 3 % apart in time and 5 % in work,
-  in 95 % at most 10.4 % and 22.8 %.
-- What it does not see: on the web the extra layout is lost in "menu open", which has only 6 steps per visit and costs
-  24 ms anyway. A smaller extra layout (the page 1 % narrower and back, on an empty page) was not seen in any scenario
-  either, neither in time nor in work: what costs so little is below the noise.
-- The web rows come from two runs, one for the pen, one for resizing with the larger layout.
+| Host | Scenario | | Today | Slowed | Late |
+|---|---|---|---:|---:|---:|
+| web | a sample of the pen | median | 23 ±2.4 | **+5.3** | **+2.5** |
+| | | 95 % | 33 ±1.9 | **+5.4** | **+44** |
+| | | worst | 47 ±9.7 | +8.2 | **+61** |
+| | | missed frames, points | 0.2 % ±0.5 | **+1.2** | **+20** |
+| | | work | 1.2 ±0.1 | **+3.6** | **+1.5** |
+| web | narrower, steps without a change | median | 33 ±2.2 | **+3.2** | -0.6 |
+| | | work | 18 ±3.3 | +0.8 | 0.0 |
+| web | narrower, settings open, steps without a change | median | 39 ±0.9 | **+3.8** | +0.7 |
+| | | work | 4.0 ±0.6 | **+4.0** | -0.3 |
+| web | narrower: 1000 to 960 | work | 4.0 ±1.4 | **+4.5** | +0.2 |
+| desktop | a sample of the pen | median | 23 ±0.2 | **+4.9** | **+4.2** |
+| | | 95 % | 30 ±0.2 | **+15** | **+53** |
+| | | worst | 36 ±3.1 | **+15** | **+62** |
+| | | missed frames, points | 0.0 % ±0.0 | **+19** | **+33** |
+| | | work | 1.1 ±0.1 | **+4.8** | **+2.6** |
+| desktop | narrower, steps without a change | work | 2.9 ±0.3 | **+0.5** | +0.1 |
+| desktop | wider, steps without a change | work | 2.9 ±0.2 | **+0.4** | 0.0 |
+
+- **Late frames are seen where they are:** in the 95 %, the worst value and the missed frames, many times larger than in
+  the median.
+- The late build, which resizes and opens panels like today's, was called different in none of those rows, on either
+  host.
+- The slowed build was called different in one row where the reason is not known: opening the sync details on the web,
+  median +3.2 ms with ±2.8. It may be chance.
+- **What it does not see:** on the desktop one more built frame costs about 0.5 ms. It shows in the two rows with the
+  most values and is below the noise in every row of a single change of the layout, and with the settings or the menu
+  open. On the web the extra layout, about 4 ms, counts in most rows of a single change of the layout, but not in all: a
+  change that lays out much anyway (menu open at 1120 and 672, ±14 and ±21 ms of work) hides it.
 
 ## Results
 
@@ -170,5 +215,6 @@ Linux with a drawing processor is one of many places the interface runs. Nothing
 | Safari on macOS | another engine | whoever has a Mac | as on the iPhone; Playwright's WebKit is not Safari and has no frame trace, so it is no substitute |
 | macOS, desktop | Metal, its own text drawing, canvas read back into a picture | whoever has a Mac | not measurable with these tools (X11); the frame trace of the app and Instruments, or a port of `times.rs` to that system's events and screen capture |
 | Windows, desktop | D3D11, the canvas in a window of its own, real pen | the user, own Windows machine | the frame trace of the app for a sample of the pen and resizing, PresentMon for frames that reach the display; `times.rs` has no part for Windows |
-| Windows, web | the usual browser with a real graphics chip | the user, own Windows machine | `measure.js web` should run there with a build made elsewhere; not tried |
+| Windows, web | the usual browser with a real graphics chip | the user, own Windows machine | Performance panel of the browser, as on Android; the tools run on Linux only |
+| Screen readers as people use them | what they ask the browser for and when they speak; on the desktop GPUI rebuilds all parts for one | the user on Windows (NVDA), whoever has a Mac (VoiceOver); Linux desktop (Orca): an agent, on a machine with a session | by hand with each step that touches a control: list, menu, dialog, field; time from key to speech from a screen recording with sound. The web group `reader` measures only the work of the browser |
 | Linux with a graphics chip | drawing costs less, copying costs more | an agent, once a machine with one is free for it | the web part without the SwiftShader switches, the desktop part on a real display |

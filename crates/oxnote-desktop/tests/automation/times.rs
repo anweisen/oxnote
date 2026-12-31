@@ -1,9 +1,12 @@
-//! One visit of `web/test/measure.js desktop` to the app: an app of its own, one notebook, some groups of scenarios. What
-//! starts and ends each time is written down in `docs/research/interface-baseline.md`; change both together.
+//! One visit of `web/test/measure.js desktop` to the app. Each group of scenarios gets an app of its own and a new copy of
+//! the notebook, so that it finds the same whether it runs alone or not. What starts and ends each time is written down in
+//! `docs/research/interface-baseline.md`; change both together.
 //!
 //! The app is the shipped one and is measured from outside, as a user meets it: keys, buttons and the pointer come through
 //! the X server, and a time ends when the server has new pixels of the window that show the result. The automation channel
-//! only says where the controls are, never within a time.
+//! says where the controls are and whether the right thing opened, never within a time.
+
+use std::cell::Cell;
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
@@ -22,8 +25,18 @@ const HEIGHT: u32 = 800;
 const FRAME: Duration = Duration::from_micros(16_667);
 /// With no new pixels for so long the app is done.
 const CALM: Duration = Duration::from_millis(120);
-/// Where the settings open, at the right of a window of `WIDTH`.
+/// The layout changes today between 1160 and 1120, 1080 and 1040, 840 and 800, 640 and 600.
+const WIDTHS: [u32; 12] = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
+const CHANGES: [(u32, u32); 4] = [(1160, 1120), (1080, 1040), (840, 800), (640, 600)];
+/// Where things are in a window of `WIDTH`: the settings, the menu of the touch switch, the details of the sync, the pen
+/// and the touch switch in the tool bar, and what only the pen has there.
 const SETTINGS: Area = (1040, 250, 200, 300);
+const TOUCH_MENU: Area = (640, 100, 200, 200);
+const DETAILS: Area = (1000, 250, 200, 300);
+const PEN: (f32, f32) = (110.0, 56.0);
+const TOUCH: (f32, f32) = (598.0, 56.0);
+const PEN_ROW: Area = (640, 44, 400, 24);
+const ENTER: u32 = 0xff0d;
 const ESCAPE: u32 = 0xff1b;
 const HOME: u32 = 0xff50;
 const END: u32 = 0xff57;
@@ -41,33 +54,53 @@ struct User {
   keys: HashMap<u32, u8>,
   /// Where in a frame the next input comes: anywhere, as from a person, but the same in each run.
   phase: f32,
+  /// No input since the last watch ended, which waited until nothing moved.
+  rested: Cell<bool>,
+  pid: u32,
 }
 
-/// The pixels of an area at the times they were new.
+/// The pixels of some areas at the times they were new, and how long the app's main thread had run by then.
 struct Seen {
+  start: Instant,
+  work: f64,
   before: Vec<u8>,
-  after: Vec<(Instant, Vec<u8>)>,
+  after: Vec<(Instant, f64, Vec<u8>)>,
 }
 
 impl Seen {
+  fn since(&self, i: usize) -> Time {
+    let (at, work, _) = &self.after[i];
+    Time {
+      ms: ms(self.start, *at),
+      work: work - self.work,
+    }
+  }
+
   /// When it looked different for the first time.
-  fn first(&self) -> Instant {
-    let new = self.after.iter().find(|(_, now)| *now != self.before);
-    new.expect("something changes").0
+  fn first(&self) -> Time {
+    let new = self.after.iter().position(|(.., now)| *now != self.before);
+    self.since(new.expect("something changes"))
   }
 
   /// When it looked as it did in the end.
-  fn last(&self) -> Instant {
-    let (_, end) = self.after.last().expect("something changes");
-    assert!(*end != self.before, "something changes");
-    let settled = self.after.iter().rposition(|(_, now)| now != end).map_or(0, |i| i + 1);
-    self.after[settled].0
+  fn last(&self) -> Time {
+    let (.., end) = self.after.last().expect("something changes");
+    assert!(*end != self.before, "something changes for good");
+    let settled = self.after.iter().rposition(|(.., now)| now != end).map_or(0, |i| i + 1);
+    self.since(settled)
   }
+}
+
+/// Until a picture, and what the app's main thread ran in that time.
+#[derive(Clone, Copy)]
+struct Time {
+  ms: f64,
+  work: f64,
 }
 
 impl User {
   /// Waits for the window of the app, which is the only one on its display.
-  fn meet() -> User {
+  fn meet(pid: u32) -> User {
     let (x, screen) = x11rb::connect(None).expect("an X display");
     let root = x.setup().roots[screen].root;
     x.damage_query_version(1, 1).unwrap().reply().unwrap();
@@ -83,6 +116,8 @@ impl User {
       window: 0,
       corner: (0, 0),
       phase: 0.0,
+      rested: Cell::new(false),
+      pid,
     };
     let started = Instant::now();
     user.window = loop {
@@ -111,10 +146,24 @@ impl User {
     user
   }
 
-  fn see(&self, (x, y, w, h): Area) -> Vec<u8> {
-    let image = self.x.get_image(ImageFormat::Z_PIXMAP, self.window, x, y, w, h, !0);
-    // a part of the area is outside while the window gets smaller
-    image.unwrap().reply().map(|i| i.data).unwrap_or_default()
+  /// The pixels of all areas in a row, none while the window is too small for them.
+  fn see(&self, areas: &[Area]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for &(x, y, w, h) in areas {
+      let image = self.x.get_image(ImageFormat::Z_PIXMAP, self.window, x, y, w, h, !0);
+      match image.unwrap().reply() {
+        Ok(image) => all.extend(image.data),
+        Err(_) => return Vec::new(),
+      }
+    }
+    all
+  }
+
+  /// Milliseconds the app's main thread ran until now.
+  fn work(&self) -> f64 {
+    let pid = self.pid;
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/schedstat")).unwrap();
+    text.split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6
   }
 
   /// Whether the window has new pixels, and when the server said so.
@@ -130,6 +179,7 @@ impl User {
 
   fn send(&self, kind: u8, detail: u8, at: (f32, f32)) {
     let (x, y) = (self.corner.0 + at.0 as i16, self.corner.1 + at.1 as i16);
+    self.rested.set(false);
     self.x.xtest_fake_input(kind, detail, 0, self.root, x, y, 0).unwrap();
     self.x.flush().unwrap();
   }
@@ -156,7 +206,7 @@ impl User {
   fn calm(&mut self) {
     let started = Instant::now();
     let mut last = Instant::now();
-    while last.elapsed() < CALM {
+    while !self.rested.get() && last.elapsed() < CALM {
       if self.new_pixels().is_some() {
         last = Instant::now();
       }
@@ -167,29 +217,34 @@ impl User {
     std::thread::sleep(FRAME.mul_f32(self.phase));
   }
 
-  /// What `area` shows from `act` on until the window rests.
-  fn watch(&mut self, area: Area, act: impl FnOnce(&User)) -> (Instant, Seen) {
-    let before = self.see(area);
-    let start = Instant::now();
+  /// What the areas show from `act` on until the window rests.
+  fn watch(&mut self, areas: &[Area], act: impl FnOnce(&User)) -> Seen {
+    self.calm();
+    let mut seen = Seen {
+      before: self.see(areas),
+      after: Vec::new(),
+      work: self.work(),
+      start: Instant::now(),
+    };
     act(self);
-    let mut after: Vec<(Instant, Vec<u8>)> = Vec::new();
-    let mut last = start;
+    let mut last = seen.start;
     loop {
       if let Some(at) = self.new_pixels() {
         last = at;
-        let now = self.see(area);
+        let work = self.work();
+        let now = self.see(areas);
         if !now.is_empty() {
-          after.push((at, now));
+          seen.after.push((at, work, now));
         }
       }
-      let changed = after.iter().any(|(_, now)| *now != before);
+      let changed = seen.after.iter().any(|(.., now)| *now != seen.before);
       if changed && last.elapsed() > CALM {
-        break;
+        self.rested.set(true);
+        return seen;
       }
-      assert!(start.elapsed() < QUICK, "nothing changes in {area:?}");
+      assert!(seen.start.elapsed() < QUICK, "nothing changes in {areas:?}");
       std::thread::sleep(Duration::from_micros(200));
     }
-    (start, Seen { before, after })
   }
 
   fn click(&self, at: (f32, f32)) {
@@ -200,19 +255,20 @@ impl User {
 
   fn resize(&self, width: u32) {
     let size = ConfigureWindowAux::new().width(width).height(HEIGHT);
+    self.rested.set(false);
     self.x.configure_window(self.window, &size).unwrap();
     self.x.flush().unwrap();
   }
 }
 
-/// Values of one scenario, `work`: time of the app's main thread per action, `frames`: pictures a display of 60 Hz did
-/// not get, and how many it had room for.
+/// Values of one scenario. `work`: time of the app's main thread for each; `frames`: pictures a display of 60 Hz did not
+/// get, and how many it had room for.
 struct Row {
   group: &'static str,
   scenario: String,
   unit: &'static str,
   values: Vec<f64>,
-  work: Option<f64>,
+  works: Vec<f64>,
   frames: Option<(usize, usize)>,
 }
 
@@ -228,54 +284,74 @@ fn ms(from: Instant, to: Instant) -> f64 {
   to.duration_since(from).as_secs_f64() * 1000.0
 }
 
-fn missed(shown: &[Instant]) -> (usize, usize) {
-  let gaps = shown
-    .windows(2)
-    .map(|w| ms(w[0], w[1]) / (FRAME.as_secs_f64() * 1000.0));
-  let missed = gaps.map(|n| (n.round() as usize).saturating_sub(1)).sum();
+/// As `missedFrames` of `web/test/measure-trace.js`.
+fn missed(from: Instant, shown: &[Instant]) -> (usize, usize) {
+  let gaps = std::iter::once(&from).chain(shown).zip(shown);
+  let frames = gaps.map(|(a, b)| (ms(*a, *b) / (FRAME.as_secs_f64() * 1000.0)).round() as usize);
+  let missed = frames.map(|n| n.saturating_sub(1)).sum();
   (missed, missed + shown.len())
 }
 
 impl Visit {
-  fn add(&mut self, scenario: impl Into<String>, values: Vec<f64>, work: Option<f64>) {
-    self.rows.push(Row {
-      group: self.group,
-      scenario: scenario.into(),
-      unit: "ms",
-      values,
-      work,
-      frames: None,
-    });
+  fn row(&mut self, scenario: &str, unit: &'static str) -> &mut Row {
+    let at = self
+      .rows
+      .iter()
+      .position(|r| r.scenario == scenario)
+      .unwrap_or_else(|| {
+        self.rows.push(Row {
+          group: self.group,
+          scenario: scenario.into(),
+          unit,
+          values: Vec::new(),
+          works: Vec::new(),
+          frames: None,
+        });
+        self.rows.len() - 1
+      });
+    &mut self.rows[at]
   }
 
-  /// Milliseconds the app's main thread ran until now.
-  fn work(&self) -> f64 {
-    let pid = self.app.child.id();
-    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/schedstat")).unwrap();
-    text.split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6
+  /// Values of the same scenario are put together.
+  fn add(&mut self, scenario: &str, time: Time) {
+    let row = self.row(scenario, "ms");
+    row.values.push(time.ms);
+    row.works.push(time.work);
+  }
+
+  /// Many inputs in a row: each until the picture that shows it, `work` for one.
+  fn add_stream(&mut self, scenario: &str, from: Instant, times: Vec<f64>, work: f64, shown: &[Instant]) {
+    let (lost, room) = missed(from, shown);
+    let row = self.row(scenario, "ms");
+    row.works.push(work / times.len() as f64);
+    row.values.extend(times);
+    let (l, r) = row.frames.unwrap_or_default();
+    row.frames = Some((l + lost, r + room));
   }
 
   fn state(&mut self) -> Value {
     state(&mut self.c)
   }
 
-  fn page(&mut self) -> String {
-    self.state()["page"].as_str().unwrap_or_default().to_string()
+  fn text(&mut self, key: &str) -> String {
+    self.state()[key].as_str().unwrap_or_default().to_string()
   }
 
-  /// Every number is the time from `act` to the first or to the final picture of `area`.
-  fn one(&mut self, area: Area, act: impl FnOnce(&User)) -> (f64, f64, f64) {
+  fn idle(&mut self) {
     self.user.calm();
-    let work = self.work();
-    let (start, seen) = self.user.watch(area, act);
-    (ms(start, seen.first()), ms(start, seen.last()), self.work() - work)
+    self.c.ok(json!({"cmd": "wait_idle"}));
   }
 }
 
 /// The middle of the row of a page, counted from the first, which lies below its section and the group of that.
 fn page_row(state: &Value, n: u64) -> (f32, f32) {
-  let above = if state["tree_rows"].as_u64() < Some(10) { 1 } else { 2 };
+  let above = if small(state) { 1 } else { 2 };
   (100.0, f32::from(canvas(state).1) + 49.0 + 32.0 * (above + n) as f32)
+}
+
+/// One section without a group around it.
+fn small(state: &Value) -> bool {
+  state["tree_rows"].as_u64().expect("an open notebook") < 10
 }
 
 fn canvas(state: &Value) -> Area {
@@ -283,14 +359,18 @@ fn canvas(state: &Value) -> Area {
   (v(0) as i16, v(1) as i16, v(2) as u16, v(3) as u16)
 }
 
-fn mean(work: &[f64]) -> Option<f64> {
-  Some(work.iter().sum::<f64>() / work.len() as f64)
+fn press(user: &User) {
+  user.button(true, 1);
+  user.button(false, 1);
 }
 
-fn open(dir: &Path, notebook: &Path) -> (App, Instant) {
-  let started = Instant::now();
-  let app = App::start_env(dir, &["--readback", notebook.to_str().unwrap()], &[]);
-  (app, started)
+/// One colour only.
+fn plain(pixels: &[u8]) -> bool {
+  pixels.chunks(4).all(|p| p[..3] == pixels[..3])
+}
+
+fn launch(dir: &Path, notebook: &Path, env: &[(&str, &str)]) -> App {
+  App::start_env(dir, &["--readback", notebook.to_str().unwrap()], env)
 }
 
 fn connect(app: &mut App) -> Client {
@@ -298,294 +378,352 @@ fn connect(app: &mut App) -> Client {
   let mut c = Client::connect(port, ANSWER).unwrap();
   c.ok(json!({"token": token}));
   c.ok(json!({"cmd": "wait_idle"}));
-  c.ok(json!({"cmd": "tool", "name": "pen"}));
   c
 }
 
-/// Cold: with empty folders for settings and caches. Warm: with those of the start before.
-fn start(notebook: &Path, gear: (f32, f32)) -> Vec<Row> {
-  let dir = TempDir::new("times-start");
-  let mut rows = Vec::new();
+/// The app with the notebook open, at rest, with the pen chosen.
+fn opened(group: &'static str, dir: &Path, notebook: &Path, env: &[(&str, &str)]) -> Visit {
+  let mut app = launch(dir, notebook, env);
+  let mut c = connect(&mut app);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let user = User::meet(app.child.id());
+  user.x.set_input_focus(InputFocus::PARENT, user.window, 0u32).unwrap();
+  user.resize(WIDTH);
+  let mut v = Visit {
+    app,
+    c,
+    user,
+    group,
+    rows: Vec::new(),
+  };
+  v.idle();
+  v
+}
+
+/// Cold: with empty folders for settings and caches. Warm: with those of a start before, and the notebook as it was then.
+fn start(dir: &Path, source: &Path, rows: &mut Vec<Row>) {
   for kind in ["cold", "warm"] {
-    let (mut app, started) = open(&dir, notebook);
-    let mut user = User::meet();
-    let bar = (0, 0, 600, 36);
-    let plain = |pixels: &[u8]| pixels.chunks(4).all(|p| p[..3] == pixels[..3]);
-    // the bar is there when it has more than one colour
-    let first = loop {
-      let at = user.new_pixels().unwrap_or_else(Instant::now);
-      let now = user.see(bar);
-      if !now.is_empty() && !plain(&now) {
-        break at;
-      }
-      assert!(started.elapsed() < START, "no picture");
-      std::thread::sleep(Duration::from_micros(500));
-    };
-    // a press in each frame until the settings open
-    let before = user.see(SETTINGS);
-    let mut press = Instant::now() - FRAME;
-    let answers = loop {
-      if press.elapsed() >= FRAME * 4 {
-        press = Instant::now();
-        user.click(gear);
-      }
-      if let Some(at) = user.new_pixels() {
-        let now = user.see(SETTINGS);
-        let edges = now.chunks(4).zip(before.chunks(4)).filter(|(a, b)| a != b).count();
-        if edges * 4 > before.len() / 4 * 3 {
-          break at;
+    let dir = dir.join(kind);
+    let notebook = dir.join(source.file_name().unwrap());
+    copy(source, &notebook);
+    if kind == "warm" {
+      let mut app = launch(&dir, &notebook, &[]);
+      let c = connect(&mut app);
+      stop(app, c);
+      std::fs::remove_dir_all(&notebook).unwrap();
+      copy(source, &notebook);
+    }
+    let started = Instant::now();
+    let mut app = launch(&dir, &notebook, &[]);
+    let user = User::meet(app.child.id());
+    let page = [(0, 76, 900, 500)];
+    let (mut first, mut answers, mut seen) = (None, None, Vec::new());
+    let c = std::thread::scope(|threads| {
+      let ready = threads.spawn(|| connect(&mut app));
+      // the pen is chosen in every frame until it is: it stays chosen
+      let (mut next, mut last) = (Instant::now(), Instant::now());
+      while !ready.is_finished() || last.elapsed() < CALM || answers.is_none() {
+        if answers.is_none() && Instant::now() >= next {
+          user.click(PEN);
+          next = Instant::now() + FRAME;
         }
+        if let Some(at) = user.new_pixels() {
+          last = Instant::now();
+          let work = user.work();
+          let time = Time {
+            ms: ms(started, at),
+            work,
+          };
+          let there = |area: Area| {
+            let now = user.see(&[area]);
+            !now.is_empty() && !plain(&now)
+          };
+          if first.is_none() && there((0, 0, 600, 36)) {
+            first = Some(time);
+          }
+          if answers.is_none() && there(PEN_ROW) {
+            answers = Some(time);
+          }
+          seen.push((at, work, user.see(&page)));
+        }
+        assert!(started.elapsed() < START, "no control answers");
+        std::thread::sleep(Duration::from_micros(500));
       }
-      assert!(started.elapsed() < START, "no control answers");
-      std::thread::sleep(Duration::from_micros(500));
-    };
-    let c = connect(&mut app);
-    user.calm();
-    let mut visit = Visit {
+      ready.join().unwrap()
+    });
+    let mut v = Visit {
       app,
       c,
       user,
       group: "start",
-      rows: Vec::new(),
+      rows: std::mem::take(rows),
     };
-    if visit.state()["settings_open"] == true {
-      visit.user.key(ESCAPE);
-    }
-    visit.add(format!("start: first picture, {kind}"), vec![ms(started, first)], None);
-    visit.add(
-      format!("start: first control that answers, {kind}"),
-      vec![ms(started, answers)],
-      None,
+    let s = v.state();
+    assert_eq!(s["tool"], "pen", "the pen is chosen");
+    assert!(
+      !small(&s) || s["tree_rows"].as_u64() > Some(1),
+      "the pages are in the list"
     );
+    assert!(!v.text("page").is_empty(), "a page is open");
+    let opened = Seen {
+      start: started,
+      work: 0.0,
+      before: Vec::new(),
+      after: seen,
+    };
+    assert!(!plain(&opened.after.last().unwrap().2), "page and list are drawn");
+    v.add(&format!("start: first picture, {kind}"), first.unwrap());
+    v.add(&format!("start: first control that answers, {kind}"), answers.unwrap());
+    v.add(
+      &format!("start with a notebook: its page and list are there, {kind}"),
+      opened.last(),
+    );
+    let (x, y, ..) = canvas(&s);
     for (n, name) in ["first", "next"].into_iter().enumerate() {
-      let (x, y, ..) = canvas(&visit.state());
       let at = (f32::from(x) + 300.0, f32::from(y) + 200.0 + 40.0 * n as f32);
-      visit.user.point(at);
+      v.user.point(at);
       let area = (at.0 as i16 + 4, at.1 as i16 - 6, 12, 12);
-      let (time, ..) = visit.one(area, |user| {
+      let seen = v.user.watch(&[area], |user| {
         user.button(true, 1);
         user.point((at.0 + 14.0, at.1));
       });
-      visit.user.button(false, 1);
-      visit.add(format!("first point of the {name} stroke, {kind}"), vec![time], None);
+      v.user.button(false, 1);
+      v.add(&format!("first point of the {name} stroke, {kind}"), seen.first());
     }
-    visit.c.ok(json!({"cmd": "wait_idle"}));
-    rows.append(&mut visit.rows);
-    stop(visit.app, visit.c);
+    v.idle();
+    *rows = std::mem::take(&mut v.rows);
+    stop(v.app, v.c);
   }
-  // when the notebook is there, in a start that nobody presses anything in
-  let dir = TempDir::new("times-open");
-  for kind in ["cold", "warm"] {
-    let (mut app, started) = open(&dir, notebook);
-    let mut user = User::meet();
-    let mut seen = Seen {
-      before: Vec::new(),
-      after: Vec::new(),
-    };
-    let mut last = Instant::now();
-    while last.elapsed() < CALM * 4 || seen.after.is_empty() {
-      if let Some(at) = user.new_pixels() {
-        last = at;
-        seen.after.push((at, user.see((0, 40, 900, 500))));
-      }
-      std::thread::sleep(Duration::from_micros(500));
-    }
-    user.calm();
-    let c = connect(&mut app);
-    rows.push(Row {
-      group: "start",
-      scenario: format!("start with a notebook: its page and list are there, {kind}"),
-      unit: "ms",
-      values: vec![ms(started, seen.last())],
-      work: None,
-      frames: None,
-    });
-    stop(app, c);
-  }
-  rows
 }
 
 fn page(v: &mut Visit) {
   let s = v.state();
   let (cx, cy, ..) = canvas(&s);
-  let ink = s["tree_rows"].as_u64() < Some(10);
-  let mut found = Vec::new();
-  for n in 0..2 {
-    let at = page_row(&s, n);
-    v.user.click(at);
-    v.user.calm();
-    v.c.ok(json!({"cmd": "wait_idle"}));
-    found.push((v.page(), at));
-  }
-  assert_ne!(found[0].0, found[1].0, "two pages in the list");
-  let title = (cx + 20, cy + 10, 500, 120);
-  let mut times: HashMap<&str, [Vec<f64>; 3]> = HashMap::new();
-  for i in 0..if ink { 6 } else { 10 } {
-    let (name, at) = found[i % 2].clone();
-    let what = match (ink, name.as_str()) {
-      (false, _) => "change of page",
-      (true, "Written") => "to the page with 20,000 strokes",
-      _ => "to an empty page",
+  let ink = small(&s);
+  // there and back, so each page is met for the first time and again
+  let way: &[u64] = if ink {
+    &[1, 0, 1, 0, 1, 0]
+  } else {
+    &[1, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1, 0]
+  };
+  let mut met: HashMap<u64, String> = [(0, v.text("page"))].into();
+  let title = [(cx + 20, cy + 10, 500, 60)];
+  let whole = [title[0], (cx + 20, cy + 70, 700, 430)];
+  for &n in way {
+    v.user.point(page_row(&s, n));
+    let seen = v.user.watch(if ink { &whole } else { &title }, press);
+    let name = v.text("page");
+    let when = if met.contains_key(&n) {
+      "again"
+    } else {
+      "for the first time"
     };
-    let area = if ink { (cx + 20, cy + 10, 700, 500) } else { title };
-    v.user.point(at);
-    let (first, whole, work) = v.one(area, |user| {
-      user.button(true, 1);
-      user.button(false, 1);
-    });
-    assert_eq!(v.page(), name, "the page is open");
-    let t = times.entry(what).or_default();
-    t[0].push(first);
-    t[1].push(whole);
-    t[2].push(work);
-  }
-  for (what, [first, whole, work]) in times {
-    v.add(format!("{what}: first picture"), first, mean(&work));
-    if what.contains("strokes") {
-      v.add(format!("{what}: nothing left to do"), whole, None);
+    assert_eq!(*met.entry(n).or_insert(name.clone()), name, "the page is open");
+    let what = match (ink, n) {
+      (false, _) => "change of page",
+      (true, 0) => "to the empty page",
+      (true, _) => "to the page with 20,000 strokes",
+    };
+    let first = if ink { seen.first() } else { seen.last() };
+    v.add(&format!("{what}, {when}: first picture"), first);
+    if ink && n > 0 {
+      v.add(&format!("{what}, {when}: nothing left to do"), seen.last());
     }
   }
+  let names: std::collections::HashSet<_> = met.values().collect();
+  assert_eq!(names.len(), met.len(), "every row is a page of its own");
+}
+
+/// The lines of a picture, each as one number, and whether it has more than one colour.
+fn lines(pixels: &[u8], width: u16) -> Vec<(u64, bool)> {
+  use std::hash::{DefaultHasher, Hash, Hasher};
+  let line = |p: &[u8]| {
+    let mut hasher = DefaultHasher::new();
+    p.hash(&mut hasher);
+    (hasher.finish(), !plain(p))
+  };
+  pixels.chunks(usize::from(width) * 4).map(line).collect()
+}
+
+/// Whether `now` is `before` moved up by `by` lines. The row under the pointer has another colour.
+fn moved(before: &[(u64, bool)], now: &[(u64, bool)], by: usize) -> bool {
+  let both = before[by..].iter().zip(now).filter(|(a, b)| a.1 || b.1);
+  let (same, all) = both.fold((0, 0), |(same, all), (a, b)| (same + usize::from(a == b), all + 1));
+  all > 0 && same * 10 >= all * 8
 }
 
 fn list(v: &mut Visit) {
-  let (cx, cy, _, h) = canvas(&v.state());
+  let s = v.state();
+  let (cx, cy, _, h) = canvas(&s);
   let area = (10, cy + 40, cx as u16 - 40, h - 80);
-  let row = page_row(&v.state(), 0);
-  v.user.click(row);
-  v.user.calm();
-  let work = v.work();
-  let (mut open, mut times, mut shown) = (Vec::new(), Vec::new(), Vec::new());
-  let mut before = v.user.see(area);
-  let begin = Instant::now();
-  let mut sent = 0;
-  // a turn of the wheel in each frame, back not as far as down: at the top nothing would move
-  while sent < 50 || !open.is_empty() {
-    if sent < 50 && begin.elapsed() >= FRAME * sent {
-      let button = if sent < 30 { 5 } else { 4 };
-      open.push(Instant::now());
-      v.user.button(true, button);
-      v.user.button(false, button);
-      sent += 1;
-    }
-    if let Some(at) = v.user.new_pixels() {
-      let now = v.user.see(area);
-      if now != before {
-        before = now;
-        shown.push(at);
-        times.extend(open.drain(..).filter(|from| *from < at).map(|from| ms(from, at)));
+  v.user.click(page_row(&s, 0));
+  v.idle();
+  let look = |v: &Visit| lines(&v.user.see(&[area]), area.2);
+  let turn = |user: &User, button: u8| {
+    user.button(true, button);
+    user.button(false, button);
+  };
+  // how far one turn of the wheel goes
+  let before = look(v);
+  v.user.watch(&[area], |user| turn(user, 5));
+  let now = look(v);
+  let step = (1..before.len() / 2).find(|by| moved(&before, &now, *by));
+  let step = step.expect("a turn of the wheel moves the list");
+  for button in [5, 4] {
+    v.idle();
+    let mut last = look(v);
+    let work = v.user.work();
+    let begin = Instant::now();
+    let (mut sent, mut open, mut times, mut shown) = (0, Vec::new(), Vec::new(), Vec::new());
+    let mut spent = 0.0;
+    while sent < 60 || !open.is_empty() {
+      if sent < 60 && begin.elapsed() >= FRAME / 2 * sent {
+        open.push(Instant::now());
+        turn(&v.user, button);
+        sent += 1;
       }
+      if let Some(at) = v.user.new_pixels() {
+        let now = look(v);
+        let (up, down) = if button == 5 { (&last, &now) } else { (&now, &last) };
+        // as many turns as it moved by, with a row at the edge that came in
+        let turns = (1..=open.len()).find(|n| n * step < now.len() && moved(up, down, n * step));
+        let edge = if button == 5 {
+          &now[now.len() - 40..]
+        } else {
+          &now[..40]
+        };
+        if let Some(turns) = turns.filter(|_| edge.iter().any(|line| line.1)) {
+          times.extend(open.drain(..turns).map(|from| ms(from, at)));
+          shown.push(at);
+          spent = v.user.work() - work;
+          last = now;
+        }
+      }
+      assert!(
+        begin.elapsed() < QUICK,
+        "{} turns of the wheel are not shown",
+        open.len()
+      );
+      std::thread::sleep(Duration::from_micros(200));
     }
-    assert!(begin.elapsed() < QUICK, "the list scrolls");
-    std::thread::sleep(Duration::from_micros(200));
+    v.add_stream("scrolling the list", begin, times, spent, &shown);
   }
-  let work = (v.work() - work) / 50.0;
-  v.add("scrolling the list", times, Some(work));
-  v.rows.last_mut().unwrap().frames = Some(missed(&shown));
-  let (mut times, mut works) = (Vec::new(), Vec::new());
+  let mut rows = Vec::new();
   for i in 0..6 {
-    let (_, last, work) = v.one(area, |user| user.key(if i % 2 == 0 { END } else { HOME }));
-    times.push(last);
-    works.push(work);
+    let seen = v
+      .user
+      .watch(&[area], |user| user.key(if i % 2 == 0 { END } else { HOME }));
+    v.add("jump to the end or the start of the list", seen.last());
+    let now = look(v);
+    let edges = [&now[..40], &now[now.len() - 40..]];
+    assert!(edges.iter().all(|e| e.iter().any(|line| line.1)), "the list is full");
+    rows.push(v.text("tree_cursor"));
   }
-  v.add("jump to the end or the start of the list", times, mean(&works));
+  let (end, home) = (&rows[0], &rows[1]);
+  assert!(
+    end != home && rows.chunks(2).all(|r| r == [end.clone(), home.clone()]),
+    "{rows:?}"
+  );
+}
+
+/// The bars, and a line across list, page and what is open at the right.
+fn around(width: u32) -> [Area; 2] {
+  [(0, 0, width as u16, 116), (0, 300, width as u16, 24)]
 }
 
 fn resize(v: &mut Visit) {
-  // everything at the right edge follows from the width, the bars and the canvas alike
-  let edge = |width: u32| (width as i16 - 80, 0, 80, 600);
-  let both = |v: &mut Visit, name: &str| {
-    let sweep = |v: &mut Visit, widths: Vec<u32>, what: &str| {
-      let (mut times, mut works) = (Vec::new(), Vec::new());
-      for width in widths {
-        let (_, last, work) = v.one(edge(width), |user| user.resize(width));
-        times.push(last);
-        works.push(work);
+  let narrower: Vec<_> = WIDTHS.windows(2).map(|w| (w[0], w[1])).collect();
+  let wider: Vec<_> = narrower.iter().rev().map(|&(a, b)| (b, a)).collect();
+  let sweep = |v: &mut Visit, more: &str| {
+    for (name, way) in [("narrower", &narrower), ("wider", &wider)].repeat(2) {
+      for &(from, to) in way {
+        let seen = v.user.watch(&around(to), |user| user.resize(to));
+        let which = if CHANGES.iter().any(|&c| c == (from, to) || c == (to, from)) {
+          format!("{from} to {to}")
+        } else {
+          "steps without a change".into()
+        };
+        v.add(&format!("{name}{more}: {which}"), seen.last());
       }
-      v.add(format!("{what}{name}"), times, mean(&works));
-    };
-    let steps: Vec<u32> = (0..=17).map(|i| WIDTH - 40 * i).collect();
-    sweep(v, steps[1..].to_vec(), "narrower");
-    sweep(v, steps.into_iter().rev().skip(1).collect(), "wider");
+    }
   };
-  both(v, "");
-  let at = centre(&v.state()["settings_button"]);
-  v.user.click(at);
-  v.user.calm();
-  assert_eq!(v.state()["settings_open"], true);
-  both(v, ", settings open");
-  assert_eq!(v.state()["settings_open"], true, "the settings stay open");
-  v.user.key(ESCAPE);
-  let (mut times, mut works) = (Vec::new(), Vec::new());
-  for (from, to) in [
-    (1060, 1040),
-    (1040, 1060),
-    (1150, 1130),
-    (1130, 1150),
-    (630, 600),
-    (600, 630),
-  ] {
+  sweep(v, "");
+  for (from, to) in CHANGES.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
     v.user.resize(from);
-    v.user.calm();
-    let at = centre(&v.state()["sync_button"]);
-    v.user.click(at);
-    let (_, last, work) = v.one(edge(to), |user| user.resize(to));
-    times.push(last);
-    works.push(work);
+    v.idle();
+    let sync = centre(&v.state()["sync_button"]);
+    v.user.point(sync);
+    // the menu opens below its button, at the right
+    v.user.watch(&[(from as i16 - 200, 90, 150, 60)], press);
+    let seen = v.user.watch(&around(to), |user| user.resize(to));
+    v.add(&format!("menu open: {from} to {to}"), seen.last());
     v.user.key(ESCAPE);
-    v.user.calm();
   }
-  v.add("over a change of the layout, menu open", times, mean(&works));
   v.user.resize(WIDTH);
-  v.user.calm();
+  v.idle();
+  let gear = centre(&v.state()["settings_button"]);
+  v.user.point(gear);
+  v.user.watch(&[SETTINGS], press);
+  assert_eq!(v.state()["settings_open"], true);
+  sweep(v, ", settings open");
+  assert_eq!(v.state()["settings_open"], true, "the settings stay open");
 }
 
 fn panels(v: &mut Visit) {
   let s = v.state();
   let (cx, cy, ..) = canvas(&s);
-  let sync = centre(&s["sync_button"]);
-  let panels = [
-    ("settings", centre(&s["settings_button"]), SETTINGS),
-    (
-      "menu of the sync button",
-      sync,
-      (sync.0 as i16 - 60, cy.max(sync.1 as i16 + 30), 100, 60),
-    ),
-    (
-      "page list",
-      centre(&s["nav_button"]),
-      (10, cy + 10, cx as u16 - 40, 200),
-    ),
-  ];
-  for (name, at, area) in panels {
-    let (mut times, mut works) = (Vec::new(), Vec::new());
+  let menu = [(WIDTH as i16 - 200, 90, 150, 60)];
+  let escape = |user: &User| user.key(ESCAPE);
+  // opens it five times, and it goes away again
+  let opens = |v: &mut Visit, name: &str, at: (f32, f32), area: &[Area], open: fn(&User), close: &dyn Fn(&User)| {
     v.user.point(at);
+    v.idle();
+    let without = v.user.see(area);
     for _ in 0..5 {
-      let press = |user: &User| {
-        user.button(true, 1);
-        user.button(false, 1);
-      };
-      if name == "page list" {
-        v.one(area, press);
-      }
-      let (first, _, work) = v.one(area, press);
-      times.push(first);
-      works.push(work);
-      if name != "page list" {
-        v.one(area, |user| user.key(ESCAPE));
-      }
+      let seen = v.user.watch(area, open);
+      v.add(&format!("open: {name}"), seen.first());
+      assert_eq!(v.state()["settings_open"], name == "settings");
+      v.user.watch(area, close);
+      assert!(v.user.see(area) == without, "{name} is closed");
     }
-    v.add(format!("open: {name}"), times, mean(&works));
+  };
+  let gear = centre(&s["settings_button"]);
+  opens(v, "settings", gear, &[SETTINGS], press, &escape);
+  opens(
+    v,
+    "menu of the sync button",
+    centre(&s["sync_button"]),
+    &menu,
+    press,
+    &escape,
+  );
+  let right = |user: &User| {
+    user.button(true, 3);
+    user.button(false, 3);
+  };
+  opens(v, "menu of the touch switch", TOUCH, &[TOUCH_MENU], right, &escape);
+  v.user.point(centre(&s["sync_button"]));
+  for _ in 0..5 {
+    v.user.watch(&menu, press);
+    let seen = v.user.watch(&[DETAILS], |user| user.key(ENTER));
+    v.add("open: sync details, from its menu", seen.first());
+    v.user.watch(&[DETAILS], escape);
   }
+  let nav = centre(&s["nav_button"]);
+  v.user.point(nav);
+  let list = [(10, cy + 10, cx as u16 - 40, 200)];
+  v.user.watch(&list, press);
+  opens(v, "page list", nav, &list, press, &press);
 }
 
 fn pen_samples(v: &mut Visit) {
+  const SAMPLES: usize = 120;
   let s = v.state();
   if s["tree_rows"].as_u64() == Some(3) {
     // the page with the strokes
     v.user.click(page_row(&s, 1));
-    v.user.calm();
-    v.c.ok(json!({"cmd": "wait_idle"}));
-    assert_eq!(v.page(), "Written");
+    v.idle();
+    assert_eq!(v.text("page"), "Written");
   }
   let (cx, cy, ..) = canvas(&s);
   for k in 0..4 {
@@ -595,134 +733,134 @@ fn pen_samples(v: &mut Visit) {
     v.user.button(true, 1);
     v.user.point(place(1));
     v.user.calm();
-    let area = (x as i16, y as i16 - 16, 500, 32);
-    let pixel = |i: usize| {
+    let area = [(x as i16, y as i16 - 16, 500, 32)];
+    // the darkest pixel at the place of a sample or beside it
+    let ink = |pixels: &[u8], i: usize| {
       let (px, py) = place(i);
-      ((py - (y - 16.0)) as usize * 500 + (px - x) as usize) * 4
+      let (px, py) = ((px - x) as usize, (py - (y - 16.0)) as usize);
+      let around = (py - 1..=py + 1).flat_map(|y| (px - 1..=px + 1).map(move |x| (y * 500 + x) * 4));
+      around.map(|p| pixels[p]).min().unwrap()
     };
-    let before = v.user.see(area);
-    let work = v.work();
+    let before = v.user.see(&area);
+    let mut last = before.clone();
+    let work = v.user.work();
+    let mut spent = 0.0;
     let begin = Instant::now();
     let (mut sent, mut open, mut times, mut shown) = (0, Vec::new(), Vec::new(), Vec::new());
     // 120 samples a second, as from a pen
-    while sent < 120 || !open.is_empty() {
-      if sent < 120 && begin.elapsed() >= FRAME / 2 * sent as u32 {
+    while sent < SAMPLES || !open.is_empty() {
+      if sent < SAMPLES && begin.elapsed() >= FRAME / 2 * sent as u32 {
         sent += 1;
-        // ink over ink cannot be seen
-        if before[pixel((sent + 1).min(120))] > 128 {
-          open.push((sent + 1, Instant::now()));
+        let i = sent + 1;
+        // ink over ink cannot be seen, and the line ends short of the last sample
+        if sent < SAMPLES && ink(&before, i) > 200 {
+          open.push((i, Instant::now()));
         }
-        v.user.point(place(sent + 1));
+        v.user.point(place(i));
       }
       if let Some(at) = v.user.new_pixels() {
-        let now = v.user.see(area);
-        shown.push(at);
-        // a sample is there when the ink has reached its place; the last one lies at the end of the line
-        open.retain(|&(i, from)| {
-          let p = pixel(i.min(120));
-          let there = now[p..p + 3] != before[p..p + 3];
-          if there {
-            times.push(ms(from, at));
-          }
-          !there
-        });
+        let now = v.user.see(&area);
+        // a sample is there when the ink has reached its place
+        let (there, rest): (Vec<_>, Vec<_>) = open.drain(..).partition(|&(i, _)| ink(&now, i) < 128);
+        open = rest;
+        times.extend(there.iter().map(|(_, from)| ms(*from, at)));
+        // only ink changes here, also where a sample does not count
+        if now != last {
+          last = now;
+          shown.push(at);
+          spent = v.user.work() - work;
+        }
       }
       assert!(begin.elapsed() < QUICK, "{} samples are not shown", open.len());
       std::thread::sleep(Duration::from_micros(200));
     }
-    let work = (v.work() - work) / 120.0;
     v.user.button(false, 1);
+    assert!(times.len() >= 40, "only {} samples can be seen", times.len());
     // the first stroke starts a layer
     if k > 0 {
-      v.add("a sample of the pen", times, Some(work));
-      v.rows.last_mut().unwrap().frames = Some(missed(&shown));
+      v.add_stream("a sample of the pen", begin, times, spent, &shown);
     }
   }
 }
 
 fn memory(v: &mut Visit) {
-  let read = |v: &Visit, key: &str| {
+  let add = |v: &mut Visit, scenario: &str, key: &str| {
     let text = std::fs::read_to_string(format!("/proc/{}/status", v.app.child.id())).unwrap();
     let line = text.lines().find_map(|l| l.strip_prefix(key)).unwrap();
-    line.trim().trim_end_matches(" kB").parse::<f64>().unwrap() * 1024.0 / 1e6
+    let kb = line.trim().trim_end_matches(" kB").parse::<f64>().unwrap();
+    v.row(scenario, "MB").values.push(kb * 1024.0 / 1e6);
   };
-  let add = |v: &mut Visit, scenario: &str, key: &str| {
-    let value = read(v, key);
-    v.rows.push(Row {
-      group: "memory",
-      scenario: scenario.into(),
-      unit: "MB",
-      values: vec![value],
-      work: None,
-      frames: None,
-    });
-  };
-  add(v, "whole app, notebook open, at rest", "VmRSS:");
+  add(v, "whole program, notebook open, at rest", "VmRSS:");
   let s = v.state();
-  for n in 0..10.min(s["tree_rows"].as_u64().unwrap() - 1) {
-    v.user.click(page_row(&s, n));
-    v.user.calm();
-  }
+  v.user.click(page_row(&s, 0));
   for sym in [END, HOME, END, HOME] {
     v.user.key(sym);
-    v.user.calm();
+    v.idle();
   }
-  v.c.ok(json!({"cmd": "wait_idle"}));
-  add(v, "whole app, after the walk", "VmRSS:");
-  add(v, "whole app, at most", "VmHWM:");
+  let above = if small(&s) { 1 } else { 2 };
+  for n in 0..10.min(s["tree_rows"].as_u64().unwrap() - above) {
+    v.user.click(page_row(&s, n));
+    v.idle();
+  }
+  add(v, "whole program, after the walk", "VmRSS:");
+  add(v, "whole program, most since its start", "VmHWM:");
 }
 
-/// The app in `OXNOTE_APP`, the notebook in `MEASURE_NOTEBOOK` and the groups in `MEASURE_GROUPS`; adds a line of JSON per
-/// scenario to `MEASURE_OUT`. `web/test/measure.js desktop` calls it.
+/// The app in `OXNOTE_APP`, the notebook in `MEASURE_NOTEBOOK` and the groups in `MEASURE_GROUPS`; writes the rows as JSON
+/// to `MEASURE_OUT`. The group `facts` says what draws. `web/test/measure.js desktop` calls it.
 #[test]
 #[ignore = "takes times: run by web/test/measure.js"]
 fn interface_times() {
   let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}: see web/test/measure.js"));
   let (source, groups, out) = (var("MEASURE_NOTEBOOK"), var("MEASURE_GROUPS"), var("MEASURE_OUT"));
-  let dir = TempDir::new("times");
-  // the app writes to it
-  let notebook = dir.join(Path::new(&source).file_name().unwrap());
-  copy(Path::new(&source), &notebook);
-  let mut app = open(&dir, &notebook).0;
-  let c = connect(&mut app);
-  let user = User::meet();
-  user.x.set_input_focus(InputFocus::PARENT, user.window, 0u32).unwrap();
-  user.resize(WIDTH);
-  let mut v = Visit {
-    app,
-    c,
-    user,
-    group: "",
-    rows: Vec::new(),
-  };
-  v.user.calm();
-  let gear = centre(&v.state()["settings_button"]);
-  type Group = (&'static str, fn(&mut Visit));
-  let all: [Group; 6] = [
-    ("memory", memory),
-    ("page", page),
-    ("list", list),
-    ("resize", resize),
-    ("panels", panels),
-    ("pen", pen_samples),
-  ];
-  for (name, run) in all {
-    if groups.split(',').any(|g| g == name) {
-      v.group = name;
-      run(&mut v);
+  let source = Path::new(&source);
+  let mut rows = Vec::new();
+  for group in groups.split(',') {
+    let dir = TempDir::new("times");
+    if group == "start" {
+      start(&dir, source, &mut rows);
+      continue;
     }
+    // the app writes to it
+    let notebook = dir.join(source.file_name().unwrap());
+    copy(source, &notebook);
+    let (name, run): (_, fn(&mut Visit)) = match group {
+      "page" => ("page", page),
+      "list" => ("list", list),
+      "resize" => ("resize", resize),
+      "panels" => ("panels", panels),
+      "pen" => ("pen", pen_samples),
+      "memory" => ("memory", memory),
+      "facts" => ("facts", |_| {}),
+      other => panic!("no group {other}"),
+    };
+    // with the input of a pen there is a switch for touch
+    let env: &[_] = if name == "panels" {
+      &[("OXNOTE_PEN_INPUT", "1")]
+    } else {
+      &[]
+    };
+    let mut v = opened(name, &dir, &notebook, env);
+    if name == "facts" {
+      let software = v.c.ok(json!({"cmd": "stats"}))["software_adapter"].clone();
+      std::fs::write(&out, json!({"software": software.as_bool().unwrap()}).to_string()).unwrap();
+      return stop(v.app, v.c);
+    }
+    run(&mut v);
+    rows.append(&mut v.rows);
+    stop(v.app, v.c);
   }
-  let mut rows = std::mem::take(&mut v.rows);
-  stop(v.app, v.c);
-  if groups.split(',').any(|g| g == "start") {
-    rows.extend(start(&notebook, gear));
-  }
-  let mut file = std::fs::File::create(out).unwrap();
-  for r in rows {
-    let line = json!({"group": r.group, "scenario": r.scenario, "unit": r.unit, "values": r.values, "work": r.work,
-      "frames": r.frames});
-    writeln!(file, "{line}").unwrap();
-  }
+  let rows = rows.iter().map(|r| {
+    let mut row = json!({"group": r.group, "scenario": r.scenario, "unit": r.unit, "values": r.values});
+    if !r.works.is_empty() {
+      row["work"] = json!(r.works.iter().sum::<f64>() / r.works.len() as f64);
+    }
+    if let Some(frames) = r.frames {
+      row["frames"] = json!(frames);
+    }
+    row
+  });
+  std::fs::write(out, Value::Array(rows.collect()).to_string()).unwrap();
 }
 
 fn copy(from: &Path, to: &Path) {

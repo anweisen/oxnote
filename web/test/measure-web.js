@@ -1,14 +1,17 @@
-// One visit of measure.js to the web viewer: a browser of its own, one notebook, some groups of scenarios. What starts
-// and ends each time is written down in docs/research/interface-baseline.md; change both together.
+// One visit of measure.js to the web viewer, in a process of its own: `node measure-web.js <task as JSON>`. Each group of
+// scenarios gets a new browser and a new copy of the notebook, so that it finds the same whether it runs alone or not.
+// What starts and ends each time is written down in docs/research/interface-baseline.md; change both together.
 //
-// A time ends when Chromium presents the frame that shows the result, read from its own frame trace. An agent in the
-// page only says in which frame that was: it looks after each frame whether what is waited for is there. It asks for
-// every frame, as a page in use has them anyway. Nothing of the app is changed.
+// A time ends when Chromium presents the picture that shows the result, read from its own trace (measure-trace.js). An
+// agent in the page only says in which frame that was: it looks in each frame whether what is waited for is there. It asks
+// for every frame, as a page in use has them anyway. Nothing of the app is changed.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const zlib = require("node:zlib");
+
+const { CATEGORIES, FRAME_MS, missedFrames, readTrace } = require("./measure-trace.js");
 
 const TYPES = {
   ".css": "text/css",
@@ -20,9 +23,14 @@ const TYPES = {
   ".ttf": "font/ttf",
   ".wasm": "application/wasm",
 };
-const FRAME_MS = 1000 / 60;
-const CATEGORIES = ["blink.user_timing", "disabled-by-default-devtools.timeline.frame"];
 const WINDOW = { width: 1280, height: 800 };
+const BROWSER = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=en-US"];
+// the layout changes today between 1160 and 1120, 1000 and 960, 680 and 640
+const WIDTHS = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
+const CHANGES = [[1160, 1120], [1000, 960], [680, 640]];
+
+// how often the wheel turns while scrolling the list, and how far each goes
+const [TURNS, TURN] = [60, 40];
 
 const files = (dir) =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
@@ -54,26 +62,28 @@ async function serve(dir, notebooks) {
 
 // runs in the page before its own scripts
 function agent() {
-  const m = (window.__m = { frame: 0, waits: [], draws: [], streams: [], heap: 0 });
+  const m = (window.__m = { frame: 0, waits: [], draws: [], pen: null, wheel: null });
   let at = 0;
   const loop = () => {
-    performance.mark("frame");
-    at = performance.now();
+    at = performance.mark("frame").startTime;
     if (probe) probe.style.width = `${m.frame % 2}px`;
     requestAnimationFrame(loop);
   };
+  const shows = (samples) => samples.splice(0).map((from) => ({ from, at }));
   // Looks when the page is laid out and about to be painted: what is there now is in this frame, and nothing else is.
   // An observer runs then, if the size of something changed.
   const look = () => {
     m.frame++;
-    m.heap = Math.max(m.heap, performance.memory?.usedJSHeapSize ?? 0);
     m.waits = m.waits.filter((w) => {
       if (w.from === null || !w.there()) return true;
       w.done({ from: w.from, at });
       return false;
     });
-    for (const s of m.streams) {
-      if (s.open.length && s.there()) s.done.push(...s.open.splice(0).map((from) => ({ from, at })));
+    if (m.pen) m.pen.done.push(...shows(m.pen.drawn));
+    if (m.wheel?.open.length && m.listFull()) {
+      const { scrollTop } = document.getElementById("tree");
+      const { open, sign, done } = m.wheel;
+      while (open.length && sign * (scrollTop - open[0].to) > -1) done.push({ from: open.shift().from, at });
     }
   };
   let probe = null;
@@ -89,23 +99,31 @@ function agent() {
   const root = () => (document.documentElement ? m.last() : setTimeout(root));
   root();
   requestAnimationFrame(loop);
+  const begin = (type, from) => m.waits.forEach((w) => w.type === type && (w.from ??= from));
   for (const type of ["pointerdown", "pointermove", "pointerup", "keydown", "wheel"]) {
     window.addEventListener(type, (e) => {
       if (!e.isTrusted) return;
-      for (const w of m.waits) if (w.type === type) w.from ??= e.timeStamp;
-      const samples = type === "pointermove" ? e.getCoalescedEvents() : [e];
-      for (const s of m.streams) if (s.type === type) s.open.push(...samples.map((one) => one.timeStamp));
+      begin(type, e.timeStamp);
+      if (type === "pointermove") m.pen?.open.push(...e.getCoalescedEvents().map((one) => one.timeStamp));
+      if (type === "wheel" && m.wheel) {
+        m.wheel.to += e.deltaY;
+        m.wheel.open.push({ from: e.timeStamp, to: m.wheel.to });
+      }
     }, { capture: true, passive: true });
   }
-  // `type`: the first event of this kind starts the time, "now": this call does
-  m.expect = (type, there) => {
-    m.result = new Promise((done) => m.waits.push({ type, there, done, from: type === "now" ? performance.now() : null }));
+  window.addEventListener("resize", () => {
+    m.sizeAt = performance.now();
+    begin("resize", m.sizeAt);
+  }, true);
+  // the first event of `type` starts the time; one result for each condition
+  m.expect = (type, theres) => {
+    m.result = Promise.all(theres.map((there) => new Promise((done) => m.waits.push({ type, there, done, from: null }))));
   };
-  m.stream = (type, there) => m.streams.push({ type, there, open: [], done: [] });
-  m.streamed = () => m.streams.splice(0).flatMap((s) => {
-    if (s.open.length) throw new Error(`${s.open.length} of ${s.type} are not shown`);
-    return s.done;
-  });
+  m.startPen = () => (m.pen = { open: [], given: [], drawn: [], done: [] });
+  m.startWheel = (sign) => {
+    const { scrollTop } = document.getElementById("tree");
+    m.wheel = { sign, to: scrollTop, open: [], done: [] };
+  };
   m.shown = (el) => !!el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   m.title = () => document.getElementById("identity").textContent;
   // the viewer drew after `since`, with this page (or any)
@@ -117,107 +135,80 @@ function agent() {
     const r = document.getElementById("tree").getBoundingClientRect();
     return [r.top + 4, r.bottom - 4].every((y) => document.elementFromPoint(r.left + 60, y)?.closest(".entry, #here"));
   };
-  // every size follows from the same width, and the canvas has a picture of it
+  // where everything around the page is, and whether the canvas has a picture of its new size
+  m.arrangement = () => [...document.querySelectorAll("header, nav, aside, button, label, #dock, #stage, dialog[open] .window")]
+    .filter((el) => !el.closest("#tree, #menu") && el.checkVisibility()).map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return [el.id, ...[x, y, width, height].map(Math.round)].join(" ");
+    }).join("\n");
   m.sized = (width) => {
     const stage = document.getElementById("stage").getBoundingClientRect();
     const canvas = document.getElementById("canvas");
     return innerWidth === width && Math.abs(stage.right - width) < 1 && m.drew(m.sizeAt ?? 0) &&
       Math.abs(canvas.width - stage.width * devicePixelRatio) < 2;
   };
-  window.addEventListener("resize", () => (m.sizeAt = performance.now()), true);
   m.watch = async () => {
     m.last();
     const { Viewer } = await import("./pkg/oxnote_web.js");
-    const real = Viewer.prototype.frame;
-    Viewer.prototype.frame = function (...a) {
-      const out = real.apply(this, a);
+    const wrap = (name, after) => {
+      const real = Viewer.prototype[name];
+      Viewer.prototype[name] = function (...a) {
+        const out = real.apply(this, a);
+        after();
+        return out;
+      };
+    };
+    // a sample is in a picture that the viewer drew after it was given the sample
+    wrap("pointer_moves", () => m.pen?.given.push(...m.pen.open.splice(0)));
+    wrap("frame", () => {
+      m.pen?.drawn.push(...m.pen.given.splice(0));
       m.draws.push({ at: performance.now(), title: m.title() });
       if (m.draws.length > 400) m.draws.splice(0, 200);
-      return out;
-    };
-  };
-}
-
-// when the frame that ran at a time of the page was presented, and when any was
-function presentations(trace) {
-  const events = JSON.parse(trace).traceEvents.sort((a, b) => a.ts - b.ts);
-  const marks = events.filter((e) => e.name === "frame" && e.cat.includes("user_timing"));
-  const pid = marks[0].pid;
-  const open = new Map();
-  const frames = [];
-  const shown = [];
-  for (const e of events) {
-    if (e.pid !== pid || !e.cat.includes("timeline.frame")) continue;
-    const id = e.id2?.local;
-    if (e.name === "PipelineReporter" && e.ph === "b") {
-      open.set(id, { state: e.args.frame_reporter?.state });
-    } else if (open.has(id)) {
-      const f = open.get(id);
-      if (e.name === "SendBeginMainFrameToCommit") f[e.ph] = e.ts;
-      if (e.name === "SubmitCompositorFrameToPresentationCompositorFrame" && e.ph === "e") f.shown = e.ts;
-      if (e.name === "PipelineReporter" && e.ph === "e") {
-        open.delete(id);
-        if (f.shown) shown.push(f.shown);
-        if (f.b && f.e) frames.push(f);
-      }
-    }
-  }
-  frames.sort((a, b) => a.b - b.b);
-  shown.sort((a, b) => a - b);
-  // a page has a clock of its own; a trace over more than one load gives one per load
-  const loads = new Map();
-  for (const { ts, args } of marks) loads.set(args.data.navigationId, ts - args.data.startTime * 1000);
-  return {
-    loads: [...loads.values()],
-    // when the picture of what was done at `at` was on screen, both in ms of the page
-    of(at, load = this.loads.at(-1)) {
-      const ts = load + at * 1000;
-      const i = frames.findIndex((one) => one.e >= ts);
-      // nothing new to show: it is there already
-      if (frames[i]?.state === "STATE_NO_UPDATE_DESIRED") return at;
-      const f = frames.slice(i).find((one) => one.shown);
-      assert.ok(i >= 0 && f, "the frame is in the trace");
-      return (f.shown - load) / 1000;
-    },
-    // pictures a display of 60 Hz did not get between two times, and how many it had room for
-    missed(from, to, load = this.loads.at(-1)) {
-      const at = [...new Set(shown)].map((ts) => (ts - load) / 1000).filter((t) => t >= from && t <= to);
-      let missed = 0;
-      for (let i = 1; i < at.length; i++) missed += Math.max(0, Math.round((at[i] - at[i - 1]) / FRAME_MS) - 1);
-      return [missed, missed + at.length];
-    },
+    });
   };
 }
 
 class Session {
-  constructor(browser, context, page, cdp, server) {
-    Object.assign(this, { browser, context, page, cdp, server, out: [], phase: 0 });
+  constructor(browser, page, cdp, url, slow) {
+    Object.assign(this, { browser, page, cdp, url, out: [], phase: 0, patience: 20000 * slow });
   }
 
   // what `run` collects is timed with the trace of its frames
-  async traced(run) {
+  async traced(run, needs = []) {
     const collected = [];
     await this.browser.startTracing(this.page, { categories: CATEGORIES });
-    let trace;
-    try {
-      await run(collected);
-      await this.quiet();
-      // a frame is in the trace only when it has been presented, which takes several more on a busy machine
-      await this.frames(20);
-    } finally {
-      trace = await this.browser.stopTracing();
-    }
-    const shown = presentations(trace);
-    for (const { name, times, load, missed, work } of collected) {
-      const values = times.map(({ from, at }) => shown.of(at, shown.loads[load] ?? undefined) - from);
-      const first = Math.min(...times.map((t) => t.from));
-      const last = Math.max(...times.map((t) => t.at));
-      this.add(name, "ms", values, missed && { frames: shown.missed(first, last) }, work && { work });
+    await run(collected);
+    await this.quiet();
+    // a frame is in the trace only when it has been presented, which takes several more on a busy machine
+    await this.frames(20);
+    const trace = readTrace(JSON.parse(await this.browser.stopTracing()).traceEvents);
+    for (const category of needs) assert.ok(trace.has(category), `the trace has ${category}`);
+    for (const { name, times, stream } of collected) {
+      const shown = times.map(({ from, at }) => {
+        const picture = trace.picture(at);
+        assert.ok(picture > from, `${name}: the picture comes after the input`);
+        return picture;
+      });
+      const values = shown.map((picture, i) => picture - times[i].from);
+      if (stream) {
+        const [first, last] = [Math.min(...times.map((t) => t.from)), Math.max(...times.map((t) => t.at))];
+        const frames = missedFrames(first, shown);
+        this.add(name, "ms", values, { frames, work: trace.work(first, trace.commit(last)) / times.length });
+      } else {
+        const works = times.map(({ from, at }) => trace.work(from, trace.commit(at)));
+        this.add(name, "ms", values, { work: works.reduce((a, b) => a + b, 0) / works.length });
+      }
     }
   }
 
-  add(scenario, unit, values, ...more) {
-    this.out.push(Object.assign({ scenario, unit, values }, ...more.filter(Boolean)));
+  // values of the same scenario are put together
+  add(scenario, unit, values, more = {}) {
+    const known = this.out.find((r) => r.scenario === scenario);
+    if (!known) return this.out.push({ scenario, unit, values, ...more, times: 1 });
+    known.values.push(...values);
+    if (more.frames) known.frames = known.frames.map((n, i) => n + more.frames[i]);
+    if (more.work !== undefined) known.work = (known.work * known.times + more.work) / (known.times + 1);
+    known.times++;
   }
 
   // nothing is drawn or loaded any more; then up to one frame on, so that input meets the frames at any moment
@@ -233,30 +224,37 @@ class Session {
     await this.page.waitForFunction((end) => window.__m.frame >= end, end, { polling: 5 });
   }
 
-  async busy() {
-    const { metrics } = await this.cdp.send("Performance.getMetrics");
-    return metrics.find((m) => m.name === "TaskDuration").value * 1000;
+  // in the page, but not longer than the page may take for anything
+  soon(what) {
+    let timer;
+    const late = new Promise((_, no) => (timer = setTimeout(() => no(new Error("the page does not answer")), this.patience)));
+    return Promise.race([what, late]).finally(() => clearTimeout(timer));
   }
 
-  // from the first event of `type` that `act` causes to the frame in which `there(arg)` holds
-  async once(type, there, arg, act) {
+  // from the first event of `type` that `act` causes to the frames in which each `there(arg)` holds
+  async all(type, theres, arg, act) {
     await this.quiet();
-    const busy = await this.busy();
-    await this.page.evaluate(`window.__m.expect(${JSON.stringify(type)}, () => (${there})(${JSON.stringify(arg)}))`);
-    await act?.();
-    const time = await this.page.evaluate(() => Promise.race([
-      window.__m.result,
-      new Promise((_, no) => setTimeout(() => no(new Error("does not show")), 60000)),
-    ])).catch((e) => {
-      throw new Error(`${there} ${JSON.stringify(arg)}: ${e.message}`);
+    const list = theres.map((there) => `() => (${there})(${JSON.stringify(arg)})`).join(", ");
+    await this.page.evaluate(`window.__m.expect(${JSON.stringify(type)}, [${list}])`);
+    await act();
+    return this.soon(this.page.evaluate(() => window.__m.result)).catch((e) => {
+      throw new Error(`${theres.join(", ")} ${JSON.stringify(arg)}: ${e.message}`);
     });
-    return { ...time, work: (await this.busy()) - busy };
+  }
+
+  async once(type, there, arg, act) {
+    return (await this.all(type, [there], arg, act))[0];
   }
 
   size(width) {
     return this.cdp.send("Emulation.setDeviceMetricsOverride", {
       width, height: WINDOW.height, deviceScaleFactor: 1, mobile: false,
     });
+  }
+
+  async load() {
+    await this.page.goto(`${this.url}/web/index.html?webgl`);
+    await this.page.waitForFunction(() => window.oxnote?.viewer() || /ready/.test(document.getElementById("status").textContent));
   }
 
   async open(notebook) {
@@ -272,393 +270,461 @@ class Session {
       const row = document.querySelector("#tree .page.selected, #tree [aria-current]");
       return !!row && window.__m.drew(0, window.__m.title()) && window.__m.title() !== "oxnote";
     };
-    return this.once("pointerup", there, null, () => page.click("label:has(#pick-folder)"));
+    const time = await this.once("pointerup", there, null, () => page.click("label:has(#pick-folder)"));
+    assert.equal(await page.evaluate(() => window.oxnote.presenter.far()), false, "the page draws its own canvas");
+    return time;
   }
 
   // from the press of the pen to its first point on the page; the stroke is ended
   async point(x, y) {
     const { page } = this;
     await page.mouse.move(x, y);
-    await this.quiet();
-    await page.evaluate(() => (window.__m.pressed = Infinity) && window.addEventListener("pointermove", () =>
-      (window.__m.pressed = performance.now()), { capture: true, once: true }));
-    const time = await this.once("pointerdown", () => window.__m.drew(window.__m.pressed), null, async () => {
-      // `quiet` in `once` came between: the listener above must not have run
+    const before = await page.evaluate(() => window.oxnote.viewer().op_count());
+    // a stroke is drawn from the first move on
+    const there = () => {
+      const { pen } = window.__m;
+      return !!pen && pen.done.length > 0;
+    };
+    const time = await this.once("pointerdown", there, null, async () => {
+      await page.evaluate(() => window.__m.startPen());
       await page.mouse.down();
       await page.mouse.move(x + 6, y + 3);
     });
-    const before = await page.evaluate(() => window.oxnote.viewer().op_count());
+    await page.evaluate(() => (window.__m.pen = null));
     await page.mouse.up();
-    assert.equal(await page.evaluate(() => window.oxnote.viewer().op_count()) > before, true, "a stroke is written");
+    await page.waitForFunction((before) => window.oxnote.viewer().op_count() > before, before);
     return time;
+  }
+
+  selected() {
+    return this.page.locator("#tree .page.selected, #tree [aria-current]").first();
   }
 }
 
-async function begin(playwright, server, { slow }) {
-  const browser = await playwright.chromium.launch({
-    channel: "chromium",
-    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=en-US", "--enable-precise-memory-info"],
-  });
+async function begin(playwright, url, slow, ...args) {
+  const browser = await playwright.chromium.launch({ channel: "chromium", args: [...BROWSER, ...args] });
   const context = await browser.newContext({ viewport: WINDOW });
   await context.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
   await context.addInitScript(agent);
   const page = await context.newPage();
-  page.setDefaultTimeout(process.env.QUICK ? 5000 : 60000);
   const cdp = await context.newCDPSession(page);
-  await cdp.send("Performance.enable");
   if (slow > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: slow });
-  return new Session(browser, context, page, cdp, server);
+  const s = new Session(browser, page, cdp, url, slow);
+  page.setDefaultTimeout(s.patience);
+  return s;
 }
 
-const mean = (times) => times.reduce((sum, t) => sum + t.work, 0) / times.length;
-
 const groups = {
-  // Every start has a browser of its own; its second one finds the files and the compiled code of the first.
-  async start(s, notebook) {
-    // seen from the start of the load, the zero of the page's own clock
-    await s.page.addInitScript(() => {
-      const m = window.__m;
-      m.firsts = [];
-      const wait = (there) => new Promise((done) => m.waits.push({ there, done, from: 0 }));
-      m.firsts.push(wait(() => m.shown(document.getElementById("settings-button"))));
-      m.firsts.push(wait(() => {
-        const open = document.getElementById("settings")?.open;
-        if (!open) document.getElementById("settings-button")?.click();
-        return open;
-      }));
-    });
-    for (const kind of ["cold", "warm"]) {
+  // Cold: the first start of a new browser. Warm: the second one, it finds the files and the compiled code of the first.
+  async start({ begin, list }) {
+    const start = async (s, kind) => {
+      const { page } = s;
       await s.traced(async (out) => {
-        const { page } = s;
-        await page.goto(`${s.server.url}/web/index.html?webgl`);
-        const [picture, control] = await page.evaluate(() => Promise.all(window.__m.firsts));
         const add = (name, time) => out.push({ name: `${name}, ${kind}`, times: [time] });
+        await page.goto(`${s.url}/web/index.html?webgl`);
+        const [picture, control] = await s.soon(page.evaluate(() => Promise.all(window.__m.firsts)));
         add("start: first picture", picture);
         add("start: first control that answers", control);
         await page.keyboard.press("Escape");
-        add("open the notebook: its page is there", await s.open(notebook));
+        await page.waitForFunction(() => window.oxnote?.viewer());
+        add("open the notebook: its page is there", await s.open(list));
         const { x, y } = await page.locator("#stage").boundingBox();
         add("first point of the first stroke", await s.point(x + 300, y + 300));
         add("first point of the next stroke", await s.point(x + 300, y + 340));
       });
-    }
+    };
+    // seen from the start of the load, the zero of the page's own clock
+    const firsts = () => {
+      const m = window.__m;
+      const wait = (there) => new Promise((done) => m.waits.push({ there, done, from: 0 }));
+      m.firsts = [wait(() => m.shown(document.getElementById("settings-button"))), wait(() => {
+        const settings = document.getElementById("settings");
+        // pressed in each frame until it answers; seen when it is no longer transparent
+        if (settings && !settings.open) document.getElementById("settings-button")?.click();
+        return !!settings?.open && m.shown(settings);
+      })];
+    };
+    const cold = await begin();
+    await cold.page.addInitScript(firsts);
+    await start(cold, "cold");
+    await cold.browser.close();
+    const warm = await begin();
+    await warm.load();
+    await warm.open(list);
+    await warm.quiet();
+    await warm.page.addInitScript(firsts);
+    await start(warm, "warm");
+    return [cold, warm];
   },
 
-  async page(s, _, { ink }) {
+  async page({ open, ink }) {
+    const s = await open();
     const { page } = s;
     const selected = await page.evaluate(() => window.__m.title());
     const titles = await page.$$eval("#tree .page", (els) => els.map((el) => el.textContent));
     const at = titles.indexOf(selected);
-    assert.ok(at >= 0, "the open page is in the list");
-    const near = titles.slice(at, at + 8);
-    assert.ok(near.length > 1, "more than one page");
+    assert.equal(at, 0, "the first page is open");
+    // there and back, so each page is met for the first time and again
+    const way = ink ? [1, 0, 1, 0, 1, 0] : [1, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1, 0];
+    const met = new Set([0]);
     await s.traced(async (out) => {
-      const [picture, whole] = [new Map(), new Map()];
-      for (let i = 1; i <= (ink ? 6 : 10); i++) {
-        const title = near[i % near.length];
-        const row = page.locator("#tree .page").nth(at + (i % near.length));
-        const first = await s.once("pointerup", (title) => window.__m.title() === title && window.__m.drew(0, title),
-          title, () => row.click());
-        const all = await s.once("now", () => window.oxnote.quiet(), null);
-        const name = !ink ? "change of page" : title === "Written" ? "to the page with 20,000 strokes" : "to an empty page";
-        picture.set(name, [...(picture.get(name) ?? []), first]);
-        if (title === "Written") whole.set(name, [...(whole.get(name) ?? []), { ...all, from: first.from }]);
+      for (const n of way) {
+        const row = page.locator("#tree .page").nth(n);
+        const [first, whole] = await s.all("pointerup", [
+          (title) => window.__m.title() === title && window.__m.drew(0, title),
+          (title) => window.__m.title() === title && window.__m.drew(0, title) && window.oxnote.quiet(),
+        ], titles[n], () => row.click());
+        const name = !ink ? "change of page" : n ? "to the page with 20,000 strokes" : "to the empty page";
+        const when = met.has(n) ? "again" : "for the first time";
+        met.add(n);
+        out.push({ name: `${name}, ${when}: first picture`, times: [first] });
+        if (ink && n) out.push({ name: `${name}, ${when}: nothing left to do`, times: [whole] });
       }
-      for (const [name, times] of picture) out.push({ name: `${name}: first picture`, times, work: mean(times) });
-      for (const [name, times] of whole) out.push({ name: `${name}: nothing left to do`, times });
     });
+    return [s];
   },
 
-  async type(s, _, { one }) {
+  async type({ open, one }) {
+    const s = await open();
     const { page } = s;
     await s.traced(async (out) => {
-      const times = [];
       for (const word of one ? ["pag", "pag", "pag", "pag"] : ["abc", "nor", "tie", "que"]) {
         await page.click("#filter");
         for (let i = 1; i <= word.length; i++) {
-          times.push(await s.once("keydown", (typed) => {
+          out.push({ name: "a letter in the search", times: [await s.once("keydown", (typed) => {
             const hit = document.querySelector("#tree mark");
             return document.getElementById("filter").value === typed && hit?.textContent.toLowerCase() === typed;
-          }, word.slice(0, i), () => page.keyboard.press(word[i - 1])));
+          }, word.slice(0, i), () => page.keyboard.press(word[i - 1]))] });
         }
         await page.keyboard.press("Escape");
         await s.quiet();
       }
-      out.push({ name: "a letter in the search", times, work: mean(times) });
-
-      const [fields, letters, names] = [[], [], []];
       for (let i = 0; i < 3; i++) {
-        await page.locator("#tree .page.selected, #tree [aria-current]").first().focus();
-        fields.push(await s.once("keydown", () => window.__m.shown(document.querySelector("#tree input")), null,
-          () => page.keyboard.press("F2")));
+        await s.selected().focus();
+        out.push({ name: "F2 opens the field for a name", times: [await s.once("keydown",
+          () => window.__m.shown(document.querySelector("#tree input")), null, () => page.keyboard.press("F2"))] });
         const name = `x${i}yz`;
         for (let k = 1; k <= name.length; k++) {
-          letters.push(await s.once("keydown", (typed) => document.querySelector("#tree input")?.value === typed,
-            name.slice(0, k), () => page.keyboard.press(name[k - 1])));
+          out.push({ name: "a letter in a name", times: [await s.once("keydown",
+            (typed) => document.querySelector("#tree input")?.value === typed, name.slice(0, k),
+            () => page.keyboard.press(name[k - 1]))] });
         }
-        names.push(await s.once("keydown", (name) => window.__m.title() === name && !document.querySelector("#tree input") &&
-          document.querySelector("#tree .page.selected, #tree [aria-current]")?.textContent === name, name,
-        () => page.keyboard.press("Enter")));
+        out.push({ name: "Enter: the new name is in the list and above", times: [await s.once("keydown", (name) => {
+          const row = document.querySelector("#tree .page.selected, #tree [aria-current]");
+          return window.__m.title() === name && !document.querySelector("#tree input") && row?.textContent === name;
+        }, name, () => page.keyboard.press("Enter"))] });
       }
-      out.push({ name: "F2 opens the field for a name", times: fields, work: mean(fields) });
-      out.push({ name: "a letter in a name", times: letters, work: mean(letters) });
-      out.push({ name: "Enter: the new name is in the list and above", times: names, work: mean(names) });
     });
+    return [s];
   },
 
-  async list(s) {
+  async list({ open }) {
+    const s = await open();
     const { page, cdp } = s;
+    // the wheel goes to the end of the list at most
+    const room = await page.evaluate(() => document.getElementById("tree").scrollHeight - document.getElementById("tree").clientHeight);
+    const turns = Math.min(TURNS, Math.floor(room / TURN));
+    assert.ok(turns >= 10, "the list is long enough");
+    await page.evaluate(() => (document.getElementById("tree").scrollTop = 0));
     const box = await page.locator("#tree").boundingBox();
     const [x, y] = [box.x + 100, box.y + 300];
     await page.mouse.move(x, y);
     await s.traced(async (out) => {
-      const all = [];
-      const busy = await s.busy();
-      await page.evaluate(() => {
-        const tree = document.getElementById("tree");
-        let top = tree.scrollTop;
-        let still = 0;
-        // the browser may have moved the list before the page hears of the wheel
-        window.__m.stream("wheel", () => {
-          still = tree.scrollTop === top ? still + 1 : 0;
-          top = tree.scrollTop;
-          return (!still || still > 1) && window.__m.listFull();
-        });
-      });
-      // a turn of the wheel in each frame, back not as far as down: at the top nothing would move
-      for (let i = 0; i < 50; i++) {
-        const sent = Date.now();
-        const deltaY = i < 30 ? 78 : -78;
-        all.push(cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }));
-        await new Promise((go) => setTimeout(go, FRAME_MS - (Date.now() - sent)));
+      for (const sign of [1, -1]) {
+        await s.quiet();
+        await page.evaluate((sign) => window.__m.startWheel(sign), sign);
+        await stream(turns, () => cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: TURN * sign }));
+        await page.waitForFunction(() => window.__m.wheel.done.length && !window.__m.wheel.open.length);
+        const times = await page.evaluate(() => window.__m.wheel.done);
+        assert.ok(times.length >= turns / 2, `${times.length} turns of the wheel came`);
+        out.push({ name: "scrolling the list", times, stream: true });
       }
-      await Promise.all(all);
-      await s.quiet();
-      const times = await page.evaluate(() => window.__m.streamed());
-      out.push({ name: "scrolling the list", times, missed: true, work: ((await s.busy()) - busy) / 50 });
-
-      const jumps = [];
-      await page.locator("#tree .page.selected, #tree [aria-current]").first().focus();
-      for (let i = 0; i < 6; i++) {
-        jumps.push(await s.once("keydown", (end) => {
-          const tree = document.getElementById("tree");
-          const at = end ? tree.scrollHeight - tree.clientHeight : 0;
-          return Math.abs(tree.scrollTop - at) < 40 && window.__m.listFull();
-        }, i % 2 === 0, () => page.keyboard.press(i % 2 ? "Home" : "End")));
-      }
-      out.push({ name: "jump to the end or the start of the list", times: jumps, work: mean(jumps) });
+      await page.evaluate(() => (window.__m.wheel = null));
+      await s.selected().focus();
+      for (let i = 0; i < 6; i++) out.push({ name: "jump to the end or the start of the list", times: [await jump(s, i % 2 === 0)] });
     });
+    return [s];
   },
 
-  async resize(s) {
+  async resize({ open }) {
+    const s = await open();
     const { page } = s;
-    const sweep = async (from, to) => {
-      const times = [];
-      const step = Math.sign(to - from) * 20;
-      for (let width = from + step; Math.sign(to - width) !== -Math.sign(step); width += step) {
-        times.push(await s.once("now", (width) => window.__m.sized(width), width, () => s.size(width)));
+    const settled = new Map();
+    const pairs = WIDTHS.slice(1).map((to, i) => [WIDTHS[i], to]);
+    const ways = [["narrower", pairs], ["wider", pairs.map(([a, b]) => [b, a]).toReversed()]];
+    const key = (from, to, kind) => `${from} ${to} ${kind}`;
+    // how it looks in the end, walked through once before anything is timed
+    const rehearse = async (kind) => {
+      for (const [from, to] of ways.flatMap(([, way]) => way)) {
+        await s.size(to);
+        await page.waitForFunction((to) => window.__m.sized(to), to);
+        let last;
+        for (let same = 0; same < 4;) {
+          await s.frames(2);
+          const now = await page.evaluate(() => window.__m.arrangement());
+          same = now === last ? same + 1 : 0;
+          last = now;
+        }
+        settled.set(key(from, to, kind), last);
       }
-      return times;
     };
-    const both = async (out, name) => {
-      const narrower = await sweep(WINDOW.width, 600);
-      const wider = await sweep(600, WINDOW.width);
-      out.push({ name: `narrower${name}`, times: narrower, work: mean(narrower) });
-      out.push({ name: `wider${name}`, times: wider, work: mean(wider) });
-    };
-    await s.traced((out) => both(out, ""));
-    await page.click("#settings-button");
-    await s.traced((out) => both(out, ", settings open"));
-    assert.ok(await page.evaluate(() => document.getElementById("settings").open), "the settings stay open");
-    await page.keyboard.press("Escape");
+    const there = ([to, wanted]) => window.__m.sized(to) && !document.getElementById("menu") && window.__m.arrangement() === wanted;
+    const step = (from, to, kind) => s.once("resize", there, [to, settled.get(key(from, to, kind))], () => s.size(to));
+    const changes = (from, to) => CHANGES.some(([a, b]) => (a === from && b === to) || (a === to && b === from));
+    const sweep = (kind, more) => s.traced(async (out) => {
+      for (const [name, way] of [...ways, ...ways]) {
+        for (const [from, to] of way) {
+          const which = changes(from, to) ? `${from} to ${to}` : "steps without a change";
+          out.push({ name: `${name}${more}: ${which}`, times: [await step(from, to, kind)] });
+        }
+      }
+    });
+    await rehearse("");
+    await sweep("", "");
     // a menu closes with the first step
     await s.traced(async (out) => {
-      const times = [];
-      for (const [from, to] of [[980, 940], [940, 980], [690, 650], [650, 690], [1140, 1100], [1100, 1140]]) {
+      for (const [from, to] of CHANGES.flatMap(([a, b]) => [[a, b], [b, a]])) {
         await s.size(from);
+        await page.waitForFunction((from) => window.__m.sized(from), from);
         await s.quiet();
         await page.click("#touch", { button: "right" });
         await page.waitForSelector("#menu");
-        times.push(await s.once("now", (to) => window.__m.sized(to) && !document.getElementById("menu"), to, () => s.size(to)));
+        const time = await step(from, to, "");
+        out.push({ name: `menu open: ${from} to ${to}`, times: [time] });
       }
-      out.push({ name: "over a change of the layout, menu open", times, work: mean(times) });
     });
     await s.size(WINDOW.width);
+    await page.click("#settings-button");
+    await rehearse("settings");
+    await sweep("settings", ", settings open");
+    assert.ok(await page.evaluate(() => document.getElementById("settings").open), "the settings stay open");
+    return [s];
   },
 
-  async panels(s) {
+  async panels({ open }) {
+    const s = await open();
     const { page } = s;
-    const panels = [
-      ["settings", "#settings-button", "#settings .window"],
-      ["menu of the sync button", "#sync-button", "#menu"],
-      ["menu of the touch switch (right click)", "#touch", "#menu"],
-      ["page list", "#navigation", "#pane"],
-    ];
+    const shown = (panel) => window.__m.shown(document.querySelector(panel));
+    const hidden = (panel) => page.waitForSelector(panel, { state: "hidden" });
     await s.traced(async (out) => {
-      for (const [name, button, panel] of panels) {
-        const times = [];
+      const opens = async (name, type, panel, act, close) => {
         for (let i = 0; i < 5; i++) {
-          if (panel === "#pane") {
-            await page.click(button);
-            await page.waitForSelector(panel, { state: "hidden" });
-          }
-          const right = button === "#touch";
-          times.push(await s.once(right ? "pointerdown" : "pointerup",
-            (panel) => window.__m.shown(document.querySelector(panel)), panel,
-            () => page.click(button, { button: right ? "right" : "left" })));
-          if (panel === "#pane") continue;
-          await page.keyboard.press("Escape");
-          await page.waitForSelector(panel, { state: "hidden" });
+          await hidden(panel);
+          out.push({ name: `open: ${name}`, times: [await s.once(type, shown, panel, () => act())] });
+          await close();
+          await hidden(panel);
         }
-        out.push({ name: `open: ${name}`, times, work: mean(times) });
+      };
+      const escape = () => page.keyboard.press("Escape");
+      await opens("settings", "pointerup", "#settings .window", () => page.click("#settings-button"), escape);
+      await opens("menu of the sync button", "pointerup", "#menu", () => page.click("#sync-button"), escape);
+      await opens("menu of the touch switch", "pointerdown", "#menu", () => page.click("#touch", { button: "right" }), escape);
+      for (let i = 0; i < 5; i++) {
+        await page.click("#sync-button");
+        const last = page.locator("#menu [role^=menuitem]").last();
+        await last.waitFor();
+        out.push({ name: "open: sync details, from its menu", times: [await s.once("pointerup", shown, "#sync", () => last.click())] });
+        await page.click("#close-sync");
+        await hidden("#sync");
       }
+      const list = () => page.click("#navigation");
+      await list();
+      await opens("page list", "pointerup", "#pane", list, list);
     });
+    return [s];
   },
 
-  async pen(s, _, { ink }) {
+  async pen({ open, ink }) {
+    const s = await open();
     const { page, cdp } = s;
-    if (ink) await s.once("pointerup", () => window.__m.title() === "Written" && window.oxnote.quiet(), null,
-      () => page.locator("#tree .page", { hasText: "Written" }).click());
+    if (ink) await page.locator("#tree .page").nth(1).click();
+    await s.quiet();
+    assert.equal(await page.evaluate(() => window.__m.title() === "Written"), ink, "the page that is meant");
     const box = await page.locator("#stage").boundingBox();
-    await page.evaluate(() => window.oxnote.setTool("pen"));
-    const strokes = async (n, collect) => {
-      for (let k = 0; k < n; k++) {
-        const [x, y] = [box.x + 200, box.y + 150 + 60 * k];
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        await page.mouse.move(x + 4, y);
-        await s.quiet();
-        const busy = await s.busy();
-        await page.evaluate(() => {
-          let last = 0;
-          window.__m.stream("pointermove", () => {
-            const at = window.__m.draws.at(-1).at;
-            if (at === last) return false;
-            last = at;
-            return true;
-          });
-        });
-        // 120 samples a second, as from a pen
-        const all = [];
-        const start = performance.now();
-        for (let i = 1; i <= 120; i++) {
-          all.push(cdp.send("Input.dispatchMouseEvent", {
-            type: "mouseMoved", x: x + 4 + 4 * i, y: y + 12 * Math.sin(i / 5), button: "left", buttons: 1,
-          }));
-          await new Promise((go) => setTimeout(go, start + (i * 1000) / 120 - performance.now()));
-        }
-        await Promise.all(all);
-        const times = await page.evaluate(async () => {
-          while (window.__m.streams[0].open.length) await new Promise(requestAnimationFrame);
-          return window.__m.streamed();
-        });
-        collect({ times, work: ((await s.busy()) - busy) / 120 });
-        const before = await page.evaluate(() => window.oxnote.viewer().op_count());
-        await page.mouse.up();
-        assert.ok(await page.evaluate(() => window.oxnote.viewer().op_count()) > before, "a stroke is written");
-      }
+    const stroke = async (k, out) => {
+      const [x, y] = [box.x + 200, box.y + 150 + 60 * k];
+      const before = await page.evaluate(() => window.oxnote.viewer().op_count());
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 4, y);
+      await s.quiet();
+      await page.evaluate(() => window.__m.startPen());
+      let i = 0;
+      await stream(120, () => cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: x + 4 + 4 * ++i, y: y + 12 * Math.sin(i / 5), button: "left", buttons: 1,
+      }));
+      await page.waitForFunction(() => {
+        const { open, given, drawn, done } = window.__m.pen;
+        return done.length && !(open.length + given.length + drawn.length);
+      });
+      const times = await page.evaluate(() => window.__m.pen.done);
+      await page.evaluate(() => (window.__m.pen = null));
+      assert.ok(times.length >= 100, `${times.length} samples of 120 came`);
+      out.push({ name: "a sample of the pen", times, stream: true });
+      await page.mouse.up();
+      await page.waitForFunction((before) => window.oxnote.viewer().op_count() > before, before);
     };
-    await strokes(1, () => {});
-    await s.traced((out) => strokes(3, (one) => out.push({ name: "a sample of the pen", missed: true, ...one })));
+    // the first stroke starts a layer
+    await stroke(0, []);
+    await s.traced(async (out) => {
+      for (const k of [1, 2, 3]) await stroke(k, out);
+    });
+    return [s];
   },
 
-  // at rest: after a collection; at the peak: the most that was there in any frame of the walk
-  async memory(s) {
+  // The browser keeps the tree for a screen reader up to date, as it does while one runs.
+  async reader({ open, one }) {
+    const s = await open("--force-renderer-accessibility");
+    const { page } = s;
+    await s.traced(async (out) => {
+      const add = (name, time) => out.push({ name: `screen reader on: ${name}`, times: [time] });
+      await page.click("#filter");
+      for (const typed of one ? ["p", "pa", "pag"] : ["n", "no", "nor"]) {
+        add("a letter in the search", await s.once("keydown", (typed) =>
+          document.querySelector("#tree mark")?.textContent.toLowerCase() === typed, typed, () => page.keyboard.press(typed.at(-1))));
+      }
+      await page.keyboard.press("Escape");
+      for (let i = 0; i < 3; i++) {
+        add("open: settings", await s.once("pointerup", () => window.__m.shown(document.querySelector("#settings .window")), null,
+          () => page.click("#settings-button")));
+        await page.keyboard.press("Escape");
+      }
+      if (one) return;
+      const titles = await page.$$eval("#tree .page", (els) => els.slice(0, 5).map((el) => el.textContent));
+      for (const n of [1, 2, 3, 4]) {
+        add("change of page", await s.once("pointerup", (title) => window.__m.title() === title && window.__m.drew(0, title),
+          titles[n], () => page.locator("#tree .page").nth(n).click()));
+      }
+      await s.selected().focus();
+      for (let i = 0; i < 4; i++) add("jump to the end or the start of the list", await jump(s, i % 2 === 0));
+    }, ["accessibility"]);
+    return [s];
+  },
+
+  // The same three counters each time: what V8 holds for the page, the memory of its buffers, and that of the Rust code,
+  // which only grows. At rest after a collection; during the walk as it is after each step.
+  async memory({ open }) {
+    const s = await open();
     const { page, cdp } = s;
+    const NAMES = ["JavaScript", "JavaScript, buffers", "Rust (wasm)"];
+    const read = async () => {
+      const { usedSize, backingStorageSize } = await cdp.send("Runtime.getHeapUsage");
+      return [usedSize, backingStorageSize, await page.evaluate(() => window.oxnote.wasmBytes())].map((n) => n / 1e6);
+    };
+    const add = (when, values) => values.forEach((v, i) => s.add(`${NAMES[i]}, ${when}`, "MB", [v]));
     const rest = async (when) => {
       await s.quiet();
       for (let i = 0; i < 2; i++) await cdp.send("HeapProfiler.collectGarbage");
-      const { usedSize } = await cdp.send("Runtime.getHeapUsage");
-      s.add(`JavaScript, ${when}`, "MB", [usedSize / 1e6]);
-      s.add(`Rust (wasm), ${when}`, "MB", [await page.evaluate(() => window.oxnote.wasmBytes() / 1e6)]);
+      add(when, await read());
     };
     await rest("notebook open, at rest");
-    await page.evaluate(() => (window.__m.heap = 0));
-    await page.locator("#tree .page.selected, #tree [aria-current]").first().focus();
-    for (const key of ["End", "Home", "End", "Home"]) {
-      await page.keyboard.press(key);
-      await s.quiet();
-    }
-    const rows = await page.locator("#tree .page").count();
-    for (let i = 0; i < Math.min(rows, 10); i++) {
-      await page.locator("#tree .page").nth(i).click();
-      await s.quiet();
-    }
+    let most = [0, 0, 0];
+    const step = async (act) => {
+      await act();
+      for (let i = 0; i < 2; i++) {
+        const now = await read();
+        most = most.map((n, k) => Math.max(n, now[k]));
+        if (!i) await s.quiet();
+      }
+    };
+    await s.selected().focus();
+    for (const key of ["End", "Home", "End", "Home"]) await step(() => page.keyboard.press(key));
+    const rows = Math.min(await page.locator("#tree .page").count(), 10);
+    for (let i = 0; i < rows; i++) await step(() => page.locator("#tree .page").nth(i).click());
     await page.click("#filter");
-    await page.keyboard.type("a", { delay: 0 });
-    await s.quiet();
+    await step(() => page.keyboard.press("a"));
     await page.keyboard.press("Escape");
-    s.add("JavaScript, at most during the walk", "MB", [await page.evaluate(() => window.__m.heap / 1e6)]);
+    add("most after any step of the walk", most);
     await rest("after the walk");
-    await page.locator("#tree .page").first().click();
-    await s.quiet();
+    return [s];
   },
 };
 
-// Which groups make sense on a notebook
-const GROUPS = {
-  "one-page": ["start", "type", "resize", "panels", "pen", "memory"],
-  "many-3000": ["start", "page", "type", "list", "resize", "panels", "memory"],
-  "many-30000": ["start", "page", "type", "list", "resize", "panels", "memory"],
-  "ink-20000": ["start", "page", "pen", "memory"],
-};
+// 120 times a second, as a pen reports
+async function stream(n, send) {
+  const all = [];
+  const start = performance.now();
+  for (let i = 1; i <= n; i++) {
+    all.push(send());
+    await new Promise((go) => setTimeout(go, start + (i * 1000) / 120 - performance.now()));
+  }
+  await Promise.all(all);
+}
 
-async function visit({ build, notebooks, notebook, slow, wanted, playwright }) {
+function jump(s, end) {
+  return s.once("keydown", (end) => {
+    const tree = document.getElementById("tree");
+    const at = end ? tree.scrollHeight - tree.clientHeight : 0;
+    return Math.abs(tree.scrollTop - at) < 40 && window.__m.listFull();
+  }, end, () => s.page.keyboard.press(end ? "End" : "Home"));
+}
+
+async function visit({ build, notebooks, notebook, slow, wanted }) {
+  const playwright = require("playwright");
   const server = await serve(build, notebooks);
   const dir = path.join(notebooks, `${notebook}.oxnote`);
   const list = files(dir).map((f) => {
     const rel = path.relative(notebooks, f).split(path.sep).join("/");
     return { path: rel, url: `${server.url}/notebooks/${rel}` };
   });
-  const kind = { ink: notebook.startsWith("ink"), one: notebook === "one-page" };
-  const results = [];
-  let s;
-  try {
-    const run = async (name, act) => {
-      s.out = [];
-      await act();
-      results.push(...s.out.map((one) => ({ group: name, ...one })));
-    };
-    if (wanted.includes("start")) {
-      s = await begin(playwright, server, { slow });
-      results.version = s.browser.version();
-      await run("start", () => groups.start(s, list, kind));
+  const rows = [];
+  for (const name of wanted) {
+    const start = (...args) => begin(playwright, server.url, slow, ...args);
+    const sessions = await groups[name]({
+      list, ink: notebook.startsWith("ink"), one: notebook === "one-page",
+      begin: () => start(),
+      async open(...args) {
+        const s = await start(...args);
+        await s.load();
+        await s.open(list);
+        await s.quiet();
+        return s;
+      },
+    });
+    for (const s of sessions) {
+      rows.push(...s.out.map(({ times: _, ...row }) => ({ group: name, ...row })));
       await s.browser.close();
     }
-    const rest = wanted.filter((name) => name !== "start");
-    if (rest.length) {
-      s = await begin(playwright, server, { slow });
-      results.version = s.browser.version();
-      await s.page.goto(`${server.url}/web/index.html?webgl`);
-      await s.page.waitForFunction(() => window.oxnote?.viewer() || /ready/.test(document.getElementById("status").textContent));
-      await s.open(list);
-      assert.equal(await s.page.evaluate(() => window.oxnote.presenter.far()), false, "the page draws its own canvas");
-      if (rest.includes("memory")) await run("memory", () => groups.memory(s));
-      for (const name of rest.filter((one) => one !== "memory")) await run(name, () => groups[name](s, list, kind));
+  }
+  server.close();
+  return rows;
+}
+
+// What a first start loads, as a server would send it, and what the browser is and draws with. The start is over when
+// nothing has been asked for during 2 s.
+async function facts({ builds, notebooks }) {
+  const playwright = require("playwright");
+  const found = { sizes: [] };
+  for (const build of builds) {
+    const server = await serve(build, notebooks);
+    const s = await begin(playwright, server.url, 1);
+    await s.load();
+    for (let n = -1; n !== server.asked.size;) {
+      n = server.asked.size;
+      await new Promise((go) => setTimeout(go, 2000));
     }
-  } finally {
-    await s?.browser.close();
-    server.close();
-  }
-  return results;
-}
-
-// what a first start loads, as a server would send it
-async function download(build, notebooks, playwright) {
-  const server = await serve(build, notebooks);
-  const browser = await playwright.chromium.launch({ channel: "chromium", args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
-  try {
-    const page = await browser.newPage();
-    await page.goto(`${server.url}/web/index.html?webgl`);
-    await page.waitForFunction(() => /ready/.test(document.getElementById("status").textContent));
-    const loaded = [...server.asked].map((file) => fs.readFileSync(path.join(build, file)));
+    const names = [...server.asked].sort();
+    const loaded = names.map((file) => fs.readFileSync(path.join(build, file)));
     const sum = (size) => loaded.reduce((all, bytes) => all + size(bytes), 0) / 1e6;
-    return { files: loaded.length, plain: sum((b) => b.length), gzip: sum((b) => zlib.gzipSync(b, { level: 9 }).length),
-      brotli: sum((b) => zlib.brotliCompressSync(b).length) };
-  } finally {
-    await browser.close();
+    found.sizes.push({ files: names, plain: sum((b) => b.length), gzip: sum((b) => zlib.gzipSync(b, { level: 9 }).length),
+      brotli: sum((b) => zlib.brotliCompressSync(b).length) });
+    found.browser = s.browser.version();
+    found.renderer = await s.page.evaluate(() => {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      return gl.getParameter(gl.getExtension("WEBGL_debug_renderer_info").UNMASKED_RENDERER_WEBGL);
+    });
+    await s.browser.close();
     server.close();
   }
+  return found;
 }
 
-module.exports = { GROUPS, download, visit };
+// whatever fails ends the process; measure.js ends what is left of its browsers
+const task = JSON.parse(process.argv[2]);
+(task.builds ? facts(task) : visit(task)).then((found) => {
+  fs.writeFileSync(task.out, JSON.stringify(found));
+  process.exit(0);
+}, (e) => {
+  console.error(e);
+  process.exit(1);
+});

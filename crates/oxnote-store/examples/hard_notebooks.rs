@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oxnote_core::synthetic::{Hard, hard_notebook, ink_page};
-use oxnote_core::{Notebook, PageId, SectionEntry};
+use oxnote_core::{BlockContent, BlockId, Notebook, PageId, SectionEntry, StrokeId};
 use oxnote_store::{FsStorage, Store, into_ops};
 use uuid::Uuid;
 
@@ -19,17 +19,32 @@ fn main() -> ExitCode {
   }
 }
 
-/// A page with 20,000 strokes and an empty one.
-fn ink_notebook() -> Notebook {
+/// A page with `strokes` strokes and an empty one, the same in each run.
+fn ink_notebook(strokes: usize) -> Notebook {
   let mut notebook = hard_notebook(Hard::OnePage);
   let Some(SectionEntry::Section(section)) = notebook.entries.first_mut() else {
     unreachable!("one page lies in a section")
   };
-  let mut written = ink_page(20_000);
+  let mut written = ink_page(strokes);
   written.title = "Written".into();
   written.id = PageId::derived(section.id.0, b"written");
+  for (b, block) in written.blocks.iter_mut().enumerate() {
+    block.id = BlockId::derived(written.id.0, format!("{b}").as_bytes());
+    let BlockContent::Ink(ink) = &mut block.content else {
+      continue;
+    };
+    for (s, stroke) in ink.strokes.iter_mut().enumerate() {
+      stroke.id = StrokeId::derived(block.id.0, format!("{s}").as_bytes());
+    }
+  }
   section.pages.push(written);
   notebook
+}
+
+#[test]
+fn the_same_notebook_in_each_run() {
+  let [a, b] = [(); 2].map(|()| into_ops(ink_notebook(200)));
+  assert_eq!(format!("{a:?}"), format!("{b:?}"));
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -53,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   match args.next() {
     Some(flag) if flag == "--large" && args.next().is_none() => {
       fixtures.push(("many-30000", hard_notebook(Hard::Many(30_000))));
-      fixtures.push(("ink-20000", ink_notebook()));
+      fixtures.push(("ink-20000", ink_notebook(20_000)));
     }
     None => {}
     _ => return Err(USAGE.into()),

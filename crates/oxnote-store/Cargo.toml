@@ -24,5 +24,10 @@ uuid = { workspace = true, features = ["js"] }
 [dev-dependencies]
 oxnote-import-one.workspace = true
 
+# it has a test of its own
+[[example]]
+name = "hard_notebooks"
+test = true
+
 [lints]
 workspace = true

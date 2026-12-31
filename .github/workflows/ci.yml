@@ -249,6 +249,9 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run types
+      - name: reporter and trace reader of the measuring tool
+        working-directory: web/test
+        run: node --test measure.test.js
       # what a release ships: it compiles without the pseudo-language, and its texts have none
       - run: |
           cargo check --locked -p oxnote-web --target wasm32-unknown-unknown
