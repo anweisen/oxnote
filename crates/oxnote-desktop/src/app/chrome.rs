@@ -87,6 +87,10 @@ impl<S: PartState> Part<S> {
   }
 
   pub fn show(&mut self, state: S, window: &Window) -> gpui::AnyElement {
+    #[cfg(gui_test)]
+    if super::automation::layout::active() {
+      self.shown = None;
+    }
     // GPUI collects the accessibility tree while building: a piece that is not built is missing in it
     if self.shown.as_ref() == Some(&state) && !window.is_a11y_active() {
       return self.view.clone().cached(state.size()).into_any_element();
@@ -763,6 +767,14 @@ impl Viewer {
           .children(
             [(msg::dark(self.lang), false), (msg::light(self.lang), true)].map(|(label, light)| {
               p.toggle(label, label, prefs.light == light)
+                .map(|d| {
+                  #[cfg(gui_test)]
+                  let d = {
+                    let key = if light { "light" } else { "dark" }; // i18n-ok: control id
+                    super::automation::layout::button(d, key, 2., Some(label))
+                  };
+                  d
+                })
                 .relative()
                 .child(bounds_probe(self.choices[usize::from(light)].clone()))
                 .tab_index(5)
@@ -785,6 +797,11 @@ impl Viewer {
           ]
           .map(|(label, dock)| {
             p.toggle(label, label, prefs.dock == dock)
+              .map(|d| {
+                #[cfg(gui_test)]
+                let d = super::automation::layout::button(d, format!("{dock:?}").to_lowercase(), 2., Some(label));
+                d
+              })
               .relative()
               .child(bounds_probe(
                 self.choices[match dock {
@@ -841,6 +858,11 @@ impl Viewer {
             .text_size(px(16.))
             .relative()
             .child(bounds_probe(self.caption[i].clone()))
+            .map(|d| {
+              #[cfg(gui_test)]
+              let d = super::automation::layout::button(d, id, 0., None);
+              d
+            })
             .hover(look(hover))
             .active(look(pressed))
             .when(!cfg!(windows), |d| {

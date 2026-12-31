@@ -144,7 +144,7 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
 // extra files ([{path, bytes, fail}], paths in the folder; fail: the file cannot be read), then opens it the way a
 // user does: the Open folder button, showDirectoryPicker, read-write so Save works
 // `lose`: the open notebook has edits that cannot be saved, and the page asks about them
-async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false } = {}) {
+async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false, layout = false } = {}) {
   const base = path.join(repo, dir);
   const name = path.basename(base);
   const files = walk(base)
@@ -168,6 +168,7 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false }
     timeout: 30000,
   });
   await expandAll(page);
+  if (layout) return page.waitForFunction(() => window.oxnote.quiet());
   await page.waitForTimeout(1000);
 }
 
@@ -275,8 +276,8 @@ async function inked(page, clip) {
 }
 
 // a fresh page of the viewer with the stubbed picker; page and console errors land in errors
-async function start(browser, errors, query = "", initScripts = []) {
-  const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+async function start(browser, errors, query = "", initScripts = [], hasTouch = false) {
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, hasTouch });
   await page.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
   for (const fn of initScripts) await page.addInitScript(fn);
   page.on("pageerror", (e) => errors.push(e.message));
@@ -677,9 +678,11 @@ server.listen(0, async () => {
   try {
     const errors = [];
     const only = process.env.ONLY;
-    const around = ["shell", "pages", "overlays", "language"];
+    const around = ["shell", "pages", "overlays", "language", "layout"];
     for (const part of around.filter((name) => !only || only === name)) {
-      await require(`./${part}.js`)({ start: () => start(browser, errors), check, open, pickFolder, notebook, penStroke });
+      await require(`./${part}.js`)({
+        start: (touch = false) => start(browser, errors, "", [], touch), check, open, pickFolder, notebook, penStroke,
+      });
     }
     if (around.includes(only)) {
       check(errors.length === 0, errors.join(" | ") || "no page errors");

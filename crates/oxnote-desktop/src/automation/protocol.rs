@@ -8,6 +8,18 @@ use serde_json::{Map, Value};
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
+  /// What is open, for the test of the layout; [`Request::ReadLayout`] answers once it is drawn.
+  #[cfg(gui_test)]
+  Layout {
+    state: String,
+    double: bool,
+    lost: bool,
+  },
+  #[cfg(gui_test)]
+  ReadLayout,
+  /// After a scroll: what `ReadLayout` reads next is drawn from now on.
+  #[cfg(gui_test)]
+  LayoutAgain,
   /// Simulate an asynchronous status update during an input gesture.
   #[cfg(gui_test)]
   Notice {

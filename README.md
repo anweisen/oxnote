@@ -145,6 +145,17 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 ## Tests and CI
 
+The desktop automation test `layout_at_every_size` and the browser part `ONLY=layout` read
+[`layout.json`](crates/oxnote-editor/contracts/layout.json). They resize a real window or tab, open the list, settings,
+sync menu and panel, and rename on the web. The desktop also opens More. The cases include both sides of each layout
+change, larger text, touch targets, German, the pseudo-language and difficult titles. The browser uses a pseudo build
+and creates the synthetic folders under `target/webtest/hard` if missing. CI includes them in the web build.
+
+`known` lists the layout mistakes of today with the cases (`profile/width/height`, `*` for any) they occur in, less those
+in `except`. A new mistake fails the test, and so does a case that no longer has its mistake: when a fix lands, take out
+what it fixes. A trailing colon or hyphen on a desktop key names a family of controls. A null selector or key needs a
+reason.
+
 | What | Where | Runs |
 |---|---|---|
 | unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.95 |

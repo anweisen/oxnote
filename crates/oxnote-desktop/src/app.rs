@@ -3451,6 +3451,14 @@ impl Viewer {
       options.push(
         div()
           .id(("settings-response", i))
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = {
+              let key = format!("response:{}", opt.name); // i18n-ok: control id
+              automation::layout::button(d, key, 2., None)
+            };
+            d
+          })
           .track_focus(&self.settings_option_focus[i])
           .role(gpui::Role::RadioButton)
           .aria_label(format::pressure(self.lang, opt.response))
@@ -3507,6 +3515,11 @@ impl Viewer {
       .chain(LANGUAGES.iter().map(|&(lang, tag, name)| (Some(lang), tag, name)));
     let buttons = languages.map(|(lang, tag, name)| {
       p.toggle(tag, name, lang == selected)
+        .map(|d| {
+          #[cfg(gui_test)]
+          let d = automation::layout::button(d, format!("language:{tag}"), 2., Some(name)); // i18n-ok: control id
+          d
+        })
         .tab_index(7)
         .on_click(cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)))
     });
@@ -3557,6 +3570,11 @@ impl Viewer {
                     ]
                     .map(|(mode, id)| {
                       p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode)
+                        .map(|d| {
+                          #[cfg(gui_test)]
+                          let d = automation::layout::button(d, id, 2., None);
+                          d
+                        })
                         .tab_index(7)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_touch_mode(mode, cx)))
                     }),
@@ -3647,6 +3665,11 @@ impl Viewer {
     let show_retry = actions.contains(&oxnote_editor::menus::SyncAction::Retry);
     div()
       .id("sync-panel")
+      .map(|d| {
+        #[cfg(gui_test)]
+        let d = automation::layout::button(d, "sync-panel", 0., None); // i18n-ok: control id
+        d
+      })
       .w(self.panel_width(window))
       .flex_none()
       .h_full()
@@ -3674,6 +3697,14 @@ impl Viewer {
             .when(show_seen, |row| {
               row.child(
                 p.button("sync-panel-seen", msg::sync_mark_seen(self.lang))
+                  .map(|d| {
+                    #[cfg(gui_test)]
+                    let d = {
+                      let key = "sync-panel-seen"; // i18n-ok: control id
+                      automation::layout::button(d, key, 2., Some(msg::sync_mark_seen(self.lang)))
+                    };
+                    d
+                  })
                   .border_1()
                   .border_color(rgb(p.line))
                   .on_click(cx.listener(|this, _, _, cx| this.mark_conflicts_seen(cx))),
@@ -3682,6 +3713,14 @@ impl Viewer {
             .when(show_retry, |row| {
               row.child(
                 p.button("sync-panel-retry", msg::sync_retry_now(self.lang))
+                  .map(|d| {
+                    #[cfg(gui_test)]
+                    let d = {
+                      let key = "sync-panel-retry"; // i18n-ok: control id
+                      automation::layout::button(d, key, 2., Some(msg::sync_retry_now(self.lang)))
+                    };
+                    d
+                  })
                   .border_1()
                   .border_color(rgb(p.line))
                   .on_click(cx.listener(|this, _, _, cx| this.retry_sync_now(cx))),
@@ -4332,6 +4371,12 @@ impl Viewer {
     let command =
       |button: gpui::Stateful<gpui::Div>, id: &'static str, label: &'static str, action, cx: &Context<Self>| {
         let keys = Option::and_then(action, hints::keys_of);
+        #[cfg(gui_test)]
+        let button = if show_keys {
+          automation::layout::button(button, format!("{id}:0"), 2., Some(label))
+        } else {
+          button
+        };
         match show_keys {
           true => hints::says_keys(button, keys).children(keys.map(|keys| p.key_caps(lang, keys))),
           false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
@@ -4855,6 +4900,11 @@ impl Viewer {
       .child(
         div()
           .id(("label", i))
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = automation::layout::button(d, format!("row:{i}"), 2., Some(label)); // i18n-ok: control id
+            d
+          })
           .flex_1()
           .min_w_0()
           .truncate()
@@ -4913,6 +4963,8 @@ impl Render for Viewer {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     trace::gpui_begins();
     #[cfg(gui_test)]
+    let layout_size = automation::layout::begin(window);
+    #[cfg(gui_test)]
     self.caption_told.clear();
     self.host.hover().begins(Some(Instant::now()));
     // Non-window close paths (PenEvent::Down/Contact/View, toggle_sync, show_paused) unmount the panel: recover focus.
@@ -4956,6 +5008,11 @@ impl Render for Viewer {
       .bg(rgb(p.panel))
       .text_color(rgb(p.text))
       .text_size(px(13.))
+      .map(|d| {
+        #[cfg(gui_test)]
+        let d = d.when_some(layout_size, |d, size| d.text_size(px(size)));
+        d
+      })
       // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {

@@ -29,6 +29,125 @@ use crate::stats::Samples;
 use crate::{trace, tree};
 use oxnote_editor::pen::PenFlags;
 
+#[cfg(gui_test)]
+pub(super) mod layout {
+  use std::cell::RefCell;
+
+  use gpui::{Bounds, Hitbox, HitboxBehavior, Pixels, Window, canvas, prelude::*, px};
+  use serde_json::json;
+
+  use super::{Response, Viewer, rect};
+
+  // One viewer per process of a test. Nothing is collected before the first request.
+  #[derive(Default)]
+  struct Frame {
+    size: Option<[f32; 2]>,
+    double: bool,
+    /// Drawn since the request in this size: a card is placed by where its button was in the frame before.
+    frames: u32,
+    hits: Vec<Hit>,
+  }
+
+  struct Hit {
+    key: String,
+    area: Hitbox,
+    /// What the scrolled parts around it let through.
+    clip: Bounds<Pixels>,
+    cut: bool,
+  }
+
+  const SETTLED: u32 = 2;
+
+  thread_local! {
+    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+  }
+
+  /// Collects anew. `double`: with text at 200 %, else as before.
+  pub fn start(double: Option<bool>) {
+    let double = double.unwrap_or_else(|| FRAME.with_borrow(|f| f.as_ref().is_some_and(|f| f.double)));
+    FRAME.set(Some(Frame {
+      double,
+      ..Frame::default()
+    }));
+  }
+
+  pub fn active() -> bool {
+    FRAME.with_borrow(Option::is_some)
+  }
+
+  pub fn begin(window: &mut Window) -> Option<f32> {
+    FRAME.with_borrow_mut(|f| {
+      let f = f.as_mut()?;
+      let size = window.viewport_size();
+      let size = Some([size.width.into(), size.height.into()]);
+      f.frames = if f.size == size { f.frames + 1 } else { 1 };
+      f.size = size;
+      f.hits.clear();
+      if f.frames < SETTLED {
+        window.request_animation_frame();
+      }
+      window.set_rem_size(px(if f.double { 32. } else { 16. }));
+      Some(if f.double { 26. } else { 13. })
+    })
+  }
+
+  pub fn probe(key: String, border: f32, text: Option<String>) -> impl IntoElement {
+    canvas(
+      move |b, window, _| {
+        let cut = text.is_some_and(|text| {
+          let style = window.text_style();
+          let size = style.font_size.to_pixels(window.rem_size());
+          let run = style.to_run(text.len());
+          window.text_system().layout_line(text, size, &[run], None).width > b.size.width - px(2. * border)
+        });
+        let area = window.insert_hitbox(b, HitboxBehavior::Normal);
+        // a control that cuts off its own text is clipped inside its border
+        let clip = window.content_mask().bounds.dilate(px(border));
+        let hit = Hit { key, area, clip, cut };
+        FRAME.with_borrow_mut(|f| f.as_mut().unwrap().hits.push(hit));
+      },
+      |_, _, _, _| {},
+    )
+    .absolute()
+    .inset(px(-border))
+  }
+
+  pub fn button(
+    d: gpui::Stateful<gpui::Div>,
+    key: impl Into<String>,
+    border: f32,
+    text: Option<&str>,
+  ) -> gpui::Stateful<gpui::Div> {
+    d.when(active(), |d| {
+      d.child(probe(key.into(), border, text.map(str::to_owned)))
+    })
+  }
+
+  pub(super) fn read(viewer: &Viewer, window: &Window) -> Response {
+    FRAME.with_borrow(|f| {
+      let Some(frame) = f else {
+        return Response::err("no layout request");
+      };
+      if frame.frames < SETTLED {
+        return Response::ok_with(json!({"size":null}));
+      }
+      let mut controls = serde_json::Map::new();
+      for Hit { key, area, clip, cut } in &frame.hits {
+        let covered = !area.is_hovered_at(area.bounds.center(), window);
+        controls.insert(
+          key.clone(),
+          json!({"rect":rect(area.bounds), "clip":rect(*clip), "covered":covered, "cut":cut}),
+        );
+      }
+      let tree = viewer.tree_scroll.0.borrow();
+      Response::ok_with(json!({
+        "size":frame.size, "controls":controls, "canvas":rect(viewer.canvas_bounds),
+        "sideways":tree.base_handle.max_offset().x > px(0.5),
+      }))
+    })
+  }
+}
+
 const POLL: Duration = Duration::from_millis(10);
 /// What `wait_idle` waits for when only a page for the next pause is left ([`Viewer::for_pause`]).
 const FOR_PAUSE: &str = "waiting for a pause";
@@ -535,6 +654,43 @@ impl Viewer {
         });
         return;
       }
+      #[cfg(gui_test)]
+      Request::LayoutAgain => {
+        layout::start(None);
+        window.refresh();
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::Layout { state, double, lost } => {
+        layout::start(Some(double));
+        self.close_card(cx);
+        self.dismiss_settings();
+        self.more = state == "more";
+        self.hide_nav = state != "list";
+        self.sync_open = state == "sync";
+        self.glyphs.reduced_motion_override = Some(true);
+        self.glyphs.sync_preview = matches!(state.as_str(), "menu" | "sync").then_some(if lost {
+          oxnote_store::SyncState::LostEdits
+        } else {
+          oxnote_store::SyncState::Paused
+        });
+        match state.as_str() {
+          "plain" | "list" | "more" => {}
+          "settings" => self.open_settings(false, window, cx),
+          "menu" => self.open_sync_card(cx),
+          "sync" => self.update_sync(),
+          _ => {
+            let _ = reply.send(Response::err("unknown layout state"));
+            return;
+          }
+        }
+        self.sync_label.can_mark_seen = lost;
+        window.refresh();
+        cx.notify();
+        Response::ok()
+      }
+      #[cfg(gui_test)]
+      Request::ReadLayout => layout::read(self, window),
       Request::Resize {
         width,
         height,

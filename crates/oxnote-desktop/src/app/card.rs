@@ -120,6 +120,11 @@ fn card_row(
 ) -> gpui::Stateful<gpui::Div> {
   div()
     .id(id)
+    .map(|d| {
+      #[cfg(gui_test)]
+      let d = super::automation::layout::button(d, key, 0., None);
+      d
+    })
     .role(gpui::Role::Button)
     .aria_label(label)
     .flex()

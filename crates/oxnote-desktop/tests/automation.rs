@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[path = "automation/counts.rs"]
 mod counts;
+#[path = "automation/layout.rs"]
+mod layout;
 
 const FIXTURE: &str = "../../testdata/onenote-rs/New Section 1.one";
 const DEVICE: &str = "00000000-0000-4000-8000-000000000001";
