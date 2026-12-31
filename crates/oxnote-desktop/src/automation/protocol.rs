@@ -42,6 +42,9 @@ pub enum Request {
     /// The error that kept the notebook open instead of an ordinary notice.
     #[serde(default)]
     close: bool,
+    /// That error stays until the next one of these, although nothing waits to be written.
+    #[serde(default)]
+    hold: bool,
   },
   /// What a look at the notebook folder ended with: an error, or none.
   #[cfg(gui_test)]

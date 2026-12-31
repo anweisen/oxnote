@@ -458,7 +458,12 @@ impl Viewer {
       }
       Request::Page { index } => self.auto_page(index, cx),
       #[cfg(gui_test)]
-      Request::Notice { message, close: true } => {
+      Request::Notice {
+        message,
+        close: true,
+        hold,
+      } => {
+        self.hold_close_error = hold;
         self.close_error = message.map(Into::into);
         cx.notify();
         Response::ok()

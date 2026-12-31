@@ -388,6 +388,8 @@ struct Viewer {
   /// The notebook on its way, for as long as `loading` has one.
   loading_line: SharedString,
   close_error: Option<Text>,
+  #[cfg(gui_test)]
+  hold_close_error: bool,
   /// Where a frame trace goes or went.
   trace_note: Option<Text>,
   /// Stopped trace writers kept so `shutdown` waits for their final flush.
@@ -1431,6 +1433,8 @@ impl Viewer {
     if !pending {
       self.waits_no_more();
     }
+    #[cfg(gui_test)]
+    let unsaved = unsaved || self.hold_close_error;
     if !unsaved {
       self.close_error = None;
       self.at_stake = None;
@@ -5560,6 +5564,8 @@ pub fn run(mut opts: Options) {
               refused: false,
               loading_line: SharedString::default(),
               close_error: None,
+              #[cfg(gui_test)]
+              hold_close_error: false,
               trace_note: None,
               trace_writers: Vec::new(),
               tree_rows_built: 0,

@@ -143,14 +143,14 @@ fn controls(frame: &Value) -> &Vec<Value> {
 
 const MESSAGES: [&str; 3] = ["give-up", "dismiss-failure", "dismiss-notice"];
 
-/// Shows all messages that there are below the page. The app takes back that it cannot close once it sees that nothing
-/// waits to be written, so they are shown again until a frame has them all.
+/// Shows all messages that there are below the page. That the app cannot close is held: it takes that back once it sees
+/// that nothing waits to be written.
 fn show_messages(c: &mut Client, size: [u32; 2]) -> Value {
   let start = Instant::now();
   loop {
     let all = [
       json!({"cmd": "notice", "message": "A message"}),
-      json!({"cmd": "notice", "message": "A message", "close": true}),
+      json!({"cmd": "notice", "message": "A message", "close": true, "hold": true}),
       json!({"cmd": "refreshed", "error": "A message"}),
       json!({"cmd": "layout_again"}),
     ];
@@ -202,16 +202,8 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
     .find(|v| !inside.is_empty() && v["key"].as_str().unwrap().starts_with(inside));
   let scrolls = scrolls.map(|v| rect_of(&v["clip"]));
   let mut frames = Vec::new();
-  let start = Instant::now();
   loop {
     let pixels = picture.show(&frame);
-    // taken back between the frame and its picture
-    if name == "notice" && super::state(c)["close_error"].is_null() {
-      assert!(start.elapsed() < QUICK, "the messages do not stay");
-      frame = show_messages(c, size);
-      frames.clear();
-      continue;
-    }
     frames.push((frame, pixels));
     let Some([x, y, w, h]) = scrolls else {
       return frames;
