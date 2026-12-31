@@ -88,7 +88,8 @@ function difference(a, b) {
 }
 
 // One value of one scenario over all rounds. The noise is the largest distance the two equal builds had in any round. A
-// build differs if it lies on the same side of both in every round and by more than that noise in the middle.
+// build differs if it is further away than that in the middle and lies on the same side of both in every round. If not
+// every round agrees, that is no answer: it has to be measured again.
 function judge(metric, rounds, base, other) {
   const of = (round, name) => metric.of(round.filter((v) => v.build === name).map((v) => v.row));
   if (of(rounds[0], base) === undefined) return null;
@@ -98,8 +99,8 @@ function judge(metric, rounds, base, other) {
   const values = rounds.map((r) => of(r, other));
   const by = median(values.map((v, i) => v - mean(pairs[i])));
   const outside = (side) => values.every((v, i) => pairs[i].every((p) => side * (v - p) > 0));
-  const counts = rounds.length >= ENOUGH && Math.abs(by) > noise && outside(Math.sign(by));
-  return { noise, by, counts };
+  const beyond = rounds.length >= ENOUGH && Math.abs(by) > noise;
+  return { noise, by, says: !beyond ? "within" : outside(Math.sign(by)) ? "differs" : "unclear" };
 }
 
 const show = (v) => {
@@ -118,7 +119,7 @@ function tables({ manifest, parts: rounds }) {
     say(...cells);
     say(...cells.map((_, i) => (i < 3 ? "---" : "---:")));
   };
-  const differences = [];
+  const found = { differs: [], unclear: [] };
   out.push(`${Object.entries(machine).map(([k, v]) => `${k}: ${v}`).join(". ")}. ` +
     `Highest load before a visit: ${Math.max(0, ...rounds.map((r) => r.load)).toFixed(1)}.`, "");
   if (host === "web") {
@@ -146,31 +147,40 @@ function tables({ manifest, parts: rounds }) {
         const wanted = scenarioOf({ group, scenario, unit });
         const byRound = list.map((r) => r.visits.map((v) =>
           ({ build: v.build, row: v.rows.find((row) => scenarioOf(row) === wanted) })));
-        for (const name of [base, ...others]) {
-          const rows = byRound.flat().filter((v) => v.build === name || (name === base && v.build === base + AGAIN))
-            .map((v) => v.row);
+        for (const name of [base, base + AGAIN, ...others]) {
+          const rows = byRound.flat().filter((v) => v.build === name).map((v) => v.row);
           const cells = METRICS.map((metric) => {
             const value = !metric.only || metric.only === unit ? metric.of(rows) : undefined;
             if (value === undefined) return "";
             const text = `${show(value)}${metric.unit ?? (unit === "ms" ? "" : ` ${unit}`)}`;
-            const found = judge(metric, byRound, base, name === base ? null : name);
-            if (name === base) return `${text} ±${show(found.noise)}`;
-            if (!found.counts) return `${text} (${signed(found.by)})`;
-            differences.push(`${name}, ${speed}, ${notebook}, ${scenario}: ${metric.name} ${signed(found.by)} ` +
-              `(equal builds up to ${show(found.noise)} apart)`);
-            return `${text} **(${signed(found.by)})**`;
+            if (name === base + AGAIN) return text;
+            const { noise, by, says } = judge(metric, byRound, base, name === base ? null : name);
+            if (name === base) return `${text} ±${show(noise)}`;
+            if (says === "within") return `${text} (${signed(by)})`;
+            const [less, more] = metric.only === "ms" || (metric.name === "median" && unit === "ms")
+              ? ["faster", "slower"] : ["less", "more"];
+            const way = says === "differs" ? `, ${by > 0 ? more : less}` : "";
+            found[says].push(`- ${name}, ${speed}, ${notebook}, ${scenario}: ${metric.name} ${signed(by)}${way} ` +
+              `(equal builds up to ${show(noise)} apart)`);
+            return says === "differs" ? `${text} **(${signed(by)})**` : `${text} (${signed(by)}?)`;
           });
-          say(...(name === base ? [notebook, scenario] : ["", ""]), name, ...cells, sum(rows.map((r) => r.values.length)));
+          const seen = sum(rows.map((r) => r.values.length));
+          const sent = sum(rows.map((r) => r.sent ?? 0));
+          say(...(name === base ? [notebook, scenario] : ["", ""]), name, ...cells, seen < sent ? `${seen} of ${sent}` : seen);
         }
       }
     }
     out.push("");
   }
   if (others.length) {
-    const short = rounds.length && parts(manifest).length === rounds.length && manifest.rounds >= ENOUGH;
-    if (!short) out.push(`Not enough rounds: below ${ENOUGH} whole rounds of a notebook nothing is called a difference.`, "");
-    out.push(differences.length ? "Differences:" : "No differences beyond the distance of the equal builds.", "");
-    out.push(...differences.map((d) => `- ${d}`));
+    const whole = rounds.length && parts(manifest).length === rounds.length && manifest.rounds >= ENOUGH;
+    if (!whole) out.push(`Not enough rounds: below ${ENOUGH} whole rounds of a notebook nothing is called a difference.`, "");
+    const { differs, unclear } = found;
+    if (differs.length) out.push("Differences:", "", ...differs, "");
+    if (unclear.length) {
+      out.push("Unclear, measure again: further apart than the equal builds, but not in every round.", "", ...unclear, "");
+    }
+    if (whole && !differs.length && !unclear.length) out.push("No differences beyond the distance of the equal builds.");
   }
   return `${out.join("\n").trimEnd()}\n`;
 }

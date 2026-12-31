@@ -270,6 +270,51 @@ struct Row {
   values: Vec<f64>,
   works: Vec<f64>,
   frames: Option<(usize, usize)>,
+  /// Inputs of a stream, also those that cannot be seen.
+  sent: usize,
+}
+
+/// Many inputs in a row.
+struct Stream {
+  begin: Instant,
+  sent: usize,
+  /// From each input that can be seen to its picture.
+  times: Vec<f64>,
+  /// What the app's main thread ran for all of them.
+  work: f64,
+  shown: Vec<Instant>,
+}
+
+impl Row {
+  fn new(group: &'static str, scenario: &str, unit: &'static str) -> Row {
+    Row {
+      group,
+      scenario: scenario.into(),
+      unit,
+      values: Vec::new(),
+      works: Vec::new(),
+      frames: None,
+      sent: 0,
+    }
+  }
+
+  fn add_stream(&mut self, stream: Stream) {
+    let (lost, room) = missed(stream.begin, &stream.shown);
+    self.works.push(stream.work / stream.sent as f64);
+    self.sent += stream.sent;
+    self.values.extend(stream.times);
+    let (l, r) = self.frames.unwrap_or_default();
+    self.frames = Some((l + lost, r + room));
+  }
+}
+
+/// Whether the last input is in a picture for sure. The first one after it may have been begun before; for a second after
+/// an input the app shows one per frame, new or not, so there is always another.
+fn last_is_in(sent: Instant, pictures: &[Instant]) -> bool {
+  let mut after = pictures.iter().filter(|at| **at > sent);
+  after
+    .next()
+    .is_some_and(|first| after.any(|at| at.duration_since(*first) > FRAME / 2))
 }
 
 struct Visit {
@@ -299,14 +344,7 @@ impl Visit {
       .iter()
       .position(|r| r.scenario == scenario)
       .unwrap_or_else(|| {
-        self.rows.push(Row {
-          group: self.group,
-          scenario: scenario.into(),
-          unit,
-          values: Vec::new(),
-          works: Vec::new(),
-          frames: None,
-        });
+        self.rows.push(Row::new(self.group, scenario, unit));
         self.rows.len() - 1
       });
     &mut self.rows[at]
@@ -317,16 +355,6 @@ impl Visit {
     let row = self.row(scenario, "ms");
     row.values.push(time.ms);
     row.works.push(time.work);
-  }
-
-  /// Many inputs in a row: each until the picture that shows it, `work` for one.
-  fn add_stream(&mut self, scenario: &str, from: Instant, times: Vec<f64>, work: f64, shown: &[Instant]) {
-    let (lost, room) = missed(from, shown);
-    let row = self.row(scenario, "ms");
-    row.works.push(work / times.len() as f64);
-    row.values.extend(times);
-    let (l, r) = row.frames.unwrap_or_default();
-    row.frames = Some((l + lost, r + room));
   }
 
   fn state(&mut self) -> Value {
@@ -606,7 +634,14 @@ fn list(v: &mut Visit) {
       );
       std::thread::sleep(Duration::from_micros(200));
     }
-    v.add_stream("scrolling the list", begin, times, spent, &shown);
+    let sent = sent as usize;
+    v.row("scrolling the list", "ms").add_stream(Stream {
+      begin,
+      sent,
+      times,
+      work: spent,
+      shown,
+    });
   }
   let mut rows = Vec::new();
   for i in 0..6 {
@@ -746,9 +781,10 @@ fn pen_samples(v: &mut Visit) {
     let work = v.user.work();
     let mut spent = 0.0;
     let begin = Instant::now();
+    let (mut newest, mut pictures) = (begin, Vec::new());
     let (mut sent, mut open, mut times, mut shown) = (0, Vec::new(), Vec::new(), Vec::new());
     // 120 samples a second, as from a pen
-    while sent < SAMPLES || !open.is_empty() {
+    while sent < SAMPLES || !open.is_empty() || !last_is_in(newest, &pictures) {
       if sent < SAMPLES && begin.elapsed() >= FRAME / 2 * sent as u32 {
         sent += 1;
         let i = sent + 1;
@@ -756,9 +792,13 @@ fn pen_samples(v: &mut Visit) {
         if sent < SAMPLES && ink(&before, i) > 200 {
           open.push((i, Instant::now()));
         }
+        newest = Instant::now();
         v.user.point(place(i));
       }
       if let Some(at) = v.user.new_pixels() {
+        // the last sample may be over ink: its picture has no new ink, but its work counts
+        pictures.push(at);
+        spent = v.user.work() - work;
         let now = v.user.see(&area);
         // a sample is there when the ink has reached its place
         let (there, rest): (Vec<_>, Vec<_>) = open.drain(..).partition(|&(i, _)| ink(&now, i) < 128);
@@ -768,7 +808,6 @@ fn pen_samples(v: &mut Visit) {
         if now != last {
           last = now;
           shown.push(at);
-          spent = v.user.work() - work;
         }
       }
       assert!(begin.elapsed() < QUICK, "{} samples are not shown", open.len());
@@ -778,7 +817,13 @@ fn pen_samples(v: &mut Visit) {
     assert!(times.len() >= 40, "only {} samples can be seen", times.len());
     // the first stroke starts a layer
     if k > 0 {
-      v.add_stream("a sample of the pen", begin, times, spent, &shown);
+      v.row("a sample of the pen", "ms").add_stream(Stream {
+        begin,
+        sent,
+        times,
+        work: spent,
+        shown,
+      });
     }
   }
 }
@@ -857,6 +902,7 @@ fn interface_times() {
     }
     if let Some(frames) = r.frames {
       row["frames"] = json!(frames);
+      row["sent"] = json!(r.sent);
     }
     row
   });
@@ -874,4 +920,31 @@ fn copy(from: &Path, to: &Path) {
       std::fs::copy(entry.path(), to).unwrap();
     }
   }
+}
+
+#[test]
+fn the_work_of_a_stream_is_that_of_all_inputs() {
+  let begin = Instant::now();
+  for visible in [119, 40] {
+    let mut row = Row::new("pen", "a sample", "ms");
+    row.add_stream(Stream {
+      begin,
+      sent: 120,
+      times: vec![10.0; visible],
+      work: 120.0,
+      shown: vec![begin + FRAME],
+    });
+    assert_eq!((row.works[0], row.values.len(), row.sent), (1.0, visible, 120));
+  }
+}
+
+#[test]
+fn a_stream_ends_with_the_picture_of_its_last_input() {
+  let start = Instant::now();
+  let at = |frames: f32| start + FRAME.mul_f32(frames);
+  assert!(!last_is_in(at(2.0), &[]), "no picture");
+  assert!(!last_is_in(at(2.0), &[at(0.9), at(1.9)]), "all from before it");
+  assert!(!last_is_in(at(2.0), &[at(1.9), at(2.1)]), "begun before it");
+  assert!(!last_is_in(at(2.0), &[at(2.1), at(2.2)]), "one picture in two parts");
+  assert!(last_is_in(at(2.0), &[at(1.9), at(2.1), at(3.1)]));
 }

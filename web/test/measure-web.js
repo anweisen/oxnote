@@ -74,17 +74,18 @@ function agent() {
   // An observer runs then, if the size of something changed.
   const look = () => {
     m.frame++;
-    m.waits = m.waits.filter((w) => {
-      if (w.from === null || !w.there()) return true;
-      w.done({ from: w.from, at });
-      return false;
-    });
     if (m.pen) m.pen.done.push(...shows(m.pen.drawn));
     if (m.wheel?.open.length && m.listFull()) {
       const { scrollTop } = document.getElementById("tree");
       const { open, sign, done } = m.wheel;
       while (open.length && sign * (scrollTop - open[0].to) > -1) done.push({ from: open.shift().from, at });
     }
+    // after the samples and turns, which some wait for
+    m.waits = m.waits.filter((w) => {
+      if (w.from === null || !w.there()) return true;
+      w.done({ from: w.from, at });
+      return false;
+    });
   };
   let probe = null;
   let observer = null;
@@ -104,7 +105,10 @@ function agent() {
     window.addEventListener(type, (e) => {
       if (!e.isTrusted) return;
       begin(type, e.timeStamp);
-      if (type === "pointermove") m.pen?.open.push(...e.getCoalescedEvents().map((one) => one.timeStamp));
+      if (type === "pointermove" && m.pen) {
+        m.pen.open.push(...e.getCoalescedEvents().map((one) => one.timeStamp));
+        m.pen.x = e.clientX;
+      }
       if (type === "wheel" && m.wheel) {
         m.wheel.to += e.deltaY;
         m.wheel.open.push({ from: e.timeStamp, to: m.wheel.to });
@@ -119,11 +123,18 @@ function agent() {
   m.expect = (type, theres) => {
     m.result = Promise.all(theres.map((there) => new Promise((done) => m.waits.push({ type, there, done, from: null }))));
   };
-  m.startPen = () => (m.pen = { open: [], given: [], drawn: [], done: [] });
-  m.startWheel = (sign) => {
-    const { scrollTop } = document.getElementById("tree");
-    m.wheel = { sign, to: scrollTop, open: [], done: [] };
+  m.startPen = () => (m.pen = { open: [], given: [], drawn: [], done: [], x: null });
+  // all samples up to the one at `x` are in a picture; several can come as one event
+  m.penShown = (x) => {
+    const { open, given, drawn, done } = m.pen;
+    return Math.abs(m.pen.x - x) < 0.5 && done.length > 0 && !(open.length + given.length + drawn.length);
   };
+  // `way`: how far all turns together go
+  m.startWheel = (sign, way) => {
+    const { scrollTop } = document.getElementById("tree");
+    m.wheel = { sign, to: scrollTop, end: scrollTop + sign * way, open: [], done: [] };
+  };
+  m.wheelShown = () => Math.abs(m.wheel.to - m.wheel.end) < 1 && m.wheel.done.length > 0 && !m.wheel.open.length;
   m.shown = (el) => !!el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   m.title = () => document.getElementById("identity").textContent;
   // the viewer drew after `since`, with this page (or any)
@@ -168,6 +179,22 @@ function agent() {
   };
 }
 
+// Values of a scenario, from each input to its picture. `sent`: how many inputs there were, if they came as a stream.
+function timed(trace, name, times, sent) {
+  const shown = times.map(({ from, at }) => {
+    const picture = trace.picture(at);
+    assert.ok(picture > from, `${name}: the picture comes after the input`);
+    return picture;
+  });
+  const values = shown.map((picture, i) => picture - times[i].from);
+  if (!sent) {
+    const works = times.map(({ from, at }) => trace.work(from, trace.commit(at)));
+    return { values, work: works.reduce((a, b) => a + b, 0) / works.length };
+  }
+  const [first, last] = [Math.min(...times.map((t) => t.from)), Math.max(...times.map((t) => t.at))];
+  return { values, frames: missedFrames(first, shown), work: trace.work(first, trace.commit(last)) / sent, sent };
+}
+
 class Session {
   constructor(browser, page, cdp, url, slow) {
     Object.assign(this, { browser, page, cdp, url, out: [], phase: 0, patience: 20000 * slow });
@@ -183,21 +210,9 @@ class Session {
     await this.frames(20);
     const trace = readTrace(JSON.parse(await this.browser.stopTracing()).traceEvents);
     for (const category of needs) assert.ok(trace.has(category), `the trace has ${category}`);
-    for (const { name, times, stream } of collected) {
-      const shown = times.map(({ from, at }) => {
-        const picture = trace.picture(at);
-        assert.ok(picture > from, `${name}: the picture comes after the input`);
-        return picture;
-      });
-      const values = shown.map((picture, i) => picture - times[i].from);
-      if (stream) {
-        const [first, last] = [Math.min(...times.map((t) => t.from)), Math.max(...times.map((t) => t.at))];
-        const frames = missedFrames(first, shown);
-        this.add(name, "ms", values, { frames, work: trace.work(first, trace.commit(last)) / times.length });
-      } else {
-        const works = times.map(({ from, at }) => trace.work(from, trace.commit(at)));
-        this.add(name, "ms", values, { work: works.reduce((a, b) => a + b, 0) / works.length });
-      }
+    for (const { name, times, sent } of collected) {
+      const { values, ...more } = timed(trace, name, times, sent);
+      this.add(name, "ms", values, more);
     }
   }
 
@@ -207,6 +222,7 @@ class Session {
     if (!known) return this.out.push({ scenario, unit, values, ...more, times: 1 });
     known.values.push(...values);
     if (more.frames) known.frames = known.frames.map((n, i) => n + more.frames[i]);
+    if (more.sent) known.sent += more.sent;
     if (more.work !== undefined) known.work = (known.work * known.times + more.work) / (known.times + 1);
     known.times++;
   }
@@ -432,12 +448,12 @@ const groups = {
     await s.traced(async (out) => {
       for (const sign of [1, -1]) {
         await s.quiet();
-        await page.evaluate((sign) => window.__m.startWheel(sign), sign);
+        await page.evaluate(([sign, way]) => window.__m.startWheel(sign, way), [sign, turns * TURN]);
         await stream(turns, () => cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: TURN * sign }));
-        await page.waitForFunction(() => window.__m.wheel.done.length && !window.__m.wheel.open.length);
+        await page.waitForFunction(() => window.__m.wheelShown());
         const times = await page.evaluate(() => window.__m.wheel.done);
         assert.ok(times.length >= turns / 2, `${times.length} turns of the wheel came`);
-        out.push({ name: "scrolling the list", times, stream: true });
+        out.push({ name: "scrolling the list", times, sent: turns });
       }
       await page.evaluate(() => (window.__m.wheel = null));
       await s.selected().focus();
@@ -549,18 +565,16 @@ const groups = {
       await page.mouse.move(x + 4, y);
       await s.quiet();
       await page.evaluate(() => window.__m.startPen());
+      const samples = 120;
       let i = 0;
-      await stream(120, () => cdp.send("Input.dispatchMouseEvent", {
+      await stream(samples, () => cdp.send("Input.dispatchMouseEvent", {
         type: "mouseMoved", x: x + 4 + 4 * ++i, y: y + 12 * Math.sin(i / 5), button: "left", buttons: 1,
       }));
-      await page.waitForFunction(() => {
-        const { open, given, drawn, done } = window.__m.pen;
-        return done.length && !(open.length + given.length + drawn.length);
-      });
+      await page.waitForFunction((x) => window.__m.penShown(x), x + 4 + 4 * samples);
       const times = await page.evaluate(() => window.__m.pen.done);
       await page.evaluate(() => (window.__m.pen = null));
-      assert.ok(times.length >= 100, `${times.length} samples of 120 came`);
-      out.push({ name: "a sample of the pen", times, stream: true });
+      assert.ok(times.length >= 100, `${times.length} samples of ${samples} came`);
+      out.push({ name: "a sample of the pen", times, sent: samples });
       await page.mouse.up();
       await page.waitForFunction((before) => window.oxnote.viewer().op_count() > before, before);
     };
@@ -720,11 +734,15 @@ async function facts({ builds, notebooks }) {
 }
 
 // whatever fails ends the process; measure.js ends what is left of its browsers
-const task = JSON.parse(process.argv[2]);
-(task.builds ? facts(task) : visit(task)).then((found) => {
-  fs.writeFileSync(task.out, JSON.stringify(found));
-  process.exit(0);
-}, (e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) {
+  const task = JSON.parse(process.argv[2]);
+  (task.builds ? facts(task) : visit(task)).then((found) => {
+    fs.writeFileSync(task.out, JSON.stringify(found));
+    process.exit(0);
+  }, (e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = { agent, timed };

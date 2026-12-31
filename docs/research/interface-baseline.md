@@ -12,8 +12,12 @@ numbers of today are not measured yet**, the tables under "Results" are empty.
 ```sh
 scripts/measure.sh web                        # today, against itself
 scripts/measure.sh desktop
-scripts/measure.sh web before=main after=HEAD # any two commits
 scripts/measure.sh report target/interface-web.jsonl
+# any two commits; values of their own, next to those of today
+OUT=target/compare-web.jsonl scripts/measure.sh web before=main after=HEAD
+OUT=target/compare-desktop.jsonl scripts/measure.sh desktop before=main after=HEAD
+# a second, independent run of one group, to believe or drop what the first one said
+OUT=target/compare-web-pen.jsonl scripts/measure.sh web before=main after=HEAD --groups pen
 ```
 
 The script builds the commits as they are shipped, each in a source folder of its own and without any setting of the
@@ -30,8 +34,10 @@ they had.
   browser that dies, a result that never shows. Nothing is tried twice, and no browser or app stays behind.
 - Only a part, in a file of its own: `--groups pen,type`, `--notebooks one-page`, `--slow 1`. A group finds the same
   whether it runs alone or with others: each has a new browser or program and a new copy of the notebook.
-- The web part needs Playwright (`npm ci --ignore-scripts` in `web/test`, or `NODE_PATH`), the desktop part `Xvfb`; both
-  run on Linux only. Builds and notebooks are in `$TMPDIR/oxnote-measure` (`WORK`; about 5 GB, may be deleted).
+- Both parts run on Linux only and need Node 22 (`NODE=<program>` if `node` is another one). The web part also needs
+  Playwright and its Chromium: `npm ci --ignore-scripts && npx playwright install chromium` in `web/test`, or
+  `NODE_PATH` for a Playwright that is there. The desktop part needs `Xvfb`. Builds and notebooks are in
+  `$TMPDIR/oxnote-measure` (`WORK`; about 5 GB, may be deleted).
 - Nothing else may run on the machine. The report names the highest load it saw before a visit; a part of that comes
   from the measurement itself.
 
@@ -65,6 +71,10 @@ the next frame: a change that costs 3 ms may not move the picture today and lose
 the input to the end of the frame with the result that lies in tasks of the page's main thread, waiting inside a task
 included. Desktop: the processor time of the program's main thread until the picture was there. The two cannot be
 compared with each other. What a build does after the picture is not in it.
+
+For scrolling and the pen, work is everything from the first input to the picture with the last one, divided by the
+number of inputs that were sent. How many of them can be seen, and so have a time, changes nothing in it. On the desktop
+the pen has it until the second picture after the last sample: the first one may have been begun before.
 
 **Missed frames** are the pictures a display of 60 Hz did not get while scrolling and drawing, as a share of those it
 had room for. Only pictures that show something new of the list or the ink count, from the first input until the last
@@ -105,7 +115,7 @@ in each run.
   though the system may still have the program in memory). **Warm** is the start after it, with the notebook as it was
   then.
 - **Not counted on the desktop:** samples of the pen over ink that is there already, which cannot be seen, and the last
-  one of a stroke, where the line ends. The number of values says how many were left.
+  one of a stroke, where the line ends. The number of values says how many were left ("357 of 360").
 - **The list on the web** has only the pages of the open section open, so in `many-3000` it is just about 500 points
   longer than its window; `many-30000` is long enough.
 - **Not on the desktop,** because it does not exist there: a search in the page list, a field for the name of a page.
@@ -129,15 +139,28 @@ Machines have moods: the same program is some percent slower a minute later.
 2. **The first build runs as if it were two,** A and A'. The number after ± is the largest distance those two had in any
    round. That is noise by definition: nothing smaller can be seen in this run.
 3. **Each number is judged for itself:** median, 95 %, worst, missed frames and work. The difference in brackets is the
-   middle one of the rounds. It counts, and is printed bold and listed at the end, only if it is larger than the noise
-   and the build lay on the same side of both A and A' in every round.
-4. **Below 5 whole rounds nothing is judged.** With equal builds and 5 rounds, chance passes this test in about 2 of
-   1000 numbers (tried with made-up values), and a report has several hundred. So one false alarm is to be expected now
-   and then: measure that group again, and believe it if it is there again.
+   middle one of the rounds. There are three answers:
+   - **slower or faster** (more or less), bold in the table and in the list "Differences": further away than the noise,
+     and on the same side of both A and A' in every round.
+   - **unclear, measure again,** with a question mark and in a list of its own: further away than the noise in the
+     middle, but not every round agrees. That is no "nothing changed".
+   - **within the noise,** without a mark. Only if all rows are like this does the report say that there are no
+     differences.
+4. **5 rounds, not more, and nothing is judged below.** The more rounds, the less likely that all agree: more of them
+   hide a small real change instead of finding it. A question that is left is answered by a second, independent run of
+   that group, in a file of its own.
+5. **Chance has its hits.** With equal builds and 5 rounds, about 2 of 1000 numbers come out as slower or faster, and
+   about 17 of 1000 as unclear (tried with made-up values). A full comparison on both hosts has about 1400 numbers: 2 to
+   3 differences by chance, and about 25 unclear ones. So a single small hit counts only when a second run of its group
+   says the same. The same for an unclear one: a difference in the second run, or unclear again in the same direction,
+   is to be taken as real.
 
-A row that says nothing is not a proof that nothing changed; the ± says how large a change could hide. If it is large
-against what one wants to see, the machine was busy: run it again. Starts have one value per visit, so their 95 % is the
-worst of all.
+A row that says nothing is not a proof that nothing changed. The ± says how restless the machine was, not how large a
+change could hide; if it is large against what one wants to see, run it again.
+
+Each build has as many values as any other: the first one has two rows, A and A' ("today" and "today again"). The 95 %
+of 20 values is the second largest, that of 10 or fewer is the worst one: so for the starts, with 2 values in a round,
+both columns say the same.
 
 ## Proof that it sees a difference
 
@@ -174,19 +197,24 @@ in the desktop run (`resize`, `pen`). In milliseconds, bold is what the tool cal
 
 - **Late frames are seen where they are:** in the 95 %, the worst value and the missed frames, many times larger than in
   the median.
-- The late build, which resizes and opens panels like today's, was called different in none of those rows, on either
-  host.
+- The late build resizes and opens panels like today's. It was called different in none of those rows, on either host.
+  By today's rules 3 of them would be unclear, all by chance: web, wider from 640 to 680, work +3.1 with ±2.9; desktop,
+  narrower from 1160 to 1120 with the settings open, 95 % and worst +4.7 with ±0.5.
 - The slowed build was called different in one row where the reason is not known: opening the sync details on the web,
-  median +3.2 ms with ±2.8. It may be chance.
+  median +3.2 ms with ±2.8. It may be chance; a second run would tell. 8 more of its rows would be unclear today, all in
+  resizing, where it is slower.
+- This run is from before three repairs of the tools: the first ink on the web was read one frame late, the work of a
+  stream was divided by the samples that could be seen (119 of 120 here), and "unclear" did not exist. The first is not
+  in these rows, the second changes the work of the pen on the desktop by about 0.1 ms.
 - **What it does not see:** on the desktop one more built frame costs about 0.5 ms. It shows in the two rows with the
-  most values and is below the noise in every row of a single change of the layout, and with the settings or the menu
-  open. On the web the extra layout, about 4 ms, counts in most rows of a single change of the layout, but not in all: a
-  change that lays out much anyway (menu open at 1120 and 672, ±14 and ±21 ms of work) hides it.
+  most values and was not called different in any row of a single change of the layout, nor with the settings or the
+  menu open. On the web the extra layout, about 4 ms, counts in most rows of a single change of the layout, but not in
+  all: a change that lays out much anyway (menu open at 1120 and 672, ±14 and ±21 ms of work) hides it.
 
 ## Results
 
-Not measured yet. To be filled in from the two commands above, 5 rounds on a quiet machine, with processor, graphics and
-browser version as the report prints them.
+Not measured yet. To be filled in from the first two commands above, 5 rounds on a quiet machine, with processor,
+graphics and browser version as the report prints them.
 
 ### Web, processor at full speed
 

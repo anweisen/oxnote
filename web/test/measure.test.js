@@ -1,9 +1,11 @@
 // The reporter and the trace reader of measure.js on made-up values: `node --test measure.test.js`, no browser.
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const vm = require("node:vm");
 
 const { difference, parse, slots, tables } = require("./measure-report.js");
 const { missedFrames, readTrace } = require("./measure-trace.js");
+const { agent, timed } = require("./measure-web.js");
 
 const build = (name) => ({ name, digest: name, size: { plain: 1, gzip: 1, brotli: 1, files: ["index.html"] } });
 const manifest = (rounds, ...names) => ({
@@ -41,10 +43,42 @@ test("the values of each build are shown as they are, the difference beside them
 
 test("what the equal builds differ by is no difference", () => {
   const values = { today: 10, "today again": 14, new: 13 };
-  assert.match(tables(parse(file(manifest(5, "today", "new"), (name) => [values[name]]))), /No differences/);
-  // beyond it in the middle, but not in every round
-  const once = (name, round) => (name === "new" ? [round === 1 ? 9 : 30] : [10]);
-  assert.match(tables(parse(file(manifest(5, "today", "new"), once))), /No differences/);
+  const report = tables(parse(file(manifest(5, "today", "new"), (name) => [values[name]])));
+  assert.match(report, /No differences/);
+  assert.doesNotMatch(report, /^- /m);
+});
+
+test("beyond the equal builds in the middle but not in every round is unclear, not the same", () => {
+  for (const odd of [10, 9]) {
+    const report = tables(parse(file(manifest(5, "today", "new"), (name, round) =>
+      (name === "new" ? [round === 2 ? odd : 210] : [10]))));
+    assert.doesNotMatch(report, /No differences/);
+    assert.match(report, /^Unclear, measure again/m);
+    assert.match(report, /^- new, .*: median \+200/m);
+    assert.match(report, /210 \(\+200\?\)/);
+    assert.doesNotMatch(report, /slower/);
+  }
+});
+
+test("a difference has its direction", () => {
+  const report = (value) => tables(parse(file(manifest(5, "today", "new"), (name) => (name === "new" ? [value] : [10]))));
+  assert.match(report(20), /^- new, .*: median \+10, slower/m);
+  assert.match(report(5), /^- new, .*: median -5.0, faster/m);
+  for (const value of [20, 5]) assert.doesNotMatch(report(value), /No differences|Unclear/);
+});
+
+test("the second run of the first build has a row of its own, with as many values", () => {
+  const report = tables(parse(file(manifest(5, "today", "new"), (name) => [{ today: 10, "today again": 14, new: 13 }[name]])));
+  assert.match(report, /\| today \| 10 ±4\.0 \|.*\| 10 \|$/m);
+  assert.match(report, /\| today again \| 14 \|.*\| 10 \|$/m);
+  assert.match(report, /\| new \| 13 \(\+1\.0\) \|.*\| 10 \|$/m);
+});
+
+test("inputs that cannot be seen are named", () => {
+  const some = tables(parse(file(manifest(1, "today"), () => ({ values: many(40, 10), sent: 120 }))));
+  assert.match(some, /\| 80 of 240 \|$/m);
+  const all = tables(parse(file(manifest(1, "today"), () => ({ values: many(120, 10), sent: 120 }))));
+  assert.match(all, /\| 240 \|$/m);
 });
 
 test("few rounds judge nothing", () => {
@@ -153,4 +187,78 @@ test("a stall counts at the start, between and at the end", () => {
   assert.deepEqual(missedFrames(0, [1000]), [59, 60]);
   assert.deepEqual(missedFrames(0, [frame, 11 * frame]), [9, 11]);
   assert.throws(() => missedFrames(0, []), /pictures/);
+});
+
+test("the work of a stream is that of all inputs, however many of them can be seen", () => {
+  const trace = { picture: (at) => at + 10, commit: (at) => at, work: () => 120 };
+  for (const visible of [119, 40, 30]) {
+    const times = Array.from({ length: visible }, (_, i) => ({ from: i, at: i + 5 }));
+    const row = timed(trace, "a sample", times, 120);
+    assert.equal(row.work, 1);
+    assert.equal(row.values.length, visible);
+  }
+});
+
+// the script of the page with a page that has nothing but a list; `frame(at)` is one frame of it
+function inPage() {
+  const heard = {};
+  let [observe, draw] = [];
+  const tree = { scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 100, left: 0 }) };
+  const window = { addEventListener: (type, f) => (heard[type] = f) };
+  vm.runInNewContext(`(${agent})()`, {
+    window,
+    document: {
+      documentElement: { appendChild: (el) => el }, createElement: () => ({ style: {} }), getElementById: () => tree,
+      elementFromPoint: () => ({ closest: () => true }),
+    },
+    performance: { mark: () => ({ startTime: window.now }) },
+    requestAnimationFrame: (f) => (draw = f),
+    ResizeObserver: class { constructor(look) { observe = look; } observe() {} disconnect() {} },
+  });
+  const frame = (at) => {
+    window.now = at;
+    draw();
+    observe();
+  };
+  const input = (type, event) => heard[type]({ isTrusted: true, getCoalescedEvents: () => [event], ...event });
+  return { m: window.__m, frame, input, tree };
+}
+
+test("the first ink is in the frame that drew it, not in the next one", async () => {
+  const { m, frame, input } = inPage();
+  m.startPen();
+  m.expect("pointerdown", [() => m.pen.done.length > 0]);
+  input("pointerdown", { timeStamp: 90 });
+  m.pen.drawn.push(95);
+  frame(100);
+  assert.equal(m.waits.length, 0);
+  assert.equal((await m.result)[0].at, 100);
+});
+
+test("a stroke is measured when the last sample that was sent is in a picture", () => {
+  const { m, frame, input } = inPage();
+  m.startPen();
+  input("pointermove", { timeStamp: 90, clientX: 4 });
+  m.pen.drawn.push(...m.pen.open.splice(0));
+  frame(100);
+  assert.equal(m.penShown(8), false);
+  input("pointermove", { timeStamp: 105, clientX: 8 });
+  assert.equal(m.penShown(8), false);
+  m.pen.drawn.push(...m.pen.open.splice(0));
+  frame(116);
+  assert.equal(m.penShown(8), true);
+});
+
+test("the wheel is measured when all turns are in a picture, also those that came as one", () => {
+  const { m, frame, input, tree } = inPage();
+  m.startWheel(1, 120);
+  input("wheel", { timeStamp: 90, deltaY: 40 });
+  tree.scrollTop = 40;
+  frame(100);
+  assert.equal(m.wheelShown(), false);
+  input("wheel", { timeStamp: 105, deltaY: 80 });
+  tree.scrollTop = 120;
+  frame(116);
+  assert.equal(m.wheelShown(), true);
+  assert.equal(m.wheel.done.length, 2);
 });
