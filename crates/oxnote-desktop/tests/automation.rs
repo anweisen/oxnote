@@ -4018,6 +4018,7 @@ fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["focus"], "settings_button");
   c.ok(json!({"cmd": "key", "keys": "enter"}));
+  c.ok(json!({"cmd": "key_up", "keys": "enter"}));
   c.ok(json!({"cmd": "wait_idle"}));
   let open = state(&mut c);
   assert_eq!(open["settings_open"], true);
@@ -4036,6 +4037,7 @@ fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
 
   // reopen with Space on the focused gear button, then click outside on the canvas closes it
   c.ok(json!({"cmd": "key", "keys": "space"}));
+  c.ok(json!({"cmd": "key_up", "keys": "space"}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["settings_open"], true);
   let (cx, cy) = centre(&state(&mut c)["canvas"]);

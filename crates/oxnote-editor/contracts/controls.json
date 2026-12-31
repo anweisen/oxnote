@@ -23,7 +23,7 @@
     {"id": "sync", "in": "sync-menu", "press": ["click", "touch"], "effect": "closes:menu", "focus": ["page", "self"], "no_key": "The menu has the focus; Escape closes it."},
     {"id": "sync", "in": "panel", "press": ["click", "touch", "enter", "space"], "effect": "closes:panel", "focus": ["page", "self"]},
     {"id": "settings", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "opens:settings", "focus": "in-settings"},
-    {"id": "settings", "in": "settings", "press": ["click", "touch"], "effect": "closes:settings", "focus": ["page", "self"], "only": "desktop", "no_key": "Settings keep the focus inside, Escape closes them.", "why": "On the web the settings are a dialog over it."},
+    {"id": "settings", "in": "settings", "press": ["click", "touch", "enter", "space"], "effect": "closes:settings", "focus": ["page", "self"], "only": "desktop", "why": "On the web the settings are a dialog over it."},
     {"id": "hand", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "tool:hand", "focus": ["page", "self"]},
     {"id": "pen", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "tool:pen", "focus": ["page", "self"]},
     {"id": "pencil", "in": "plain", "press": ["click", "touch", "enter", "space"], "effect": "tool:pencil", "focus": ["page", "self"]},

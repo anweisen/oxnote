@@ -5191,12 +5191,6 @@ impl Render for Viewer {
         if canvas_focused && this.text_key(e, window, cx) {
           return;
         }
-        if this.settings_button_focus.is_focused(window) && !ctrl && matches!(k.key.as_str(), "enter" | "space") {
-          if !repeat {
-            this.toggle_settings(true, window, cx);
-          }
-          return;
-        }
         let place = if this.settings_open && this.settings_focus.contains_focused(window, cx) {
           KeyPlace::Settings
         } else if this.editing_text() {

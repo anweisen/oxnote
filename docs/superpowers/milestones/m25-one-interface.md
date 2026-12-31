@@ -13,7 +13,7 @@ revised the look.
 Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
 notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes.
 
-Pressing every control found two mistakes that are repaired (2026-12-31):
+Pressing every control found three mistakes that are repaired (2026-12-31):
 
 - Desktop: what was done on the sync or touch menu also reached the page below. A click on an entry left a dot of ink, the
   wheel scrolled the page and a pinch zoomed it. The menu only told the Windows canvas where it lies, not GPUI. All that
@@ -23,6 +23,9 @@ Pressing every control found two mistakes that are repaired (2026-12-31):
   test holds that.
 - Web: a button of a notice pressed again while the notice faded out ended in a `TypeError`. The button keeps the focus
   for those 200 ms, so a second Enter was enough. Desktop: not affected, a notice there goes at once.
+- Desktop: Enter or Space on the settings button while Settings is open closed it and opened it again: the window toggled
+  it when the key went down, the button itself when it came up. The keys now work it as any other button. Web: not
+  affected, Settings is a dialog over the button.
 
 The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-2, M26-3 and M18-17.
 
@@ -48,10 +51,10 @@ both hosts; "keys" means Enter or Space on the control):
 - **Focus after Save by keys.** Web: the button is off once all is saved, and the focus is lost with it. Desktop: there is
   no Save button, and Ctrl+S leaves the focus where it is.
 - **Controls that keys do not reach.** Desktop: the window buttons (the system has keys for them), the arrow of a section
-  (Left and Right on the row do it), the settings button while Settings is open (Escape closes it), the sync button while
-  its menu is open (Escape closes it). Web: the arrow of a section (as above), "+" on a row (its menu does it), the section
-  on top of the list and its "+" (they repeat a row), the sync button while its menu is open (Escape), and Space on the
-  licence link, which scrolls as on any page. To decide: whether that is the rule everywhere.
+  (Left and Right on the row do it), the sync button while its menu is open (Escape closes it). Web: the arrow of a
+  section (as above), "+" on a row (its menu does it), the section on top of the list and its "+" (they repeat a row), the
+  sync button while its menu is open (Escape), and Space on the licence link, which scrolls as on any page. To decide:
+  whether that is the rule everywhere.
 
 ### M25-3 Layout plan
 
