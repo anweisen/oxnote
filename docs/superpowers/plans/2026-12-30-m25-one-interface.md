@@ -214,6 +214,9 @@ Review focus of this step:
 
 ### Task 9: The desktop reads the values, and nobody adds new ones
 
+Done together with task 10 (2026-12-31): the desktop went to the shared values at once, so `DESKTOP_DARK` and
+`desktop_path` never were in the crate, and there is no commit of the desktop without a visible change.
+
 **Files:**
 - Modify: `crates/oxnote-desktop/src/app/chrome.rs` (`Palette`, `icon`, `control`), `glyph.rs`, `card.rs`, `hints.rs`, `messages.rs`, `crates/oxnote-desktop/src/app.rs`
 - Create: `xtask/src/values.rs`; Modify: `xtask/src/{lib,main}.rs` (`ci`, `pre-commit`), `README.md`

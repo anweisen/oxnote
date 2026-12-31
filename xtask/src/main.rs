@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, affected, clicks, commit_msg, files, i18n, layers, pins, private_names, spell, text};
+use xtask::{Finding, affected, clicks, commit_msg, files, i18n, layers, pins, private_names, spell, text, values};
 
-const USAGE: &str = "usage: cargo xtask <check|ci|pre-commit|fmt|text|private-names|i18n|clicks|layers|spell|pins|coverage|hooks\
+const USAGE: &str = "usage: cargo xtask <check|ci|pre-commit|fmt|text|private-names|i18n|clicks|values|layers|spell|pins|coverage|hooks\
   |web-texts <file> [--pseudo] |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
@@ -22,6 +22,7 @@ fn main() -> ExitCode {
     Some("private-names") => private_names_check(&root),
     Some("i18n") => i18n_check(&root),
     Some("clicks") => clicks_check(&root),
+    Some("values") => values_check(&root),
     Some("layers") => layers_check(&root),
     Some("pre-commit") => pre_commit(&root),
     Some("spell") => spell_check(&root),
@@ -57,6 +58,7 @@ fn ci(root: &Path) -> bool {
     ("text", text_check),
     ("i18n", i18n_check),
     ("clicks", clicks_check),
+    ("values", values_check),
     ("private-names", private_names_check),
     ("layers", layers_check),
     ("spell", spell_check),
@@ -73,6 +75,7 @@ fn check(root: &Path) -> bool {
     ("text", text_check),
     ("i18n", i18n_check),
     ("clicks", clicks_check),
+    ("values", values_check),
     ("private-names", private_names_check),
     ("layers", layers_check),
     ("spell", spell_check),
@@ -115,6 +118,7 @@ fn pre_commit(root: &Path) -> bool {
     ("text", text_check),
     ("i18n", i18n_check),
     ("clicks", clicks_check),
+    ("values", values_check),
     ("private-names", private_names_check),
   ];
   run_all("pre-commit", root, checks)
@@ -271,6 +275,13 @@ fn clicks_check(root: &Path) -> bool {
     return false;
   };
   report("clicks", &clicks::check(&scan.files))
+}
+
+fn values_check(root: &Path) -> bool {
+  let Some(scan) = text_files("values", root) else {
+    return false;
+  };
+  report("values", &values::check(&scan.files))
 }
 
 fn text_check(root: &Path) -> bool {

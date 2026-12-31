@@ -97,11 +97,12 @@ Rust 1.95 or newer (edition 2024).
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
 cargo xtask check                            # before a commit: the text checks, clippy and tests of the crates a change touches
-cargo xtask ci                               # everything: fmt, icons, clippy, tests (which may leave nothing in the temp folder), text, i18n, clicks, private names, layers, spelling
+cargo xtask ci                               # everything: fmt, icons, clippy, tests (which may leave nothing in the temp folder), text, i18n, clicks, values, private names, layers, spelling
 cargo xtask coverage                         # separate: line coverage (needs cargo-llvm-cov)
 cargo xtask text                             # tracked text files: no em dash, BOM, CR or non-localized curly quotes
 cargo xtask i18n                             # shell text allowances and unused English keys
 cargo xtask clicks                           # what handles a press in the desktop app without telling the tests
+cargo xtask values                           # colours and icon paths in the shells instead of in oxnote-ui
 cargo xtask private-names                    # patterns from $OXNOTE_PRIVATE_NAMES or the gitignored .private-names
 
 sh scripts/fetch-testdata.sh                 # optional: more samples into testdata/fetched/ (add --large for 270 MB)
@@ -251,7 +252,7 @@ German needs `hunspell` with `de_DE` (`apt install hunspell hunspell-de-de`), wi
 fix new spelling findings there.
 
 Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-commit` runs `cargo xtask pre-commit`
-(fmt check, text, i18n, clicks, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
+(fmt check, text, i18n, clicks, values, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
 `Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>:
 private name (pattern #N)`, `#` lines included; nothing from that message is quoted). CI stays the authority.

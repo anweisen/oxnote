@@ -29,8 +29,8 @@ env:
 
 jobs:
   # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust and the web jobs, changes in web/ alone the Rust jobs: no
-  # Rust code reads web/ but `xtask i18n`, which the gate runs. An unknown range (new branch, force push, manual run)
-  # runs everything.
+  # Rust code reads web/ but `xtask i18n` and `xtask values`, which the gate runs. An unknown range (new branch, force push,
+  # manual run) runs everything.
   changes:
     name: changes
     runs-on: ubuntu-latest
@@ -98,6 +98,7 @@ jobs:
           OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
       - run: cargo xtask i18n
       - run: cargo xtask clicks
+      - run: cargo xtask values
       - run: cargo xtask layers
       # typos knows English only
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends hunspell hunspell-de-de

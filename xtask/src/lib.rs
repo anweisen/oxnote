@@ -10,6 +10,7 @@ pub mod pins;
 pub mod private_names;
 pub mod spell;
 pub mod text;
+pub mod values;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
