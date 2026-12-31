@@ -9,7 +9,8 @@ const SENT = ["treeRows", "treeBytes"];
 const LIST = "list";
 // The counts of today, as "at most", in the order of NAMES. A slow machine may draw one frame more, which is 9 calls:
 // there is room for that, but not for one more call per sample or step. `asked`, `layouts` and `styles` have more room
-// where timers and the fonts of the machine decide. `rises`: must be above 0, or the counter does not count.
+// where timers and the fonts of the machine decide. `rises`: must be above 0, or the counter does not count; each has a
+// case for that, and one whose case is repaired away needs another.
 // `grows`: grows with the number of pages today; the entry goes when that is repaired (M26-1).
 const LIMITS = {
   stroke: { most: [849, 250, 0, 0, 0, 0, 0, 0], rises: ["calls", "asked"] },
@@ -17,7 +18,7 @@ const LIMITS = {
   "list within a row": { most: [0, 60, 0, 0, 0, 0, 2, 4], rises: [] },
   // a step fills only the rows that are new, but puts all the others in again as soon as one element stands elsewhere
   "list row": { most: [0, 60, 0, 0, 1, LIST, 2, 4], rises: [] },
-  "list step": { most: [0, 60, 0, 0, 2, LIST, 2, 4], rises: [] },
+  "list step": { most: [0, 60, 0, 0, 2, LIST, 2, 4], rises: ["rowsMoved"] },
   "list jump": { most: [0, 60, 0, 0, LIST, LIST, 2, 4], rises: ["rowsBuilt", "layouts", "styles"] },
   "new name": { most: [98, 60, 3220, 421000, LIST, LIST, 12, 18], rises: SENT, grows: SENT },
   "new page": { most: [75, 60, 3221, 421100, LIST, LIST, 3, 6], rises: SENT, grows: SENT },
@@ -35,7 +36,9 @@ const id = (n) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
 const place = (n) => `a${String(n).padStart(4, "0")}5`;
 const log = (ops) => ops.map((op, i) => `${JSON.stringify({ seq: i + 1, clock: i + 1, time: 0, op })}\n`).join("");
 
-// the shape of `many-3000` (oxnote_core::synthetic): 20 groups with 10 sections each and titles of 12 to 40 letters
+// Like `many-3000` (oxnote_core::synthetic) 20 groups with 10 sections each and titles of 12 to 40 letters, but a list of
+// its own: the same is needed with 300 pages, and with ids that the test knows. The titles and how the pages are spread
+// differ, so the bytes in the table are those of this list.
 function many(pages) {
   const ops = [{ type: "set_notebook", name: `Many ${pages}` }];
   let page = 0;
@@ -287,6 +290,8 @@ async function actions(page, { start, check, notebook }) {
   const [with3000, with300] = await Promise.all([measure(page, notebook, 3000), measure(few, notebook, 300)])
     .finally(() => few.close());
   assert.deepEqual(Object.keys(with3000).sort(), Object.keys(LIMITS).sort());
+  const rising = Object.values(LIMITS).flatMap(({ rises }) => rises);
+  assert.deepEqual(NAMES.filter((name) => !rising.includes(name)), [], "a counter that never has to rise");
   for (const [action, { most, rises, grows = [] }] of Object.entries(LIMITS)) {
     const [large, small] = [with3000[action], with300[action]];
     const by = JSON.stringify((large.calls > small.calls ? large : small).by);

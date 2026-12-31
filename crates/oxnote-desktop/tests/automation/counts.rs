@@ -32,7 +32,8 @@ struct Limit {
   most: [u64; 5],
   /// How often all rows are made from the notebook. Grows with the pages today; goes to 0 when that is repaired.
   walks: u64,
-  /// Must be above 0, or the counter does not count.
+  /// Must be above 0, or the counter does not count. Each has a case for that, and one whose case is repaired away
+  /// needs another.
   rises: &'static [&'static str],
 }
 
@@ -50,14 +51,17 @@ const LIMITS: [Limit; 9] = [
   // two more than samples, for the timer that snaps a stroke held still
   limit("stroke", [0, 0, 0, 62, 0], 0, &["canvas_draws"]),
   limit("page scroll", [0, 0, 0, 10, 0], 0, &["canvas_draws"]),
-  limit("list step", [0, 1, 0, 0, 0], 0, &[]),
-  limit("list jump", [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
+  // two rows on. GPUI keeps none in reserve, unlike the web: any step builds all rows in view anew
+  limit("list step", [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
   limit("new name", [2, 2, 0, 2, 0], 2, &["title_bar", "tree_walked"]),
   limit("new page", [0, 2, 0, 2, 0], 2, &["tree_walked"]),
-  limit("resize inside", [0, 1, 1, 10, 10], 0, &["canvas_draws"]),
+  limit("resize inside", [0, 1, 1, 10, 10], 0, &["canvas_draws", "refreshes"]),
   limit("resize over", [0, 1, 1, 10, 10], 0, &["canvas_draws", "dock"]),
   limit("menu", [2, 0, 0, 0, 3], 0, &["title_bar"]),
+  // the last one: what tells that it came to the end is collected in each frame from then on
+  limit(JUMP, [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
 ];
+const JUMP: &str = "list jump";
 
 fn read(c: &mut Client) -> Counts {
   let s = c.ok(json!({"cmd": "stats"}));
@@ -147,7 +151,7 @@ impl Run {
         self.list(1e6, |top| top == 0.0);
         self.list(-3200.0, |top| top == 3200.0);
       }
-      "list jump" => self.list(1e6, |top| top == 0.0),
+      JUMP => self.list(1e6, |top| top == 0.0),
       "page scroll" => {
         self
           .c
@@ -178,7 +182,7 @@ impl Run {
         assert_ne!(origin(&state(c)), from, "the page scrolled");
       }
       "list step" => self.list(-64.0, |top| top == 3264.0),
-      "list jump" => self.list(-1e6, |top| top > 3264.0),
+      JUMP => self.list(-1e6, |top| top > 3264.0),
       "new name" => {
         self.n += 1;
         let title = format!("Named {}", self.n);
@@ -224,6 +228,30 @@ impl Run {
       }
       _ => unreachable!("{action}"),
     }
+  }
+
+  /// The last row is seen whole.
+  fn at_end(&mut self) {
+    let rows = state(&mut self.c)["tree_rows"].as_u64().unwrap();
+    self.c.ok(json!({"cmd": "layout_again"}));
+    let started = Instant::now();
+    let layout = loop {
+      let v = self.c.ok(json!({"cmd": "read_layout"}));
+      if !v["size"].is_null() {
+        break v;
+      }
+      assert!(started.elapsed() < QUICK, "not drawn");
+    };
+    let last = format!("row:{}", rows - 1);
+    let row = layout["controls"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|v| v["key"] == last.as_str());
+    let row = row.unwrap_or_else(|| panic!("the jump does not come to {last}: {}", state(&mut self.c)["tree_top"]));
+    let edges = |r: &Value| [side(r, 1), side(r, 1) + side(r, 3)];
+    let ([top, bottom], [above, below]) = (edges(&row["rect"]), edges(&row["clip"]));
+    assert!(top >= above - 0.5 && bottom <= below + 0.5, "not at the end: {row}");
   }
 
   fn count(&mut self, limit: &Limit) -> Cost {
@@ -289,6 +317,7 @@ fn counts_with(pages: usize) -> Vec<Cost> {
     .ok(json!({"cmd": "sync_preview", "state": null, "reduced_motion": true}));
   run.width(1000.0);
   let counts = LIMITS.iter().map(|l| run.count(l)).collect();
+  run.at_end();
   stop(app, run.c);
   counts
 }
@@ -296,6 +325,10 @@ fn counts_with(pages: usize) -> Vec<Cost> {
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn an_action_builds_no_more_than_today() {
+  let never = NAMES
+    .iter()
+    .filter(|name| !LIMITS.iter().any(|l| l.rises.contains(name)));
+  assert_eq!(never.count(), 0, "a counter that never has to rise");
   let [many, few] = std::thread::scope(|s| {
     [3_000, 300]
       .map(|n| s.spawn(move || counts_with(n)))
