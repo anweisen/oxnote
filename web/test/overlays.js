@@ -942,6 +942,50 @@ const cases = {
     assert.deepEqual(await page.evaluate(() => window.__errors), []);
   },
 
+  async "the timer of a notice that is gone takes no other one away"(page) {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    // the timers of the notices, to end them here
+    await page.evaluate(async () => {
+      const { notice, solved } = await import("./notices.js");
+      const [set, clear] = [window.setTimeout, window.clearTimeout];
+      const stays = (window.__stays = new Map());
+      window.setTimeout = (run, ms, ...more) => {
+        const id = set(ms === 4000 ? () => {} : run, ms, ...more);
+        if (ms === 4000) stays.set(id, run);
+        return id;
+      };
+      window.clearTimeout = (id) => (stays.delete(id), clear(id));
+      window.__notice = notice;
+      window.__solved = solved;
+      notice("done", { about: "test" });
+    });
+    await page.hover(".notice");
+    await page.waitForFunction(() => !window.__stays.size);
+    // solved under the pointer, which leaves it as it takes no pointer any more
+    await page.evaluate(() => (window.__left = new Promise((done) => {
+      document.querySelector(".notice").addEventListener("pointerleave", done);
+      window.__solved("test");
+    })));
+    await page.mouse.move(1, 1);
+    await page.evaluate(() => window.__left);
+    assert.equal(await page.evaluate(() => window.__stays.size), 0, "no timer for what is gone");
+    await page.evaluate(() => {
+      window.__notice("not done", { problem: true, about: "test" });
+      for (const run of window.__stays.values()) run();
+    });
+    await page.waitForFunction(() => !document.querySelector(".notice.leaving"));
+    assert.deepEqual(await page.locator(".notice").allTextContents(), ["Not done"]);
+    // one that is still there leaves by itself
+    await page.evaluate(() => {
+      window.__solved("test");
+      window.__notice("done", { about: "test" });
+      for (const run of window.__stays.values()) run();
+    });
+    await page.waitForFunction(() => !document.querySelector(".notice"));
+    assert.deepEqual(errors, []);
+  },
+
   async "an error is seen and read out"(page) {
     await page.evaluate(() => {
       const status = document.getElementById("status");

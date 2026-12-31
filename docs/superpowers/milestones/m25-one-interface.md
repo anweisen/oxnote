@@ -13,7 +13,7 @@ revised the look.
 Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
 notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes.
 
-Pressing every control found three mistakes that are repaired (2026-12-31):
+Pressing every control found four mistakes that are repaired (2026-12-31):
 
 - Desktop: what was done on the sync or touch menu also reached the page below. A click on an entry left a dot of ink, the
   wheel scrolled the page and a pinch zoomed it. The menu only told the Windows canvas where it lies, not GPUI. All that
@@ -26,6 +26,8 @@ Pressing every control found three mistakes that are repaired (2026-12-31):
 - Desktop: Enter or Space on the settings button while Settings is open closed it and opened it again: the window toggled
   it when the key went down, the button itself when it came up. The keys now work it as any other button. Web: not
   affected, Settings is a dialog over the button.
+- Web: a result notice that was solved under the pointer set its timer again as the pointer left it. Four seconds later it
+  took away a new notice about the same thing, or threw. Desktop: not affected, no timer hangs on the pointer there.
 
 The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-2, M26-3 and M18-17.
 

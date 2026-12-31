@@ -65,7 +65,8 @@ function put(text, problem, about, action) {
   const entry = { el, text, problem, action, draw: () => draws.forEach((draw) => draw()) };
   entry.stay = () => {
     clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => leave(about), STAY_MS);
+    // the pointer also goes when the notice does
+    if (shown.get(about) === entry) entry.timer = setTimeout(() => leave(about, entry), STAY_MS);
   };
   if (action) {
     const button = document.createElement("button");
@@ -88,12 +89,12 @@ function put(text, problem, about, action) {
     };
     el.append(close);
   } else {
-    entry.stay();
     el.onpointerenter = () => clearTimeout(entry.timer);
     el.onpointerleave = entry.stay;
   }
   entry.draw();
   shown.set(about, entry);
+  if (!problem) entry.stay();
   if (old) old.el.replaceWith(el);
   else box.append(el);
 }
