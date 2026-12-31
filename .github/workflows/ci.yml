@@ -135,7 +135,8 @@ jobs:
           fi
 
   rust:
-    # the canvas tests draw in software and take as long as all others together on Linux
+    # the canvas tests draw in software and take as long as all others together on Linux; on Windows the tests of the
+    # store and the editor, which write many files, do
     name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -145,7 +146,8 @@ jobs:
         include:
           - { os: ubuntu-latest, part: canvas, tests: "-p oxnote-canvas" }
           - { os: ubuntu-latest, part: rest, tests: "--workspace --exclude oxnote-canvas" }
-          - { os: windows-latest, tests: "--workspace" }
+          - { os: windows-latest, part: notes, tests: "-p oxnote-store -p oxnote-editor" }
+          - { os: windows-latest, part: rest, tests: "--workspace --exclude oxnote-store --exclude oxnote-editor" }
           - { os: macos-latest, tests: "--workspace" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -162,10 +164,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - name: cargo fmt
-        if: matrix.part == 'rest'
+        if: matrix.os == 'ubuntu-latest' && matrix.part == 'rest'
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        if: matrix.part != 'canvas'
+        if: matrix.part != 'canvas' && matrix.part != 'notes'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         run: cargo test ${{ matrix.tests }} --locked
@@ -173,7 +175,7 @@ jobs:
           # fail instead of skipping the golden tests if lavapipe is missing
           OXNOTE_REQUIRE_GPU: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
       - name: check Windows icon
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'rest'
         run: |
           cargo build --locked -p oxnote-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
