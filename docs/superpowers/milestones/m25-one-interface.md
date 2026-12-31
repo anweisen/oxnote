@@ -11,7 +11,7 @@ revised the look.
 ### M25-1 Measure what there is
 
 Status: in progress. Type check of the web layer, layout tests of today's interface with its known errors, difficult
-notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes.
+notebooks, counters, every control pressed once, and today's numbers. Nothing visible changes but five repairs below.
 
 Pressing every control found five mistakes that are repaired (2026-12-31):
 

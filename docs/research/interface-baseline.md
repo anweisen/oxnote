@@ -254,6 +254,17 @@ hosts only roughly.
   first picture is there after 0.35 s.
 - Numbers with a large ± (first strokes and first pictures on the web, 10 values each) are only an order of magnitude.
 
+### What step 1 itself changed
+
+Step 1 repaired five mistakes in the app and added checks beside the code. The app before it (`c08c56e8`) against
+`c632afea`, 2026-12-31, groups `panels` and `pen`, notebooks `one-page` and `many-30000`, 5 whole rounds, both hosts, the
+web at both speeds: no median, tail, missed frame or amount of work further apart than the equal builds in every round,
+and the download is the same size. One row was unclear (desktop, menu of the sync button, work +0.2 ms); a second run
+of 10 rounds found no difference there.
+
+Not measured: the settings button and the choices of the pen pressure on the desktop now act when the key comes up, as
+all other buttons do, no longer when it goes down. By keyboard they answer later by the time the key is held.
+
 ### Web, processor at full speed
 
 | Notebook | Scenario | Median | 95 % | Worst | Missed | Work | Values |
