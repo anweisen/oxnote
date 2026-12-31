@@ -56,13 +56,9 @@ Also Abs. 1 Nr. 1 (only a licensee or other authorised user), Abs. 2 (informatio
 | Google Play | **"OxNotes"** (subtitle "private notebook") (`com.creativesapp.oxnotes`), notes/reminders/widgets app, 10+ downloads, updated 2026-10-16 | https://play.google.com/store/apps/details?id=com.creativesapp.oxnotes |
 | Web search | Top hit is the `bartl3by/OXNote` repo; near names: "Oxid Note" (macOS sticky notes in Rust), "Voxnote" (iOS transcription) | web search 2026-12-03 |
 | oxnote.com | **Registered** since 2016-11-02, expires 2027-11-02, registrar Gabia, Inc. (KR), NS `ns.domainca.com`; resolves to 121.254.178.238, serves a frameset page | https://rdap.org/domain/oxnote.com |
-| oxnote.app, oxnote.dev | Not found in Google Registry RDAP (404), likely free | https://pubapi.registry.google/rdap/domain/oxnote.app |
-| oxnote.io | WHOIS `whois.nic.io`: "Domain not found." | port 43 |
-| oxnote.org | Not found in PIR RDAP (404) | https://rdap.publicinterestregistry.org/rdap/domain/oxnote.org |
-| oxnote.de | DENIC WHOIS: "Status: free" | `whois.denic.de` |
 | Trademarks | **UNVERIFIED**: USPTO search API refused scripted access (405), no EUIPO/DPMA API reachable. Check by hand: EUIPO eSearch https://euipo.europa.eu/eSearch/ , DPMAregister https://register.dpma.de/DPMAregister/marke/basis , USPTO https://tmsearch.uspto.gov/ , WIPO Global Brand Database https://branddb.wipo.int/ (covers EU and DE marks too) | |
 
-Takeaway: registry names (crates, npm, PyPI) and `.app`/`.dev`/`.io`/`.de` are open; the GitHub handle and `.com` are taken; two other small note apps already use OXNote / OxNotes (an inactive GPL desktop app and a tiny Android app). Neither is evidence of a trademark, but both are same-category name collisions.
+Takeaway: registry names (crates, npm, PyPI) are open; the GitHub handle and `.com` are taken; two other small note apps already use OXNote / OxNotes (an inactive GPL desktop app and a tiny Android app). Neither is evidence of a trademark, but both are same-category name collisions.
 
 ## 4. On2Od ("onenote-spatial"): PARTLY, ink quality UNTESTED
 

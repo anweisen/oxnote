@@ -53,7 +53,7 @@ in steps, the page can be scrolled into nothing, a flick stops dead, and every p
 - Tests: unit tests for all pure logic; goldens on llvmpipe; desktop input through the M11-5 automation channel under
   Xvfb in CI; web through CDP in `web/test/smoke.js`. Real pen, touch and trackpad only on the Windows laptop (W-steps
   in the plan).
-- Performance is measured on the rdev Intel iGPU (`WGPU_ADAPTER_NAME=intel`) with
+- Performance is measured on an Intel iGPU (`WGPU_ADAPTER_NAME=intel`) with
   `cargo run --release -p oxnote-canvas --example bench -- --synthetic-large`, and end to end with the automation
   channel. M15 budgets stay: 100 % zoom mean <= 9.87 ms, full page mean <= 79.5 ms (M10 tightens both, below).
 - Item status changes in the milestone file in the commit that does the work.
@@ -189,7 +189,7 @@ through the same full render; a whole-page view runs the per-stroke coverage che
   cleared; otherwise (zero offset, read-only, error, cancel) they are shown again with their coverage links rebuilt.
   A page prepared again mid-drag keeps them hidden. Selected blocks (images, text, PDFs) keep the moving frame until
   the drop.
-- **Budgets** (rdev iGPU, `bench -- --synthetic-large`, 3 runs): 100 % zoom mean <= 8.97 ms (M9 figure) for plain
+- **Budgets** (Intel iGPU, `bench -- --synthetic-large`, 3 runs): 100 % zoom mean <= 8.97 ms (M9 figure) for plain
   and fit-to-curve ink; full page mean <= 37.7 ms (34.3 ms without coverage + 10 %) for both; a wet-only frame
   (cached page, growing stroke) mean <= 2.0 ms; upload time no more than 25 % above Task 6's baseline. End to end
   (automation channel, same machine and build): writing on the synthetic large notebook p95 input-to-present <=

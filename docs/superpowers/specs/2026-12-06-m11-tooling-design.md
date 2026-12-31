@@ -57,7 +57,7 @@ Build info: a tiny internal crate `oxnote-buildinfo` with a `build.rs` that call
 dependency, rejected) vs CI-only env vars (local builds would show nothing, which is exactly the stale-build case).
 
 Automation transport: loopback TCP with token (chosen; same on Windows and Linux, works from any language) vs named
-pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin (only the parent process can drive it).
+pipe / Unix socket (two code paths, socket path length limits) vs stdin (only the parent process can drive it).
 
 ## Design
 
@@ -154,7 +154,7 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   commit messages with `commit-msg`: only the commits new in this push (`before..after`) or PR (`base..head`); when
   the range is unknown (new branch, force push), only HEAD. History before M11 is never checked.
 - Ruling: until the user adds the `OXNOTE_PRIVATE_NAMES` secret, CI skips that check with the skipped line; the local
-  `.private-names` on rdev is filled from memory.
+  `.private-names` is filled by hand on each machine.
 
 ### Golden negative controls (M11-4)
 

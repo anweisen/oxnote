@@ -65,7 +65,7 @@ for translucent pens). Approaches, all keep instancing:
 **Pick: measure (a) and (b), ship the one that passes the goldens below within 10 % of today's frame time; (c) only if
 both fail.** M10-4's large-page fixture does not exist yet, so the task adds a synthetic large page to
 `crates/oxnote-canvas/examples/bench.rs` (about 20 000 strokes of 50-200 points over a 1500 x 20000 pt page, built in
-code). It compares against today's renderer on the same machine (llvmpipe on rdev; relative numbers only). The laptop
+code). It compares against today's renderer on the same machine (llvmpipe; relative numbers only). The laptop
 repeats the comparison on its GPU in the final check. Highlighters keep max blending. Blending stays in sRGB space (today's look);
 linear vs sRGB is compared against OneNote on the laptop at the end and becomes an M15 item if OneNote differs.
 

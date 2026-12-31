@@ -47,7 +47,7 @@ OneNote reads as "broken import", even when every point is in the right place.
 - Store format rules (`specs/2026-12-04-m2-store-design.md`): new fields optional, older folders load unchanged.
   Any new field that affects replay bumps `SNAPSHOT_FORMAT` (`CLAUDE.md` gotcha). The test
   `snapshot_format_reviewed_for_every_op_and_field` lists only `Op` fields; M15 extends it to `Stroke` and `InkPoint`.
-- Goldens run on llvmpipe; performance is measured on the rdev Intel iGPU (`WGPU_ADAPTER_NAME`) with
+- Goldens run on llvmpipe; performance is measured on an Intel iGPU (`WGPU_ADAPTER_NAME`) with
   `bench -- --synthetic-large`. Budget: 100 % zoom frame time at most 10 % above the M9 figure (8.97 ms), full page no
   worse than the M9 figure (72.3 ms) plus 10 %.
 - Oracle measurements need the Windows laptop with OneNote, some with the user and a pen.

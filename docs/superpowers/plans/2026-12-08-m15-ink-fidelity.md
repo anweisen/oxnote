@@ -202,7 +202,7 @@ Page space, not screen space: the scene is built once per page (builder check 1)
 
 ### Task 4: Oracle positions in the probe, width measuring tool (M15-4; prerequisite of M15-2/M15-3)
 
-No `dotnet` on rdev: write the C#, rely on CI's harness fast tier to build it; say so in the report.
+No `dotnet` on the dev machine: write the C#, rely on CI's harness fast tier to build it; say so in the report.
 
 **Files:** `tools/onenote-harness/Probe.cs` (`ProbePage.ImageRects`, `InkRects`: `List<double[]>?`, `[x, y, w, h]` pt),
 `OneNoteOracle.cs` (`Leaf`: for `one:Image` and `one:InkDrawing` that are direct children of `one:Page`, read
