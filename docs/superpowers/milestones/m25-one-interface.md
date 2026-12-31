@@ -38,7 +38,7 @@ The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.js
 
 ### M25-2 Values
 
-Status: in progress. Crate `oxnote-ui`; colours, sizes, motion and icon paths once, CSS and icons of the web generated, a guard
+Status: done (2026-12-31). Crate `oxnote-ui`; colours, sizes, motion and icon paths once, CSS and icons of the web generated, a guard
 against new values in the shells.
 
 Done: the crate; the web's values and icons made from it at the build (`web/pkg/values.css`, `web/pkg/values.js`); the
@@ -46,7 +46,7 @@ desktop reads the same colours, icons, line, icon size and corners, so both have
 refuses a colour or an icon path in a shell that is not in its list of exceptions. Selected is `on` on `sel` on both, without
 the desktop's line below it. An icon of 18 px instead of 17 does not make the bars of the desktop wider: the gap before a
 name is 4 px, and a control without a name has 6 px beside its icon.
-Open: the review of the step. The size of a control for a finger is still 40 px on the web, not 44.
+The size of a control for a finger is still 40 px on the web, not 44: with the layout plan (M25-3).
 
 ### M25-3 Layout plan
 
@@ -79,6 +79,7 @@ both hosts; "keys" means Enter or Space on the control):
 ### M25-4 Simple components and gallery
 
 Status: open. Button, toggle, choice, tooltip, menu, card, notice; tool bar and title bar are built from them.
+The icons of the desktop are looked up by a hash of their path each time a control is built (`glyph.rs`): by `Icon` instead.
 
 Decided once here as well:
 
