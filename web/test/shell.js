@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { cpus } = require("node:os");
 
 const section = (id, label = id) => ({ id, label, depth: 0 });
 const pagesOf = (id, count) => Array.from({ length: count }, (_, i) => ({ id: id + i, label: id + i, depth: 1 }));
@@ -684,20 +685,21 @@ const chosen = (name) => {
 };
 chosen.any = false;
 
-// runs `cases` a few at a time, of them those that are chosen
+// runs `cases` a few at a time, no more than the machine has processors, of them those that are chosen
 async function runCases(cases, tools) {
   const runs = Object.entries(cases).filter(([name]) => chosen(name));
   const next = async () => {
     for (let run = runs.shift(); run; run = runs.shift()) {
       const [name, body] = run;
       const page = await tools.start();
-      page.setDefaultTimeout(10000);
+      // a wait ends as soon as it can: this long only on a machine that is held up
+      page.setDefaultTimeout(30000);
       const failed = await body(page, tools).then(() => null, (e) => e);
       tools.check(!failed, failed ? `${name}: ${failed.message}` : name);
       await page.close();
     }
   };
-  await Promise.all(Array.from({ length: 6 }, next));
+  await Promise.all(Array.from({ length: Math.min(6, cpus().length) }, next));
 }
 
 module.exports = (tools) => runCases({

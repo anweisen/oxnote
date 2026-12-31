@@ -2963,6 +2963,7 @@ server.listen(0, async () => {
     check(/<link rel="icon"/.test(html), "index.html declares an icon, so browsers do not ask for /favicon.ico");
     check(missing.length === 0, `the server was asked for no missing file${missing.length ? `: ${missing.join(" ")}` : ""}`);
   } finally {
+    const { chosen } = require("./shell.js");
     if (process.env.CASE) check(chosen.any, `CASE=${process.env.CASE} is the name of something that ran`);
     await browser.close();
     server.close();
