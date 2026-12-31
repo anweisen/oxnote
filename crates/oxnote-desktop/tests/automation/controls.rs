@@ -1,6 +1,7 @@
 //! Every control of `oxnote-editor/contracts/controls.json` is pressed in every way it has, and does what the list says
 //! and nothing else. The rules are those of `web/test/controls.js`, in the same words. A control that is not in the
-//! list fails, and one of the list that is never seen.
+//! list fails, and one of the list that is never seen. What lies over a control and is not painted is caught here: the
+//! press does not arrive. Linux only, as the layout test: elsewhere the system has the window buttons.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,8 @@ use oxnote_editor::{Editor, PdfInsert};
 use super::*;
 
 const PAUSE: Duration = Duration::from_secs(3);
+const KEYS: [&str; 2] = ["enter", "space"];
+const PAGES: [&str; 4] = ["One", "Two", "Three", "Lecture"];
 const OTHERS: [Uuid; 2] = [Uuid::from_u128(0xaaaa), Uuid::from_u128(0xbbbb)];
 
 struct Control {
@@ -23,6 +26,46 @@ struct Control {
   focus: [String; 2],
   also: Vec<String>,
   disabled: bool,
+  /// What the members of a kind choose, in the order they have.
+  values: Vec<Value>,
+}
+
+impl Control {
+  fn ways(&self) -> impl Iterator<Item = String> {
+    self.press.iter().map(|how| format!("{}/{how}", self.name))
+  }
+
+  /// What `key` chooses, one of a kind.
+  fn value(&self, key: &str) -> Value {
+    let part = &key[self.key.len()..];
+    match part.parse::<usize>() {
+      Ok(i) if self.values.is_empty() => json!(PAGES[i - 1]),
+      Ok(i) => self.values.get(i).cloned().unwrap_or_default(),
+      Err(_) => json!(part),
+    }
+  }
+
+  fn by_keys(&self) -> bool {
+    !self.disabled && self.press.iter().any(|how| KEYS.contains(&how.as_str()))
+  }
+}
+
+/// The part of the window that is there in a state, beside the bars.
+fn part_of(state: &str) -> &str {
+  match state {
+    "list" | "touch-menu" => state,
+    "settings" | "appearance" | "writing" => "settings",
+    "problem" | "failure" | "close-error" => "messages",
+    _ if state.ends_with("-menu") => "sync-menu",
+    _ if state.ends_with("panel") => "panel",
+    _ => "bars",
+  }
+}
+
+/// Whether a control of the state `own` can be there in `state`.
+fn there(own: &str, state: &str) -> bool {
+  let rare = own.starts_with("retry-") || own.starts_with("seen-");
+  own == state || part_of(own) == "bars" || part_of(own) == part_of(state) && !rare
 }
 
 fn text(v: &Value) -> String {
@@ -59,6 +102,7 @@ fn listed(contract: &Value, layout: &Value) -> Vec<Control> {
         focus: [focus[0].clone(), focus.last().unwrap().clone()],
         also: texts(&c["also"]),
         disabled: c["disabled"] == true,
+        values: c["values"].as_array().cloned().unwrap_or_default(),
       })
     });
   here.collect()
@@ -72,7 +116,7 @@ fn is_of(key: &str, family: &str) -> bool {
 fn notebook(dir: &Path) -> (PathBuf, PageId) {
   let path = dir.join("controls.oxnote");
   let mut nb = Notebook::new("Controls");
-  let pages: Vec<_> = ["One", "Two", "Three", "Lecture"].map(Page::new).into();
+  let pages: Vec<_> = PAGES.map(Page::new).into();
   let ids: Vec<_> = pages.iter().map(|p| p.id).collect();
   nb.entries.push(SectionEntry::Section(Section {
     id: SectionId::new(),
@@ -99,6 +143,8 @@ struct Test {
   conflicts: i64,
   /// What is drawn, until the next request changes it.
   drawn: Option<Drawn>,
+  /// Nothing can be written for now.
+  closed: Option<ClosedLog>,
 }
 
 /// Per control its place and what is let through of it.
@@ -125,6 +171,7 @@ impl Test {
     loop {
       let v = self.ask(json!({"cmd": "read_layout"}));
       if !v["size"].is_null() {
+        assert_eq!(v["unprobed"], json!([]), "takes a click and is not in the layout");
         let controls = v["controls"].as_array().unwrap().iter();
         let drawn: Drawn = controls
           .map(|v| (text(&v["key"]), [v["rect"].clone(), v["clip"].clone()]))
@@ -217,12 +264,13 @@ impl Test {
         }),
       ),
       ("dock", json!(text(&s["appearance"]["dock"]).to_lowercase())),
-      ("language", settings["language"].clone()),
+      ("language", json!(settings["language"].as_str().unwrap_or("system"))),
       ("page", s["page"].clone()),
       ("folded", s["folded"].clone()),
       ("rows", s["tree_rows"].clone()),
       ("view", view),
-      ("edits", s["undone"].clone()),
+      ("edits", s["edits"].clone()),
+      ("undone", s["undone"].clone()),
       ("selection", s["selection_count"].clone()),
       ("seen", s["sync_state"].clone()),
       ("asked", s["asked"].clone()),
@@ -252,6 +300,10 @@ impl Test {
 
   /// Brings the app into the state of `control`, from wherever the press before left it.
   fn enter(&mut self, control: &Control, how: &str) {
+    if self.closed.take().is_some() && self.state()["page"].is_null() {
+      self.ask(json!({"cmd": "open", "path": self.notebook}));
+      self.idle();
+    }
     let list = matches!(control.state.as_str(), "list");
     let state = if list { "list" } else { "plain" };
     let width = if matches!(control.state.as_str(), "narrow" | "more") {
@@ -329,7 +381,10 @@ impl Test {
         self.ask(json!({"cmd": "refreshed", "error": "A failure"}));
       }
       "close-error" => {
-        self.ask(json!({"cmd": "notice", "message": "Not closed", "close": true}));
+        self.closed = Some(ClosedLog::new(&self.notebook));
+        pen_stroke(&mut self.c, json!({}));
+        self.click("close:0", "click");
+        until_state(&mut self.c, "give_up_open", json!(true));
       }
       other => panic!("no way to {other}"),
     }
@@ -381,8 +436,15 @@ impl Test {
   }
 }
 
-/// Whether what the list names came, and the name of what it changed.
-fn met(effect: &str, before: &Read, now: &Read) -> (bool, String) {
+fn equal(a: &Value, b: &Value) -> bool {
+  match (a.as_f64(), b.as_f64()) {
+    (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+    _ => a == b,
+  }
+}
+
+/// Whether what the list names came, and the name of what it changed. `one`: what this one of a kind chooses.
+fn met(effect: &str, one: Option<&Value>, before: &Read, now: &Read) -> (bool, String) {
   let (verb, rest) = effect.split_once(':').unwrap_or((effect, ""));
   let (key, value) = rest.split_once('=').unwrap_or((rest, "*"));
   let key = match verb {
@@ -393,11 +455,19 @@ fn met(effect: &str, before: &Read, now: &Read) -> (bool, String) {
   };
   let (old, new) = (&before[key], &now[key]);
   let shown = !matches!(new, Value::Null | Value::Bool(false));
-  let right = value == "*" || new == value;
+  let right = match one {
+    Some(one) => equal(new, one),
+    None => value == "*" || new == value,
+  };
   let came = new != old
     && match verb {
-      "edits" => true,
-      "asks" => new.as_array().and_then(|v| v.last()) == Some(&json!(rest)),
+      // a step that undo takes back as one
+      "edits" => new.as_u64() == old.as_u64().map(|n| n + 1),
+      "asks" => {
+        let mut wanted = old.as_array().unwrap().clone();
+        wanted.push(json!(rest));
+        *new == Value::Array(wanted)
+      }
       "tool" => new == rest,
       "opens" => shown && right,
       "closes" => !shown,
@@ -414,11 +484,33 @@ struct Outcome {
   others: Vec<(&'static str, String)>,
   /// The names of the place that has the focus.
   focus: Vec<String>,
+  menu: Value,
 }
 
-fn press(t: &mut Test, control: &Control, key: &str, how: &str) -> Result<Outcome, &'static str> {
+/// The names of the place that has the focus; `key`: of the control that was pressed.
+fn focused(s: &Value, key: &str) -> Vec<String> {
+  let name = |v: &str| v.split(':').next().unwrap().replace("_button", "");
+  let mut names = match (s["focus_key"].as_str(), s["focus"].as_str()) {
+    (_, Some("card")) => vec!["menu".into()],
+    (_, Some("tree")) => vec!["list".into()],
+    (_, Some("viewer")) => vec!["page".into()],
+    (Some(on), _) => {
+      let mut names = vec![name(on)];
+      names.extend((on == key).then(|| "self".into()));
+      names
+    }
+    (None, Some(on)) => vec![name(on)],
+    (None, None) => vec!["nothing".into()],
+  };
+  if s["in_settings"] == true {
+    names.push("in-settings".into());
+  }
+  names
+}
+
+fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Value>) -> Result<Outcome, &'static str> {
   let (before, _) = t.read();
-  let by_key = matches!(how, "enter" | "space");
+  let by_key = KEYS.contains(&how);
   let at = if by_key {
     if !t.reach(control, key) {
       return Err("tab");
@@ -439,7 +531,7 @@ fn press(t: &mut Test, control: &Control, key: &str, how: &str) -> Result<Outcom
   let mut ms = 0.0;
   let mut came = control.effect == "nothing";
   while !came && start.elapsed() < PAUSE {
-    came = met(&control.effect, &before, &t.read().0).0;
+    came = met(&control.effect, one, &before, &t.read().0).0;
     ms = start.elapsed().as_secs_f64() * 1000.0;
   }
   if how == "long" {
@@ -449,51 +541,43 @@ fn press(t: &mut Test, control: &Control, key: &str, how: &str) -> Result<Outcom
   let (now, s) = t.read();
   let mut own = String::new();
   if control.effect != "nothing" {
-    let (still, name) = met(&control.effect, &before, &now);
+    let (still, name) = met(&control.effect, one, &before, &now);
     (came, own) = (came && still, name);
   }
   // the same read in another way
-  let same = |k: &str| own == "tool" && matches!(k, "color" | "width" | "pressure");
+  let same = |k: &str| match own.as_str() {
+    "tool" => matches!(k, "color" | "width" | "pressure"),
+    "edits" => k == "undone",
+    _ => false,
+  };
   let others = now
     .keys()
     .copied()
     .filter(|k| *k != own && now[k] != before[k] && !same(k))
     .map(|k| (k, format!("{} -> {}", before[k], now[k])));
-  let mut focus = match (s["focus_key"].as_str(), s["focus"].as_str()) {
-    (_, Some("card")) => vec!["menu".into()],
-    (_, Some("tree")) => vec!["list".into()],
-    (_, Some("viewer")) | (None, None) => vec!["page".into()],
-    (Some(on), _) => {
-      let mut names = vec![on.split(':').next().unwrap().to_owned()];
-      names.extend((on == key).then(|| "self".into()));
-      names
-    }
-    (None, Some(name)) => vec![name.split(':').next().unwrap().replace("_button", "")],
-  };
-  if s["settings_open"] == true && !matches!(focus[0].as_str(), "page" | "settings") {
-    focus.push("in-settings".into());
-  }
   Ok(Outcome {
     ms,
     came,
     value: now.get(own.as_str()).cloned().unwrap_or_default(),
     others: others.collect(),
-    focus,
+    focus: focused(&s, key),
+    menu: now["menu"].clone(),
   })
 }
 
-/// Apps that share the list.
+/// Apps at the same time.
 const APPS: usize = 4;
+/// Controls of one state that an app gets: the next ones have a new one, so none depends on many before it.
+const GROUP: usize = 8;
 
 #[derive(Default)]
 struct Found {
   issues: BTreeMap<String, String>,
   times: Vec<(f64, String)>,
-  pressed: BTreeSet<String>,
+  tried: BTreeSet<String>,
 }
 
-/// Takes one control after the other, until all are pressed.
-fn press_all(controls: &[Control], only: &str, next: &AtomicUsize) -> Found {
+fn start() -> (TempDir, App, Test) {
   let dir = TempDir::new("controls");
   let (path, shared) = notebook(&dir);
   let env = [
@@ -505,127 +589,202 @@ fn press_all(controls: &[Control], only: &str, next: &AtomicUsize) -> Found {
   let (app, mut c) = start_fixture_env(&dir, &path, &env);
   c.ok(json!({"cmd": "catch_asks"}));
   c.ok(json!({"cmd": "sync_preview", "reduced_motion": true}));
-  let mut t = Test {
+  let t = Test {
     c,
     notebook: path,
     shared,
     conflicts: 0,
     drawn: None,
+    closed: None,
   };
+  (dir, app, t)
+}
+
+/// Takes one group after the other, until all are pressed.
+fn press_all(controls: &[Control], groups: &[&[Control]], next: &AtomicUsize) -> Found {
   let mut found = Found::default();
-  let Found { issues, times, pressed } = &mut found;
-  while let Some(control) = controls.get(next.fetch_add(1, Ordering::Relaxed)) {
-    if !control.name.contains(only) {
-      continue;
-    }
-    let mut fail = |how: &str, rule: &str, what: String| {
-      issues.insert(format!("{}/{how}/{rule}", control.name), what);
-    };
-    for how in &control.press {
-      t.enter(control, how);
-      let seen = t.look();
-      let exact = |key: &str| controls.iter().any(|c| c.key == key && c.state == control.state);
-      let listed = |key: &&String| controls.iter().any(|c| is_of(key, &c.key)) || key.as_str() == "sync-panel";
-      let new: Vec<_> = seen.keys().filter(|key| !listed(key)).collect();
-      assert!(new.is_empty(), "{}: not in the list: {new:?}", control.name);
-      let mine = |key: &&String| is_of(key, &control.key) && (control.key == **key || !exact(key));
-      let mut keys: Vec<_> = seen.keys().filter(mine).cloned().collect();
-      // the first page is the open one
-      let rows = control.effect == "toggles:page=*";
-      if rows && !keys.is_empty() {
-        keys.remove(0);
+  while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
+    let (_dir, app, mut t) = start();
+    for control in *group {
+      for how in &control.press {
+        found.tried.insert(format!("{}/{how}", control.name));
+        press_each(&mut t, controls, control, how, &mut found);
       }
-      if keys.is_empty() {
-        fail(how, "missing", String::new());
+    }
+    t.closed = None;
+    stop(app, t.c);
+  }
+  found
+}
+
+/// Presses the control in one way, and all of its kind.
+fn press_each(t: &mut Test, controls: &[Control], control: &Control, how: &str, found: &mut Found) {
+  let Found { issues, times, .. } = found;
+  let mut fail = |rule: &str, what: String| {
+    issues.insert(format!("{}/{how}/{rule}", control.name), what);
+  };
+  let exact = |key: &str| controls.iter().any(|c| c.key == key && c.state == control.state);
+  let mine = |key: &&String| is_of(key, &control.key) && (control.key == **key || !exact(key));
+  let listed = |key: &&String| {
+    let here = |c: &Control| is_of(key, &c.key) && there(&c.state, &control.state);
+    controls.iter().any(here) || part_of(&control.state) == "panel" && *key == "sync-panel"
+  };
+  let family = control.effect.ends_with("=*");
+  let rows = control.effect == "toggles:page=*";
+  let mut n = 1;
+  let mut i = 0;
+  while i < n {
+    t.enter(control, how);
+    let seen = t.look();
+    let new: Vec<_> = seen.keys().filter(|key| !listed(key)).collect();
+    assert!(new.is_empty(), "{}: not in the list: {new:?}", control.name);
+    let mut keys: Vec<_> = seen.keys().filter(mine).cloned().collect();
+    // the first page is the open one
+    if rows && !keys.is_empty() {
+      keys.remove(0);
+    }
+    let Some(key) = keys.get(i) else {
+      return fail("missing", String::new());
+    };
+    if family {
+      n = keys.len();
+      if !rows && n != control.values.len() {
+        fail("count", n.to_string());
+      }
+    }
+    i += 1;
+    // a choice is made from another one
+    if family && !rows {
+      t.click(&keys[i % n], "click");
+      t.enter(control, how);
+    } else if let Some((choice, value)) = control.effect.strip_prefix("toggles:").and_then(|e| e.split_once('='))
+      && t.read().0.iter().any(|(k, v)| *k == choice && v == value)
+    {
+      let other = controls.iter().find(|c| {
+        c.state == control.state && c.key != control.key && c.effect.starts_with(&format!("toggles:{choice}="))
+      });
+      t.click(&other.unwrap().key, "click");
+      t.enter(control, how);
+    }
+    // Tab goes past what is off
+    if control.disabled {
+      if t.reach(control, key) {
+        fail("enabled", String::new());
+      }
+      t.ask(json!({"cmd": "tab_to", "key": "page"}));
+    }
+    let one = family.then(|| control.value(key));
+    let outcome = match press(t, control, key, how, one.as_ref()) {
+      Ok(outcome) => outcome,
+      Err(rule) => {
+        fail(rule, key.clone());
         continue;
       }
-      let family = control.effect.ends_with("=*");
-      // the first way presses all of a kind, the others one
-      let n = if family && matches!(how.as_str(), "click" | "touch") {
-        keys.len()
-      } else {
-        1
-      };
-      let mut values = Vec::new();
-      for (i, key) in keys.iter().enumerate().take(n) {
-        if i > 0 {
-          t.enter(control, how);
-        }
-        // a choice is made from another one
-        if family && !rows {
-          t.click(&keys[(i + 1) % keys.len()], "click");
-          t.enter(control, how);
-        } else if let Some((choice, value)) = control.effect.strip_prefix("toggles:").and_then(|e| e.split_once('='))
-          && t.read().0.iter().any(|(k, v)| *k == choice && v == value)
-        {
-          let other = controls.iter().find(|c| {
-            c.state == control.state && c.key != control.key && c.effect.starts_with(&format!("toggles:{choice}="))
-          });
-          t.click(&other.unwrap().key, "click");
-          t.enter(control, how);
-        }
-        // Tab goes past what is off
-        if control.disabled {
-          if t.reach(control, key) {
-            fail(how, "enabled", String::new());
-          }
-          t.ask(json!({"cmd": "tab_to", "key": "page"}));
-        }
-        let outcome = match press(&mut t, control, key, how) {
-          Ok(outcome) => outcome,
-          Err(rule) => {
-            fail(how, rule, String::new());
-            continue;
-          }
-        };
-        pressed.insert(control.name.clone());
-        if !outcome.came {
-          fail(how, "effect", outcome.value.to_string());
-        } else {
-          times.push((outcome.ms, format!("{}/{how}", control.name)));
-        }
-        if family {
-          if values.contains(&outcome.value) {
-            fail(how, "same", outcome.value.to_string());
-          }
-          values.push(outcome.value);
-        }
-        for (other, what) in outcome.others {
-          let menu = other == "menu" && control.state.ends_with("-menu");
-          if !menu && !control.also.iter().any(|v| v == other) {
-            fail(how, &format!("other:{other}"), what);
-          }
-        }
-        let wanted = &control.focus[usize::from(matches!(how.as_str(), "enter" | "space"))];
-        if !outcome.focus.contains(wanted) {
-          fail(how, "focus", outcome.focus.join(","));
-        }
+    };
+    if outcome.came {
+      times.push((outcome.ms, format!("{}/{how}", control.name)));
+    } else {
+      fail("effect", format!("{key} {}", outcome.value));
+    }
+    // a command closes the menu it is in
+    let command = control.state.ends_with("-menu") && !control.disabled;
+    if command && outcome.menu != Value::Null {
+      fail("menu", outcome.menu.to_string());
+    }
+    for (other, what) in outcome.others {
+      if !(command && other == "menu" || control.also.iter().any(|v| v == other)) {
+        fail(&format!("other:{other}"), what);
       }
     }
+    let wanted = &control.focus[usize::from(KEYS.contains(&how))];
+    if !outcome.focus.contains(wanted) {
+      fail(&format!("focus={}", outcome.focus[0]), key.clone());
+    }
   }
-  stop(app, t.c);
-  found
+}
+
+/// The lists as both hosts read them. Checked here for what is only said of the desktop.
+fn contracts() -> (Value, Vec<Control>) {
+  let contract: Value = serde_json::from_str(include_str!("../../../oxnote-editor/contracts/controls.json")).unwrap();
+  let layout: Value = serde_json::from_str(include_str!("../../../oxnote-editor/contracts/layout.json")).unwrap();
+  let controls = listed(&contract, &layout);
+  let mut ways = BTreeSet::new();
+  for way in controls.iter().flat_map(Control::ways) {
+    assert!(ways.insert(way.clone()), "twice in the list: {way}");
+  }
+  for c in contract["controls"].as_array().unwrap() {
+    let only = c["only"].as_str().unwrap_or("web");
+    assert!(matches!(only, "web" | "desktop"), "no such host: {c}");
+  }
+  for v in contract["left_out"].as_array().unwrap() {
+    let host = text(&v["host"]);
+    assert!(matches!(host.as_str(), "web" | "desktop" | "both"), "no such host: {v}");
+    let file = Path::new("../..").join(text(&v["by"][0]));
+    let there = || std::fs::read_to_string(&file).unwrap().contains(&text(&v["by"][1]));
+    assert!(host == "web" || there(), "no longer there: {v}");
+  }
+  // what the layout knows is pressed too
+  for v in layout["controls"].as_array().unwrap() {
+    let pressed = |key: &str| controls.iter().any(|c| c.key == key);
+    assert!(
+      v["region"] == true || v["desktop"].as_str().is_none_or(pressed),
+      "not pressed: {v}"
+    );
+  }
+  (contract, controls)
+}
+
+/// The mistakes that are known, as `control@state/way/rule`.
+fn known(contract: &Value, controls: &[Control]) -> BTreeSet<String> {
+  let mut known = BTreeSet::new();
+  for k in contract["known"].as_array().unwrap() {
+    let host = text(&k["host"]);
+    assert!(matches!(host.as_str(), "web" | "desktop"), "no such host: {k}");
+    assert!(!text(&k["why"]).is_empty(), "no reason: {k}");
+    for (id, how) in texts(&k["ids"])
+      .iter()
+      .flat_map(|id| texts(&k["press"]).into_iter().map(move |how| (id, how)))
+      .filter(|_| host == "desktop")
+    {
+      let way = format!("{id}/{how}");
+      assert!(
+        controls.iter().any(|c| c.ways().any(|v| v == way)),
+        "not pressed: {way}"
+      );
+      assert!(
+        known.insert(format!("{way}/{}", text(&k["rule"]))),
+        "known twice: {way}"
+      );
+    }
+  }
+  known
 }
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn every_control_does_what_it_says() {
-  let contract: Value = serde_json::from_str(include_str!("../../../oxnote-editor/contracts/controls.json")).unwrap();
-  let layout: Value = serde_json::from_str(include_str!("../../../oxnote-editor/contracts/layout.json")).unwrap();
-  let controls = listed(&contract, &layout);
+  let (contract, controls) = contracts();
+  let known = known(&contract, &controls);
   let only = std::env::var("OXNOTE_CONTROL").unwrap_or_default();
+  let part = |key: &str| key.contains(&only);
+  // of one state each
+  let states = controls.chunk_by(|a, b| a.state == b.state);
+  let groups: Vec<_> = states
+    .flat_map(|of| of.chunks(GROUP))
+    .filter(|group| group.iter().any(|c| part(&c.name)))
+    .collect();
   let next = AtomicUsize::new(0);
   let found = std::thread::scope(|s| {
-    let apps = [(); APPS].map(|()| s.spawn(|| press_all(&controls, &only, &next)));
+    let apps = [(); APPS].map(|()| s.spawn(|| press_all(&controls, &groups, &next)));
     apps.map(|app| app.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
   });
   let mut issues = BTreeMap::new();
   let mut times = Vec::new();
-  let mut pressed = BTreeSet::new();
+  let mut tried = BTreeSet::new();
   for found in found {
     issues.extend(found.issues);
     times.extend(found.times);
-    pressed.extend(found.pressed);
+    tried.extend(found.tried);
   }
   times.sort_by(|a, b| b.0.total_cmp(&a.0));
   let slowest = times.iter().take(12).map(|(ms, what)| format!("{what} {ms:.0}"));
@@ -633,49 +792,81 @@ fn every_control_does_what_it_says() {
     "ms until the effect is there, slowest first: {}",
     slowest.collect::<Vec<_>>().join(", ")
   );
-  let mut known = BTreeSet::new();
-  for k in contract["known"]
-    .as_array()
-    .unwrap()
-    .iter()
-    .filter(|k| k["host"] == "desktop")
-  {
-    assert!(!text(&k["why"]).is_empty(), "no reason: {k}");
-    for (id, how) in texts(&k["ids"])
-      .iter()
-      .flat_map(|id| texts(&k["press"]).into_iter().map(move |how| (id, how)))
-    {
-      known.insert(format!("{id}/{how}/{}", text(&k["rule"])));
-    }
-  }
   let list = |v: Vec<String>| v.iter().map(|v| format!("\n  {v}")).collect::<String>();
   let new = issues
     .iter()
     .filter(|(key, _)| !known.contains(*key))
     .map(|(key, what)| format!("{key} {what}"));
   let new = list(new.collect());
-  let part = |key: &&String| key.contains(&only);
-  let gone = list(
-    known
-      .iter()
-      .filter(part)
-      .filter(|key| !issues.contains_key(*key))
-      .cloned()
-      .collect(),
-  );
-  let named = issues
-    .keys()
-    .map(|key| key.split('/').next().unwrap())
-    .collect::<BTreeSet<_>>();
-  let all = controls.iter().map(|c| &c.name).filter(part);
-  let never = list(
-    all
-      .filter(|n| !pressed.contains(*n) && !named.contains(n.as_str()))
-      .cloned()
-      .collect(),
-  );
+  let was = |key: &&String| tried.contains(key.rsplit_once('/').unwrap().0) && !issues.contains_key(*key);
+  let gone = list(known.iter().filter(was).cloned().collect());
+  let all = controls.iter().flat_map(Control::ways);
+  let never = list(all.filter(|way| only.is_empty() && !tried.contains(way)).collect());
   assert!(
     new.is_empty() && gone.is_empty() && never.is_empty(),
     "not known:{new}\nno longer there:{gone}\nnever pressed:{never}\n"
   );
+}
+
+/// Presses Tab until it is where it began, and answers with the names of the places in between.
+fn walk(t: &mut Test, controls: &[Control], state: &str) -> BTreeSet<String> {
+  t.look();
+  let stop = |t: &mut Test| {
+    let s = t.state();
+    let on = s["focus_key"].as_str().or(s["focus"].as_str());
+    on.unwrap_or_else(|| panic!("Tab goes nowhere")).to_owned()
+  };
+  let mut stops: Vec<String> = Vec::new();
+  loop {
+    t.key("tab");
+    let on = stop(t);
+    if stops.first() == Some(&on) {
+      break;
+    }
+    assert!(!stops.contains(&on), "Tab is held at {on}: {stops:?}");
+    stops.push(on);
+  }
+  t.key("shift-tab");
+  assert_eq!(stop(t), stops[stops.len() - 1], "Shift+Tab does not go back");
+  let name = |on: &String| match on.as_str() {
+    "tree" => "tree".to_owned(),
+    "viewer" => "page".to_owned(),
+    on => {
+      let own = controls.iter().find(|c| is_of(on, &c.key) && there(&c.state, state));
+      let own = own.unwrap_or_else(|| panic!("Tab comes to what is not in the list: {on}"));
+      own.name.split('@').next().unwrap().to_owned()
+    }
+  };
+  stops.iter().map(name).collect()
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn tab_goes_to_every_control_and_on() {
+  let (_, controls) = contracts();
+  let (_dir, app, mut t) = start();
+  let wanted = |states: &[&str]| {
+    let of = controls
+      .iter()
+      .filter(|c| states.contains(&c.state.as_str()) && c.by_keys());
+    of.map(|c| match c.name.split('@').next().unwrap() {
+      "row" | "section" => "tree".to_owned(),
+      id => id.to_owned(),
+    })
+    .collect::<BTreeSet<_>>()
+  };
+  let missed = |all: BTreeSet<String>, stops: &BTreeSet<String>| {
+    let missed: Vec<_> = all.difference(stops).cloned().collect();
+    assert!(missed.is_empty(), "Tab does not come to {missed:?}: {stops:?}");
+  };
+  t.ask(json!({"cmd": "layout", "state": "list", "double": false, "lost": false}));
+  t.ask(json!({"cmd": "resize", "width": 1280, "height": 800}));
+  t.ask(json!({"cmd": "tool", "name": "pen"}));
+  t.idle();
+  let stops = walk(&mut t, &controls, "list");
+  missed(wanted(&["plain", "list"]), &stops);
+  t.open("settings:0", "enter");
+  let stops = walk(&mut t, &controls, "settings");
+  missed(wanted(&["plain", "settings", "appearance", "writing"]), &stops);
+  stop(app, t.c);
 }

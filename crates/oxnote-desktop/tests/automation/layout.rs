@@ -101,7 +101,11 @@ impl Pixels {
     let Some(bgr) = self.bgrx.get(at..at + 3).filter(|_| x < self.width) else {
       return false;
     };
-    (0..3).all(|i| i64::from(bgr[2 - i]).abs_diff(mark[i].as_i64().unwrap()) <= 2)
+    let rgb = [2, 1, 0].map(|i| f64::from(bgr[i]));
+    let mark = [0, 1, 2].map(|i| mark[i].as_f64().unwrap());
+    let is = |light: f64| (0..3).all(|i| (rgb[i] - mark[i] * light).abs() <= 2.0);
+    // the shadow of a menu beside it covers nothing
+    is(1.0) || is((rgb.iter().sum::<f64>() / mark.iter().sum::<f64>()).clamp(0.75, 1.0))
   }
 }
 
@@ -185,8 +189,18 @@ struct Area {
   region: bool,
   rect: [f64; 4],
   clip: [f64; 4],
-  covered: bool,
+  /// Something else is seen in its middle: whether that is what lies over the page.
+  covered: Option<bool>,
   cut: bool,
+  /// Belongs to what the state opened.
+  own: bool,
+}
+
+impl Area {
+  fn name(&self) -> String {
+    let part = if self.part.is_empty() { "" } else { "#" };
+    format!("{}{part}{}", self.id, self.part)
+  }
 }
 
 /// The middle of what the clip and the window leave of an area.
@@ -200,14 +214,16 @@ fn seen(rect: &[f64; 4], clip: &[f64; 4], window: &[f64; 4]) -> Option<[f64; 2]>
   Some([side(0)?, side(1)?])
 }
 
-/// How far two areas to hit share a place, as far as they are seen.
-fn overlap(a: &Area, b: &Area) -> f64 {
+/// The place that two areas to hit share, as far as they are seen.
+fn overlap(a: &Area, b: &Area) -> Option<[f64; 4]> {
   let shared = |i: usize| {
     let side = |r: &[f64; 4]| (r[i], r[i] + r[i + 2]);
     let all = [&a.rect, &a.clip, &b.rect, &b.clip].map(side);
-    all.iter().fold(f64::MAX, |v, s| v.min(s.1)) - all.iter().fold(f64::MIN, |v, s| v.max(s.0))
+    let from = all.iter().fold(f64::MIN, |v, s| v.max(s.0));
+    (from, all.iter().fold(f64::MAX, |v, s| v.min(s.1)) - from)
   };
-  shared(0).min(shared(1))
+  let ((x, w), (y, h)) = (shared(0), shared(1));
+  (w.min(h) > 0.5).then_some([x, y, w, h])
 }
 
 fn text(v: &Value) -> &str {
@@ -234,7 +250,7 @@ impl Issues {
 
   fn keys(&self, parts: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
     let key = |(key, bad): (&String, &BTreeSet<String>)| {
-      let id = key.split('/').nth(1).unwrap();
+      let id = key.split_once('/').unwrap().1;
       match parts.get(id) {
         Some(all) if all.len() > 1 && all != bad && !bad.contains("") => {
           bad.iter().map(|part| format!("{key}#{part}")).collect()
@@ -309,6 +325,16 @@ impl Results<'_> {
     let mut issues = Issues::default();
     let mut parts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (frame, pixels) in frames {
+      // each could be pressed, and no rule sees it
+      assert!(
+        list(&frame["unprobed"]).is_empty(),
+        "{case}/{state}: {}",
+        frame["unprobed"]
+      );
+      let over = |rect: &[f64; 4]| {
+        let middle = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0, 0.0, 0.0];
+        list(&frame["overlays"]).iter().any(|o| within(middle, rect_of(o)))
+      };
       let mut areas = Vec::new();
       for v in controls(frame) {
         let key = text(&v["key"]);
@@ -324,7 +350,10 @@ impl Results<'_> {
           region,
           rect,
           clip,
-          covered: !region && seen(&rect, &clip, &window).is_some_and(|middle| !pixels.is(middle, &v["mark"])),
+          covered: seen(&rect, &clip, &window)
+            .filter(|middle| !region && !pixels.is(*middle, &v["mark"]))
+            .map(|[x, y]| over(&[x, y, 0.0, 0.0])),
+          own: control["state"] == state.trim_end_matches("-seen"),
           cut: v["cut"] == true,
         });
       }
@@ -332,10 +361,12 @@ impl Results<'_> {
         parts.entry(a.id.clone()).or_default().insert(a.part.clone());
         // what a menu may lie over is named
         for b in areas[..i].iter().filter(|b| !a.region && !b.region) {
-          let over = overlap(a, b);
-          if over > 0.5 && ![a, b].iter().any(|x| self.named("may_cover", state, &x.id, window[2])) {
-            let (a, b) = (a.id.as_str().min(&b.id), a.id.as_str().max(&b.id));
-            issues.add(&format!("overlap={over:.0}"), &format!("{a}+{b}"), "");
+          let Some(shared) = overlap(a, b) else { continue };
+          let may = |x: &Area, y: &Area| self.named("may_cover", state, &x.id, window[2]) && y.own && over(&shared);
+          if !may(a, b) && !may(b, a) {
+            let (a, b) = (a.name(), b.name());
+            let rule = format!("overlap={:.0}x{:.0}", shared[2], shared[3]);
+            issues.add(&rule, &format!("{}+{}", a.as_str().min(&b), a.as_str().max(&b)), "");
           }
         }
         // wider than what it scrolls in, up and down
@@ -348,7 +379,7 @@ impl Results<'_> {
       // read where it is seen whole, if it is anywhere
       for a in areas {
         let key = format!("{}#{}", a.id, a.part);
-        if !best.get(&key).is_some_and(|(whole, a)| *whole && !a.covered) {
+        if !best.get(&key).is_some_and(|(whole, a)| *whole && a.covered.is_none()) {
           best.insert(key, (within(a.rect, a.clip) && within(a.rect, window), a));
         }
       }
@@ -388,9 +419,9 @@ impl Results<'_> {
       if a.region {
         continue;
       }
-      if a.covered && self.named("may_cover", state, &a.id, window[2]) {
+      if a.covered == Some(true) && self.named("may_cover", state, &a.id, window[2]) {
         self.covered.insert(format!("{state}/{}", a.id));
-      } else if a.covered {
+      } else if a.covered.is_some() {
         issues.add("covered", &a.id, &a.part);
       }
       // which fonts the system has for other scripts is not known
@@ -398,6 +429,10 @@ impl Results<'_> {
         issues.add("cut", &a.id, &a.part);
       }
       let [_, _, width, height] = a.rect;
+      // what the arrow leaves of it
+      if a.id == "row" && width < if touch { 44.0 } else { 32.0 } {
+        issues.add(&format!("narrow={width:.0}"), "row", &a.part);
+      }
       let (side, wanted) = match a.id.as_str() {
         "row" | "expand" => (height, if touch { 34.0 } else { 26.0 }),
         _ => (width.min(height), if touch { 44.0 } else { 32.0 }),

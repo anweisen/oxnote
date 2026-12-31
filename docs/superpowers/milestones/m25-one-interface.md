@@ -55,6 +55,10 @@ both hosts; "keys" means Enter or Space on the control):
   section (as above), "+" on a row (its menu does it), the section on top of the list and its "+" (they repeat a row), the
   sync button while its menu is open (Escape), and Space on the licence link, which scrolls as on any page. To decide:
   whether that is the rule everywhere.
+- **Tab while Settings is open.** Desktop: goes on to the rest of the window, Settings is a panel in it. Web: stays inside,
+  Settings is a dialog.
+- **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of
+  the ninth. Web: the row keeps room for its title.
 
 ### M25-3 Layout plan
 

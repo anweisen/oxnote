@@ -95,10 +95,11 @@ Rust 1.95 or newer (edition 2024).
 ```sh
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
-cargo xtask ci                               # fmt, icons, clippy, tests (which may leave nothing in the temp folder), text, i18n, private names, layers, spelling
+cargo xtask ci                               # fmt, icons, clippy, tests (which may leave nothing in the temp folder), text, i18n, clicks, private names, layers, spelling
 cargo xtask coverage                         # separate: line coverage (needs cargo-llvm-cov)
 cargo xtask text                             # tracked text files: no em dash, BOM, CR or non-localized curly quotes
 cargo xtask i18n                             # shell text allowances and unused English keys
+cargo xtask clicks                           # what handles a press in the desktop app without telling the tests
 cargo xtask private-names                    # patterns from $OXNOTE_PRIVATE_NAMES or the gitignored .private-names
 
 sh scripts/fetch-testdata.sh                 # optional: more samples into testdata/fetched/ (add --large for 270 MB)
@@ -157,7 +158,7 @@ is printed as `NOT RUN`, and is a failure with `OXNOTE_REQUIRE_GUI=1`.
 
 The test fails for a control that is missing (`at` says in which widths it is there, `count` how many there are), not
 wholly in the window, covered, over another one, too small, wider than what it scrolls in, or with text cut off that no
-hint tells. `may_cover` names what a menu or panel may lie over. `known` lists the mistakes of today, each with its size
+hint tells. `may_cover` names what a menu or panel may lie over (`by`: what has to lie there). `known` lists the mistakes of today, each with its size
 in px, in the cases (`profile/width/height`, or the name of a list in `sets`) they occur in; `width#3` is one of several.
 A new mistake fails the test, and so does a case that no longer has its mistake: when a fix lands, take out what it
 fixes. With `OXNOTE_LAYOUT_ISSUES=<file>` all that was found is written there. A trailing colon or hyphen on a desktop
@@ -165,14 +166,21 @@ key names a family of controls. A null selector or key needs a reason. Titles in
 cut, as the fonts for them come from the system.
 
 The desktop automation test `every_control_does_what_it_says` and the browser part `ONLY=overlays` press every control
-of [`controls.json`](crates/oxnote-editor/contracts/controls.json) in the state `in`: with the mouse, a finger and the
-keys of `press`. Each time the `effect` has to come, the focus has to be where `focus` says (after a pointer, after a
-key), and nothing else may change but what `also` names. A control on the screen that is not in the list fails, and so
-does one of the list that never shows. A way `tab` goes to a field with Tab and types. `no_key`, `no_touch` and `why`
-give the reason where a way or an effect is missing, `left_out` what is not pressed at all. File dialogs, the clipboard,
-links and the window buttons are caught where the app asks for them. Mistakes of today are in `known`, as for the
-layout. `OXNOTE_CONTROL=<part of the name>` runs some of them on the desktop, `CASE=<part of the name>` some groups in
-the browser.
+of [`controls.json`](crates/oxnote-editor/contracts/controls.json) in the state `in`, each one of a kind in every way of
+`press`. The `effect` has to come: with `values` the one that this member stands for, with `where` at the right row; an
+edit is exactly one step, a request exactly one. The focus has to be where `focus` says (after a pointer, after a key),
+a command closes its menu, and nothing else may change but what `also` names. `no_key`, `no_touch` and `why` give the
+reason where a way or an effect is missing, `left_out` what is not pressed at all and where that is seen (`by`). File
+dialogs, the clipboard, links and the window buttons are caught as the last step before the system. Mistakes of today
+are in `known`, as for the layout. `OXNOTE_CONTROL=<part of the name>` runs some of them on the desktop, `CASE=<part of
+the name>` some groups in the browser.
+
+A control nobody listed fails. In the browser that is anything visible that is a button, a field or a link or takes the
+focus, or an arrow or "+" of a row; a click handler on any other element is not noticed. On the desktop it is all that
+handles a click: `OnPress::on_press` tells the tests of it, and `cargo xtask clicks` refuses other handlers but those it
+lists. To press a key the tests put the focus on the control themselves; that Tab goes to each of them, on and back is
+a test of its own on each host (window with the page list, and settings). The desktop part runs on Linux only, as the
+layout does: on Windows and macOS the system has the window buttons.
 
 | What | Where | Runs |
 |---|---|---|
@@ -200,7 +208,7 @@ the browser.
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-i18n`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI job `web` |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | desktop app driven through the automation channel: page cache, GPU and RSS budgets on a synthetic notebook, work budgets of the readback host per action on a small and a large page (`each_action_stays_within_its_work_budget`: hover per tool, write and lift, erase, undo/redo, lasso and drags, text, wheel, pan, fling, zoom, jump, switch; redraws, patches, prepares and bytes sent, with lower bounds so that a text really was laid out; timing stays in ignored `latency_full`), a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); navigation (a wheel notch glides to its full distance and no frame follows, finer deltas scroll at once, nothing moves under a pen that is down, a Ctrl+wheel notch zooms in an animation keeping the point under the wheel and the toolbar shows its end, a precise Ctrl+wheel zooms directly, scrolling stops at the content bounds, a touch fling glides and stops, a cancelled touch pan does not fling, a pen during a fling stops it and draws where it touched); pen settings (colour, width and response chosen in the row, drawn, stored and back after a restart, defaults for a broken settings file, the canvas stays when the tool changes); a stroke held still snaps without further input and is stored as previewed, one drawn during a stall is stored as drawn, and the Windows pen input (`OXNOTE_PEN_INPUT=1` with `--readback`) draws the shape; the tip of a hovering mouse (each tool, gone over the toolbar, page list and zoom badge, with Ctrl, while pressed and while edits are paused; no frame while it rests, a held stroke undisturbed); a highlighter along a line of PDF text marks it; a frame builds only the rows of the page list in view; the frame trace and its shortcut; the shared cases of the pen buttons, the shortcuts and the tool keys (`oxnote-editor/contracts/*.json`, also run in the editor tests); tooltips (name, keys, place, when they come and go, no canvas frame); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
-| every control pressed with mouse, touch and keys: what it does, where the focus is then, that nothing else changed | `crates/oxnote-desktop/tests/automation/controls.rs`, `web/test/controls.js`, both read `crates/oxnote-editor/contracts/controls.json` | with the desktop app tests and the part `overlays` of the browser test |
+| every control pressed with mouse, touch and keys: what it does, where the focus is then, that nothing else changed; Tab around the window and the settings | `crates/oxnote-desktop/tests/automation/controls.rs`, `web/test/controls.js`, both read `crates/oxnote-editor/contracts/controls.json` | with the desktop app tests and the part `overlays` of the browser test |
 | what an action costs the interface with 3000 pages and with 300 (a stroke, scrolling the page and the list, a new name, a new page of another device, resizing, a menu), as "at most today's count": parts and rows built, canvas drawings; on the web calls into the viewer, rows and bytes it answers, layouts and styles; what grows with the number of pages is marked | `crates/oxnote-desktop/tests/automation/counts.rs`, `web/test/counts.js` | with the desktop app tests and the part `shell` of the browser test |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys, pen flags, the table of shortcuts, measures of tooltips in the CSS | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`, `pen.rs`, `shortcuts.rs`, `hint.rs`) | `cargo test -p oxnote-web` |
@@ -234,7 +242,7 @@ German needs `hunspell` with `de_DE` (`apt install hunspell hunspell-de-de`), wi
 fix new spelling findings there.
 
 Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-commit` runs `cargo xtask pre-commit`
-(fmt check, text, i18n, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
+(fmt check, text, i18n, clicks, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
 `Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>:
 private name (pattern #N)`, `#` lines included; nothing from that message is quoted). CI stays the authority.

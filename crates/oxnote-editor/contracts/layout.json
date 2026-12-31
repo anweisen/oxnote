@@ -60,15 +60,17 @@
     {"id": "sync-panel", "state": "sync", "web": "#sync", "desktop": "sync-panel", "region": true},
     {"id": "rename", "state": "rename", "web": ".entry.editing>input", "desktop": null, "missing": "Desktop has no rename field."}
   ],
-  "hidden": [],
+  "hidden": [
+    {"host": "web", "states": ["rename"], "ids": ["add"], "why": "The row whose name is edited shows only the field."}
+  ],
   "may_cover": [
-    {"host": "web", "states": ["settings", "search"], "ids": ["navigation", "open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "sync", "settings", "hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The settings are a dialog over the whole window."},
-    {"host": "web", "states": ["list", "filter", "rename"], "up_to": 672, "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "previous", "next"], "why": "In a narrow window the list lies over the page and the tools."},
-    {"host": "web", "states": ["sync", "sync-seen"], "up_to": 960, "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "In a narrow window the panel lies over the page and the tools."},
-    {"host": "web", "states": ["menu", "menu-seen"], "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next", "sync", "navigation"], "why": "The menu opens below its button, over the tools."},
+    {"host": "web", "states": ["settings", "search"], "by": "#settings", "ids": ["navigation", "open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "sync", "settings", "hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The settings are a dialog over the whole window."},
+    {"host": "web", "states": ["list", "filter", "rename"], "up_to": 672, "by": "#pane", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "previous", "next"], "why": "In a narrow window the list lies over the page and the tools."},
+    {"host": "web", "states": ["sync", "sync-seen"], "up_to": 960, "by": "#sync", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "In a narrow window the panel lies over the page and the tools."},
+    {"host": "web", "states": ["menu", "menu-seen"], "by": "#menu", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next", "sync", "navigation"], "why": "The menu opens below its button, over the tools."},
     {"host": "desktop", "states": ["menu", "menu-seen"], "ids": ["pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width"], "why": "The menu opens below its button, over the tools."},
     {"host": "desktop", "states": ["menu", "menu-seen"], "up_to": 320, "ids": ["hand"], "why": "In the narrowest window the menu lies over the first tool too."},
-    {"host": "web", "states": ["menu", "menu-seen"], "up_to": 160, "ids": ["open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "settings"], "why": "With text at 200 % the menu is as wide as the smallest window, over all but the last commands."}
+    {"host": "web", "states": ["menu", "menu-seen"], "up_to": 160, "by": "#menu", "ids": ["open-file", "open-folder", "insert", "save", "undo", "redo", "fit", "settings"], "why": "With text at 200 % the menu is as wide as the smallest window, over all but the last commands."}
   ],
   "sets": {
     "desktop": {
@@ -142,6 +144,15 @@
         "row#10", "row#11", "row#12", "row#5", "row#6", "row#7", "row#8", "row#9"
       ], "cases": ["deep/320/568"],
       "why": "A long title ends in an ellipsis, and no tooltip tells the rest."},
+    {"host": "desktop", "state": "list", "rule": "narrow=29", "ids": ["row#6"], "cases": ["deep/320/568"],
+      "why": "Each level moves a row in, and the narrowest list leaves this much of the deep ones for title and pointer."},
+    {"host": "desktop", "state": "list", "rule": "narrow=15", "ids": ["row#7"], "cases": ["deep/320/568"],
+      "why": "Each level moves a row in, and the narrowest list leaves this much of the deep ones for title and pointer."},
+    {"host": "desktop", "state": "list", "rule": "narrow=4", "ids": [
+        "row#8", "row#9", "row#10", "row#11", "row#12", "row#13", "row#14",
+        "row#15", "row#16", "row#17", "row#18"
+      ], "cases": ["deep/320/568"],
+      "why": "Each level moves a row in, and the narrowest list leaves this much of the deep ones for title and pointer."},
     {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row"], "cases": ["double"],
       "why": "Rows and buttons keep their height when the text is twice as large: its line is higher than the room inside."},
     {"host": "desktop", "state": "settings", "rule": "cut", "ids": [
@@ -200,7 +211,7 @@
       "why": "Buttons keep their size for a mouse when a finger is used."},
     {"host": "desktop", "state": "plain", "rule": "small=32", "ids": ["more"], "cases": ["touch/320/568", "touch/768/1024"],
       "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "web", "state": "filter", "rule": "overlap=24", "ids": ["clear-filter+filter"], "cases": [
+    {"host": "web", "state": "filter", "rule": "overlap=24x24", "ids": ["clear-filter+filter"], "cases": [
         "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
       ],
       "why": "The button to clear lies inside the field, so beside its 24 px a press lands in the text."},
@@ -223,7 +234,7 @@
       "why": "Entries of a menu are 28 px, 40 px with a finger."},
     {"host": "web", "state": "rename", "rule": "small=24", "ids": ["rename"], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
       "why": "The field for a new name is 2 px lower than its row."},
-    {"host": "web", "state": "search", "rule": "overlap=24", "ids": ["clear-search+search"], "cases": [
+    {"host": "web", "state": "search", "rule": "overlap=24x24", "ids": ["clear-search+search"], "cases": [
         "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
       ],
       "why": "The button to clear lies inside the field, so beside its 24 px a press lands in the text."},
@@ -239,7 +250,7 @@
         "dark", "language", "left", "light", "right", "theme-auto", "top", "touch-mode"
       ], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
       "why": "Choices are 26 px, 34 px with a finger."},
-    {"host": "web", "state": "rename", "rule": "overlap=5", "ids": ["expand+rename"], "cases": ["deep"],
+    {"host": "web", "state": "rename", "rule": "overlap=5x24", "ids": ["expand#13+rename"], "cases": ["deep"],
       "why": "In a deep row the field for a new name begins under the arrow."},
     {"host": "web", "state": "menu-seen", "rule": "outside", "ids": ["details", "seen"], "cases": ["double/320/568"],
       "why": "The smallest width of a menu grows with the text and is wider than the window then."},

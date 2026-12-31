@@ -18,6 +18,7 @@ use oxnote_store::{FsStorage, Op, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
 #[path = "automation/controls.rs"]
 mod controls;
 #[path = "automation/counts.rs"]
@@ -30,6 +31,11 @@ mod layout;
 #[test]
 #[ignore = "reads the pixels of an X11 window: only Linux runs it, the layout here is not checked"]
 fn layout_at_every_size() {}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+#[ignore = "knows the window buttons that the app draws on Linux: elsewhere the controls are not pressed"]
+fn every_control_does_what_it_says() {}
 
 const FIXTURE: &str = "../../testdata/onenote-rs/New Section 1.one";
 const DEVICE: &str = "00000000-0000-4000-8000-000000000001";

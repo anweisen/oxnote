@@ -157,6 +157,14 @@ impl Palette {
       .children(combo.caps().map(|cap| self.key_cap(format::key(lang, MAC, cap))))
   }
 
+  /// The text of key caps, and the width of what is around it.
+  #[cfg(gui_test)]
+  pub fn caps_text(lang: Lang, combo: Combo) -> (String, f32) {
+    let caps: Vec<_> = combo.caps().map(|cap| format::key(lang, MAC, cap)).collect();
+    let around = 2. * (look::CAP_PAD_X + 1.) + look::CAP_GAP;
+    (caps.concat(), caps.len() as f32 * around)
+  }
+
   fn tooltip(self, lang: Lang, t: &Tooltip, max_width: f32) -> AnyElement {
     div()
       .max_w(px(max_width))

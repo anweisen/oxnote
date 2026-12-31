@@ -50,6 +50,8 @@ pub(super) mod layout {
     /// Drawn since the request in this size: a card is placed by where its button was in the frame before.
     frames: u32,
     hits: Vec<Hit>,
+    /// What takes a click, as `on_press` says.
+    pressable: Vec<String>,
   }
 
   struct Hit {
@@ -68,7 +70,9 @@ pub(super) mod layout {
     /// None, or its tooltip tells it.
     Told,
     Line(&'a str, f32),
-    Wraps(&'a str, f32),
+    /// Only the widest word is measured: that all lines have room, `outside` and the height of the control tell.
+    /// The last number is its size, as a part of that of the control.
+    Wraps(&'a str, f32, f32),
   }
 
   const SETTLED: u32 = 2;
@@ -107,6 +111,7 @@ pub(super) mod layout {
       f.frames = if f.size == size { f.frames + 1 } else { 1 };
       f.size = size;
       f.hits.clear();
+      f.pressable.clear();
       if f.frames < SETTLED {
         window.request_animation_frame();
       }
@@ -124,7 +129,7 @@ pub(super) mod layout {
   fn cuts(text: Text, inner: gpui::Size<Pixels>, window: &Window) -> bool {
     let style = window.text_style();
     let size = style.font_size.to_pixels(window.rem_size());
-    let line = |text: &str| {
+    let line = |text: &str, size: Pixels| {
       let run = style.to_run(text.len());
       window
         .text_system()
@@ -133,14 +138,14 @@ pub(super) mod layout {
     match text {
       Text::Told => false,
       Text::Line(text, beside) => {
-        let line = line(text);
+        let line = line(text, size);
         line.width > inner.width - px(beside) || line.ascent + line.descent > inner.height
       }
-      Text::Wraps(text, beside) => {
+      Text::Wraps(text, beside, part) => {
         let words = text.split_whitespace();
         words
           .into_iter()
-          .any(|word| line(word).width > inner.width - px(beside))
+          .any(|word| line(word, size * part).width > inner.width - px(beside))
       }
     }
   }
@@ -170,17 +175,19 @@ pub(super) mod layout {
     if !active() {
       return d;
     }
-    let (words, beside, wraps) = match text {
-      Text::Told => (None, 0., false),
-      Text::Line(text, beside) => (Some(text.to_owned()), beside, false),
-      Text::Wraps(text, beside) => (Some(text.to_owned()), beside, true),
+    let (words, beside, part) = match text {
+      Text::Told => (None, 0., None),
+      Text::Line(text, beside) => (Some(text.to_owned()), beside, None),
+      Text::Wraps(text, beside, part) => (Some(text.to_owned()), beside, Some(part)),
     };
     let probe = canvas(
       move |b, window, cx| {
         let text = match &words {
           None => Text::Told,
-          Some(text) if wraps => Text::Wraps(text, beside),
-          Some(text) => Text::Line(text, beside),
+          Some(text) => match part {
+            Some(part) => Text::Wraps(text, beside, part),
+            None => Text::Line(text, beside),
+          },
         };
         let inner = size(b.size.width - px(2. * border), b.size.height - px(2. * border));
         // a control that cuts off its own text is clipped inside its border
@@ -207,6 +214,19 @@ pub(super) mod layout {
       },
     );
     d.child(probe.absolute().inset(px(-border)))
+  }
+
+  /// Notes what takes a click once it is laid out: a list also builds rows only to measure them.
+  pub fn pressable(d: gpui::Stateful<gpui::Div>, key: impl std::fmt::Display) -> gpui::Stateful<gpui::Div> {
+    if !active() {
+      return d;
+    }
+    let key = key.to_string();
+    let note = canvas(
+      move |_, _, _| FRAME.with_borrow_mut(|f| f.as_mut().unwrap().pressable.push(key)),
+      |_, (), _, _| {},
+    );
+    d.child(note.absolute().size_0())
   }
 
   /// Over all the rest, once the frame is the one to read.
@@ -252,8 +272,11 @@ pub(super) mod layout {
         frame.hits.iter().enumerate().map(
           |(i, h)| json!({"key":h.key, "rect":rect(h.area), "clip":rect(h.clip), "cut":h.cut, "mark":code(i + 1)}),
         );
+      let probed = |key: &&String| frame.hits.iter().any(|h| h.key == **key);
+      let unprobed: Vec<_> = frame.pressable.iter().filter(|key| !probed(key)).collect();
       Response::ok_with(json!({
-        "size":frame.size, "controls":hits.collect::<Vec<_>>(), "canvas":rect(viewer.canvas_bounds),
+        "size":frame.size, "controls":hits.collect::<Vec<_>>(), "unprobed":unprobed,
+        "overlays":viewer.shown_overlays.iter().map(|b| rect(*b)).collect::<Vec<_>>(), "canvas":rect(viewer.canvas_bounds),
         "corner":code(frame.seq % 512), "scale":window.scale_factor(),
         "lang":format!("{:?}", viewer.lang), "rows":viewer.doc.as_ref().map(|d| d.tree.visible.len()),
       }))
@@ -896,6 +919,10 @@ impl Viewer {
         }
         let Some(a) = &self.automation else { return };
         let n = a.server.replies();
+        #[cfg(gui_test)]
+        {
+          self.asked = None;
+        }
         let _ = reply.send(Response::ok());
         a.server.wait_replies(n + 1, QUIT_FLUSH);
         self.shutdown(window, cx);
@@ -1359,6 +1386,8 @@ impl Viewer {
       state["touched"] = json!(self.touched());
       state["sync_open"] = json!(self.sync_open);
       state["asked"] = json!(self.asked);
+      state["in_settings"] = json!(self.settings_focus.contains_focused(window, _cx));
+      state["edits"] = json!(self.doc.as_ref().and_then(|d| Some(d.editor.store()?.op_count())));
       state["undone"] = json!(self.doc.as_ref().map(|d| [d.editor.can_undo(), d.editor.can_redo()]));
       state["folded"] = json!(self.doc.as_ref().map(|d| d.tree.collapsed.len()));
       state["give_up"] = json!(
@@ -1368,6 +1397,7 @@ impl Viewer {
           .filter(|_| self.around.close_error.is_some())
           .map(rect)
       );
+      state["give_up_open"] = json!(self.closing.is_some() && self.around.close_error.is_some());
       state["banners"] = banners.map(|(b, on)| b.borrow().filter(|_| on).map(rect)).collect();
       let marked = self.doc.as_ref().and_then(|d| {
         let rows = d.tree.visible.iter().map(|i| &d.tree.rows[*i]);

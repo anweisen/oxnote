@@ -27,8 +27,9 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     for (let i = 0; i < 2; i++) await new Promise((done) => requestAnimationFrame(done));
   };
   const scale = profile === "double" ? 2 : 1;
-  const named = (lists, state, id) => lists.some((v) =>
-    v.states.includes(state) && v.ids.includes(id) && width / scale <= (v.up_to ?? Infinity));
+  // `over`: what lies there, which has to be what the list names
+  const named = (lists, state, id, over) => lists.some((v) => v.states.includes(state) && v.ids.includes(id) &&
+    width / scale <= (v.up_to ?? Infinity) && (!v.by || !!over?.closest(v.by)));
   const box = (r) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
   const meet = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
     right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
@@ -50,6 +51,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         if (n === el) return false;
       }
     };
+    // what was typed into a field scrolls with its caret
     if (el.matches("input") && !el.value && el.placeholder && !told(el)) {
       const style = getComputedStyle(el);
       const pen = new OffscreenCanvas(1, 1).getContext("2d");
@@ -73,9 +75,10 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
             const middle = (r.top + r.bottom) / 2;
             if (r.left < room.left - 1 || r.right > room.right + 1 || middle < room.top || middle > room.bottom) return true;
           }
-          if (n.scrollWidth > n.clientWidth + 1 || n.scrollHeight > n.clientHeight + 1) return true;
+          if (el.contains(n) && (n.scrollWidth > n.clientWidth + 1 || n.scrollHeight > n.clientHeight + 1)) return true;
         }
-        if (n === el) break;
+        // a link has no box of its own
+        if (!inline && n.contains(el)) break;
       }
     }
     return false;
@@ -99,11 +102,9 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         const part = row ? Math.round(place / row.offsetHeight) : i;
         const clipped = meet(clip, view);
         const seen = rects.map((r) => meet(r, clipped)).filter((r) => r.right - r.left >= 2 && r.bottom - r.top >= 2);
-        const hit = seen.every((r) => {
-          const at = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-          return at && el.contains(at);
-        });
-        areas.push({ shot, id, part, region, el, scroll, clip, rects, seen, covered: !region && !hit,
+        const over = seen.map((r) => document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+          .filter((at) => !at || !el.contains(at));
+        areas.push({ shot, id, part, region, el, scroll, clip, rects, seen, covered: !region && over.length > 0, over,
           whole: rects.every((r) => !beyond(r, clipped, 0.5)), cut: !region && cut(el) });
       });
     }
@@ -141,9 +142,9 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     };
     const areas = await look(state);
     const parts = {};
+    for (const a of areas) (parts[a.id] ??= new Set()).add(a.part);
     const best = new Map();
     areas.forEach((a, i) => {
-      (parts[a.id] ??= new Set()).add(a.part);
       const key = a.id + "#" + a.part;
       const old = best.get(key);
       if (!old || !old.whole || old.covered) best.set(key, a);
@@ -156,22 +157,28 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
         for (const r of a.seen) for (const s of b.seen) {
           const m = meet(r, s);
-          const over = Math.min(m.right - m.left, m.bottom - m.top);
-          if (over <= 0.5) continue;
-          const may = [a.id, b.id].filter((id) => named(mayCover, state, id));
-          may.forEach((id) => covered.add(state + "/" + id));
-          if (!may.length) fail("overlap=" + Math.round(over), [a.id, b.id].sort().join("+"));
+          const [wide, high] = [m.right - m.left, m.bottom - m.top];
+          if (Math.min(wide, high) <= 0.5) continue;
+          const may = [[a, b], [b, a]].filter(([x, y]) => named(mayCover, state, x.id, y.el));
+          may.forEach(([{ id }]) => covered.add(state + "/" + id));
+          const [one, other] = [a, b].map((x) => (parts[x.id].size > 1 ? `${x.id}#${x.part}` : x.id)).sort();
+          if (!may.length) fail(`overlap=${Math.round(wide)}x${Math.round(high)}`, `${one}+${other}`);
         }
       }
     });
     const strip = $("#strip");
+    // elsewhere it is cut only where the arrows show that it scrolls
+    const wider = strip.scrollWidth > strip.clientWidth + 1;
+    if (wider && $("#previous").hidden && $("#next").hidden) fail("outside", "strip");
+    if (strip.scrollLeft !== 0) fail("scrolled", "strip");
     for (const { id, web, state: inState, at, count, sync } of controls) {
       if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
       const when = at?.web ?? {};
       if (width / scale <= (when.above ?? 0)) continue;
       if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
-      if (inState !== "plain" && inState !== state.replace("-seen", "")) continue;
-      if (inState === "plain" && named(hidden, state, id)) continue;
+      // the list stays while a name is edited
+      if (!["plain", state.replace("-seen", ""), state === "rename" && "list"].includes(inState)) continue;
+      if (named(hidden, state, id)) continue;
       const rows = $("#tree .rows");
       const wanted = id === "row" ? Math.round(rows.getBoundingClientRect().height / $("#row-size").offsetHeight)
         : count?.web ?? 1;
@@ -186,7 +193,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       if (!a.whole && !away) fail("outside", a.id, a.part);
       if (a.region) continue;
       if (a.covered) {
-        if (named(mayCover, state, a.id)) covered.add(state + "/" + a.id);
+        if (a.over.every((at) => named(mayCover, state, a.id, at))) covered.add(state + "/" + a.id);
         else fail("covered", a.id, a.part);
       }
       // which fonts the system has for other scripts is not known
@@ -195,6 +202,10 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       const wide = Math.max(...a.rects.map((r) => r.right - r.left));
       const row = ["row", "expand", "add"].includes(a.id);
       const side = row ? high : Math.min(high, wide);
+      // what its arrow and its button leave of it
+      const inside = areas.filter((b) => b.shot === a.shot && b.el !== a.el && a.el.contains(b.el));
+      const free = inside.reduce((n, b) => n - (b.rects[0].right - b.rects[0].left), wide);
+      if (a.id === "row" && free < (touch ? 44 : 32)) fail("narrow=" + Math.round(free), a.id, a.part);
       if (side < (row ? (touch ? 34 : 26) : touch ? 44 : 32) - 0.01) fail("small=" + Math.round(side), a.id, a.part);
     }
     if (document.documentElement.scrollWidth > width) fail("sideways", "page");
@@ -339,6 +350,7 @@ module.exports = async ({ start, pickFolder, check }) => {
   const { sizes, breakpoints, controls } = contract;
   const web = (lists) => lists.filter((v) => v.host === "web");
   const [mayCover, hidden] = [web(contract.may_cover), web(contract.hidden)];
+  assert(mayCover.every((v) => v.by), "what lies over it?");
   assert([...mayCover, ...hidden].every((v) => v.why && v.ids.length && v.states.every((s) => STATES.includes(s))));
   const few = [[320, 568], [768, 1024], [1280, 800]];
   assert(few.every((size) => sizes.some((s) => String(s) === String(size))));

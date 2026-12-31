@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, commit_msg, files, i18n, layers, pins, private_names, spell, text};
+use xtask::{Finding, clicks, commit_msg, files, i18n, layers, pins, private_names, spell, text};
 
-const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|i18n|layers|spell|pins|coverage|hooks\
+const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|i18n|clicks|layers|spell|pins|coverage|hooks\
   |web-texts <file> [--pseudo] |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     Some("text") => text_check(&root),
     Some("private-names") => private_names_check(&root),
     Some("i18n") => i18n_check(&root),
+    Some("clicks") => clicks_check(&root),
     Some("layers") => layers_check(&root),
     Some("pre-commit") => pre_commit(&root),
     Some("spell") => spell_check(&root),
@@ -54,6 +55,7 @@ fn ci(root: &Path) -> bool {
     ("test", test),
     ("text", text_check),
     ("i18n", i18n_check),
+    ("clicks", clicks_check),
     ("private-names", private_names_check),
     ("layers", layers_check),
     ("spell", spell_check),
@@ -67,6 +69,7 @@ fn pre_commit(root: &Path) -> bool {
     ("fmt", fmt),
     ("text", text_check),
     ("i18n", i18n_check),
+    ("clicks", clicks_check),
     ("private-names", private_names_check),
   ];
   run_all("pre-commit", root, checks)
@@ -210,6 +213,13 @@ fn i18n_check(root: &Path) -> bool {
   let mut findings = scan.unreadable;
   findings.extend(i18n::check(&scan.files));
   report("i18n", &findings)
+}
+
+fn clicks_check(root: &Path) -> bool {
+  let Some(scan) = text_files("clicks", root) else {
+    return false;
+  };
+  report("clicks", &clicks::check(&scan.files))
 }
 
 fn text_check(root: &Path) -> bool {

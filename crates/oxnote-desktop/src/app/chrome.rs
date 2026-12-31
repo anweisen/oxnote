@@ -426,7 +426,7 @@ impl Palette {
             let d = super::automation::layout::button(d, dismiss, 2., super::automation::layout::Text::Told);
             d
           })
-          .on_click(on_dismiss),
+          .on_press(dismiss, on_dismiss),
       )
   }
 
@@ -555,7 +555,10 @@ impl Viewer {
           .track_focus(&self.nav_focus)
           .child(bounds_probe(self.nav_button.clone()))
           .aria_expanded(s.nav)
-          .on_click(cx.listener(|this, _, window, cx| this.toggle_navigation(window, cx))),
+          .on_press(
+            "navigation:0",
+            cx.listener(|this, _, window, cx| this.toggle_navigation(window, cx)),
+          ),
         ("navigation", 0),
         msg::notebook_navigation(s.lang),
         None,
@@ -564,8 +567,10 @@ impl Viewer {
       ))
       .when(s.compact, |d| {
         d.child(hinted(
-          p.toggle("more", msg::more(s.lang), s.more)
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_more(window, cx))),
+          p.toggle("more", msg::more(s.lang), s.more).on_press(
+            "more:0",
+            cx.listener(|this, _, window, cx| this.toggle_more(window, cx)),
+          ),
           ("more", 0),
           msg::more(s.lang),
           None,
@@ -624,11 +629,14 @@ impl Viewer {
           .relative()
           .child(bounds_probe(self.sync_button.clone()))
           .child(glyph)
-          .on_click(cx.listener(|this, _, window, cx| {
-            if !this.take_card_long_pressed() {
-              this.click_sync(window, cx);
-            }
-          }));
+          .on_press(
+            "sync:0",
+            cx.listener(|this, _, window, cx| {
+              if !this.take_card_long_pressed() {
+                this.click_sync(window, cx);
+              }
+            }),
+          );
         d.child(hinted(
           btn,
           ("sync", 0),
@@ -651,7 +659,10 @@ impl Viewer {
           .aria_expanded(s.settings_open)
           .child(bounds_probe(gear_bounds))
           .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(p.text)))
-          .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)));
+          .on_press(
+            "settings:0",
+            cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)),
+          );
         let name = msg::settings(s.lang);
         hinted(
           gear,
@@ -770,47 +781,49 @@ impl Viewer {
       .gap_2()
       .child(msg::appearance(self.lang))
       .child(
-        div()
-          .flex()
-          .gap_1()
-          .children(
-            [(msg::dark(self.lang), false), (msg::light(self.lang), true)].map(|(label, light)| {
-              p.toggle(label, label, prefs.light == light)
-                .map(|d| {
-                  #[cfg(gui_test)]
-                  let d = {
-                    let key = if light { "light" } else { "dark" }; // i18n-ok: control id
-                    super::automation::layout::button(d, key, 2., super::automation::layout::Text::Line(label, 14.))
-                  };
-                  d
-                })
-                .relative()
-                .child(bounds_probe(self.choices[usize::from(light)].clone()))
-                .tab_index(5)
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
+        div().flex().gap_1().children(
+          [
+            ("dark", msg::dark(self.lang), false),
+            ("light", msg::light(self.lang), true),
+          ]
+          .map(|(key, label, light)| {
+            p.toggle(label, label, prefs.light == light)
+              .map(|d| {
+                #[cfg(gui_test)]
+                let d =
+                  { super::automation::layout::button(d, key, 2., super::automation::layout::Text::Line(label, 14.)) };
+                d
+              })
+              .relative()
+              .child(bounds_probe(self.choices[usize::from(light)].clone()))
+              .tab_index(5)
+              .flex_1()
+              .on_press(
+                key,
+                cx.listener(move |this, _, _, cx| {
                   this.settings_file.appearance.light = light;
                   this.settings_file.save(&this.settings);
                   cx.notify();
-                }))
-            }),
-          ),
+                }),
+              )
+          }),
+        ),
       )
       .child(div().mt_2().child(msg::pen_dock(self.lang)))
       .child(
         div().flex().gap_1().children(
           [
-            (msg::top(self.lang), Dock::Top),
-            (msg::left(self.lang), Dock::Left),
-            (msg::right(self.lang), Dock::Right),
+            ("top", msg::top(self.lang), Dock::Top),
+            ("left", msg::left(self.lang), Dock::Left),
+            ("right", msg::right(self.lang), Dock::Right),
           ]
-          .map(|(label, dock)| {
+          .map(|(key, label, dock)| {
             p.toggle(label, label, prefs.dock == dock)
               .map(|d| {
                 #[cfg(gui_test)]
                 let d = {
                   let text = super::automation::layout::Text::Line(label, 14.);
-                  super::automation::layout::button(d, format!("{dock:?}").to_lowercase(), 2., text)
+                  super::automation::layout::button(d, key, 2., text)
                 };
                 d
               })
@@ -825,18 +838,33 @@ impl Viewer {
               ))
               .tab_index(6)
               .flex_1()
-              .on_click(cx.listener(move |this, _, window, cx| {
-                this.lay_out_by(window, cx, move |this, _, cx| {
-                  this.settings_file.appearance.dock = dock;
-                  this.settings_file.save(&this.settings);
-                  this.redraw = true;
-                  cx.notify();
-                })
-              }))
+              .on_press(
+                key,
+                cx.listener(move |this, _, window, cx| {
+                  this.lay_out_by(window, cx, move |this, _, cx| {
+                    this.settings_file.appearance.dock = dock;
+                    this.settings_file.save(&this.settings);
+                    this.redraw = true;
+                    cx.notify();
+                  })
+                }),
+              )
           }),
         ),
       )
   }
+  fn minimize(&mut self, window: &mut Window) {
+    if !self.asks("minimize") {
+      window.minimize_window();
+    }
+  }
+
+  fn maximize(&mut self, window: &mut Window) {
+    if !self.asks("maximize") {
+      window.zoom_window();
+    }
+  }
+
   fn caption(&self, s: &TitleState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let (p, maximized) = (Palette::new(s.light), s.maximized);
     div().flex().items_center().flex_none().h_full().when(s.controls, |d| {
@@ -873,19 +901,16 @@ impl Viewer {
             .hover(look(hover))
             .active(look(pressed))
             .when(!cfg!(windows), |d| {
-              d.on_click(cx.listener(move |this, _, w, cx| {
-                #[cfg(gui_test)]
-                if this.asks(id) {
-                  return;
-                }
-                match id {
-                  "minimize" => w.minimize_window(),
-                  "maximize" => w.zoom_window(),
+              d.on_press(
+                format_args!("{id}:0"),
+                cx.listener(move |this, _, w, cx| match id {
+                  "minimize" => this.minimize(w),
+                  "maximize" => this.maximize(w),
                   _ => {
                     this.try_shutdown(w, cx);
                   }
-                }
-              }))
+                }),
+              )
             })
             .map(|d| {
               if id == "maximize" && maximized {

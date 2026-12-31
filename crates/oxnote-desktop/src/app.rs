@@ -30,6 +30,7 @@ use oxnote_editor::{
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
+use press::OnPress;
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
@@ -58,6 +59,7 @@ mod gestures;
 mod glyph;
 mod hints;
 mod messages;
+mod press;
 use crate::settings::Dock;
 
 pub struct Options {
@@ -885,7 +887,6 @@ impl Viewer {
   }
 
   fn prompt_open(&mut self, directories: bool, cx: &mut Context<Self>) {
-    #[cfg(gui_test)]
     if self.asks(if directories { "open-folder" } else { "open-file" }) {
       return;
     }
@@ -907,10 +908,16 @@ impl Viewer {
     .detach();
   }
 
-  /// Whether a test catches what the system is asked for here.
+  /// Whether a test catches what the system is asked for here: the last thing before the system, behind the app's own
+  /// conditions.
   #[cfg(gui_test)]
   fn asks(&mut self, what: &'static str) -> bool {
     self.asked.as_mut().map(|asked| asked.push(what)).is_some()
+  }
+
+  #[cfg(not(gui_test))]
+  const fn asks(&self, _: &'static str) -> bool {
+    false
   }
 
   fn to_canvas(&self, p: gpui::Point<Pixels>, window: &Window) -> (f32, f32) {
@@ -2837,7 +2844,6 @@ impl Viewer {
     if self.refuse_paused(cx) {
       return;
     }
-    #[cfg(gui_test)]
     if self.asks("insert") {
       return;
     }
@@ -3062,7 +3068,6 @@ impl Viewer {
     if self.inking || !self.commands.is_empty() {
       return;
     }
-    #[cfg(gui_test)]
     self.asks("folder");
     self.look_at_folder(cx);
     self.update_sync();
@@ -3318,7 +3323,9 @@ impl Viewer {
         })
         .when_some(a.close_error.clone(), |d, message| {
           let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
-          let button = p.button("give-up", msg::close_lose(self.lang)).on_click(give_up);
+          let button = p
+            .button("give-up", msg::close_lose(self.lang))
+            .on_press("give-up", give_up);
           #[cfg(gui_test)]
           let button = automation::layout::button(button, "give-up", 2., automation::layout::Text::Told); // i18n-ok: control id
           d.child(
@@ -3521,15 +3528,19 @@ impl Viewer {
             #[cfg(gui_test)]
             let d = {
               let key = format!("response:{}", opt.name); // i18n-ok: control id
-              let name = format::pressure(self.lang, opt.response);
-              automation::layout::button(d, key, 2., automation::layout::Text::Wraps(name, 42.))
+              // its name is shorter than any of its words
+              let words = format::pressure_description(self.lang, opt.response);
+              automation::layout::button(d, key, 2., automation::layout::Text::Wraps(words, 42., 0.75))
             };
             d
           })
-          .on_click(cx.listener(move |this, _, window, cx| {
-            this.set_pressure_response(opt.response, cx);
-            window.focus(&this.settings_option_focus[i], cx);
-          })),
+          .on_press(
+            format_args!("response:{}", opt.name),
+            cx.listener(move |this, _, window, cx| {
+              this.set_pressure_response(opt.response, cx);
+              window.focus(&this.settings_option_focus[i], cx);
+            }),
+          ),
       );
     }
     let selected = choice(&self.settings);
@@ -3546,7 +3557,10 @@ impl Viewer {
           d
         })
         .tab_index(7)
-        .on_click(cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)))
+        .on_press(
+          format_args!("language:{tag}"),
+          cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)),
+        )
     });
     let panel_bounds = self.settings_panel.clone();
     let item_bounds = self.settings_items.clone();
@@ -3604,7 +3618,7 @@ impl Viewer {
                           d
                         })
                         .tab_index(7)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_touch_mode(mode, cx)))
+                        .on_press(id, cx.listener(move |this, _, _, cx| this.set_touch_mode(mode, cx)))
                     }),
                   ),
                 ),
@@ -3736,7 +3750,10 @@ impl Viewer {
                   })
                   .border_1()
                   .border_color(rgb(p.line))
-                  .on_click(cx.listener(|this, _, _, cx| this.mark_conflicts_seen(cx))),
+                  .on_press(
+                    "sync-panel-seen",
+                    cx.listener(|this, _, _, cx| this.mark_conflicts_seen(cx)),
+                  ),
               )
             })
             .when(show_retry, |row| {
@@ -3753,7 +3770,10 @@ impl Viewer {
                   })
                   .border_1()
                   .border_color(rgb(p.line))
-                  .on_click(cx.listener(|this, _, _, cx| this.retry_sync_now(cx))),
+                  .on_press(
+                    "sync-panel-retry",
+                    cx.listener(|this, _, _, cx| this.retry_sync_now(cx)),
+                  ),
               )
             }),
         )
@@ -4032,10 +4052,6 @@ impl Viewer {
   /// The user closes the notebook all the same, and what they were asked about is lost. If they made more since then, or
   /// that is saved by now, this is one more try to close: it loses nothing without asking.
   fn give_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    #[cfg(gui_test)]
-    if self.asks("close") {
-      return;
-    }
     let Some(closing) = self.closing.take() else { return };
     if decide_give_up(&mut ViewerGiveUp { viewer: self, cx }) {
       self.close_error = None;
@@ -4285,7 +4301,6 @@ impl Viewer {
       cx.notify();
       return;
     };
-    #[cfg(gui_test)]
     if self.asks("replace-pdf") {
       return;
     }
@@ -4391,7 +4406,10 @@ impl Viewer {
       })
       .when(tool == Some(Tool::Eraser), |d| d.w(px(if compact { 44. } else { 84. })))
       .when(s.place != Dock::Top, |d| d.w(px(92.)))
-      .on_click(cx.listener(move |this, _, _, cx| this.choose_tool(tool, cx)));
+      .on_press(
+        format_args!("{id}:0"),
+        cx.listener(move |this, _, _, cx| this.choose_tool(tool, cx)),
+      );
     let action = tool.map_or(Action::Hand, Action::of_tool);
     hints::hinted(
       button,
@@ -4416,7 +4434,11 @@ impl Viewer {
               #[cfg(gui_test)]
               let d = {
                 let key = format!("{id}:0"); // i18n-ok: control id
-                automation::layout::button(d, key, 2., automation::layout::Text::Line(label, 14.))
+                let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
+                // the padding, and the gap before the keys
+                let beside = if keys.is_some() { 19. + around } else { 14. };
+                let text = [label, &caps].concat();
+                automation::layout::button(d, key, 2., automation::layout::Text::Line(&text, beside))
               };
               d
             }),
@@ -4439,35 +4461,38 @@ impl Viewer {
       .min_w_0()
       .child(
         button("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), cx)
-          .on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
+          .on_press("open-file:0", cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
       )
       .child(
-        button("open-folder", msg::cmd_open_folder(lang), Some(Action::OpenFolder), cx)
-          .on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
+        button("open-folder", msg::cmd_open_folder(lang), Some(Action::OpenFolder), cx).on_press(
+          "open-folder:0",
+          cx.listener(|this, _, _, cx| this.prompt_open(true, cx)),
+        ),
       )
       .child(
-        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), cx).on_click(cx.listener(
-          |this, _, window, cx| {
+        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), cx).on_press(
+          "fit:0",
+          cx.listener(|this, _, window, cx| {
             this.fit_width(window);
             cx.notify();
-          },
-        )),
+          }),
+        ),
       )
       .child(
         button("insert", msg::cmd_insert(lang), None, cx)
-          .on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
+          .on_press("insert:0", cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
       )
-      .child(
-        button("replace-pdf", msg::cmd_replace_pdf(lang), None, cx)
-          .on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
-      )
+      .child(button("replace-pdf", msg::cmd_replace_pdf(lang), None, cx).on_press(
+        "replace-pdf:0",
+        cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx)),
+      ))
       .child(
         button("undo", msg::cmd_undo(lang), Some(Action::Undo), cx)
-          .on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
+          .on_press("undo:0", cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
       )
       .child(
         button("redo", msg::cmd_redo(lang), Some(Action::Redo), cx)
-          .on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
+          .on_press("redo:0", cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
       )
   }
 
@@ -4508,7 +4533,10 @@ impl Viewer {
                   .border_color(rgb(0x6a7080))
                   .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
               )
-              .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.color = color, cx))),
+              .on_press(
+                format_args!("color:{i}"),
+                cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.color = color, cx)),
+              ),
             ("color", i),
             format::color(s.lang, color),
             None,
@@ -4543,7 +4571,10 @@ impl Viewer {
               .bg(base)
               .hover(move |s| s.bg(hover))
               .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
-              .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx))),
+              .on_press(
+                format_args!("width:{i}"),
+                cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)),
+              ),
             ("width", i),
             format::width(s.lang, width),
             None,
@@ -4662,13 +4693,16 @@ impl Viewer {
               .relative()
               .child(bounds_probe(self.touch_button.clone()))
               .child(glyph)
-              .on_click(cx.listener(|this, _, _, cx| {
-                if !this.take_card_long_pressed() {
-                  this.close_card(cx);
-                  this.dismiss_tooltip(cx);
-                  this.toggle_touch(cx);
-                }
-              }));
+              .on_press(
+                "touch:0",
+                cx.listener(|this, _, _, cx| {
+                  if !this.take_card_long_pressed() {
+                    this.close_card(cx);
+                    this.dismiss_tooltip(cx);
+                    this.toggle_touch(cx);
+                  }
+                }),
+              );
             d.child(sep)
               .child(hints::hinted(btn, ("touch", 0), label, None, (tips, 2.), cx))
           }),
@@ -4758,6 +4792,9 @@ impl Viewer {
   }
 
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
+    if self.asks("close") {
+      return;
+    }
     // removes the info file; a quit's answer was already written
     self.automation = None;
     self.settings_file.finish();
@@ -4931,7 +4968,10 @@ impl Viewer {
               .cursor_pointer()
               .text_color(rgb(p.muted))
               .child(if expanded { "⌄" } else { "›" })
-              .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+              .on_press(
+                format_args!("expand:{i}"), // i18n-ok: control id
+                cx.listener(move |this, _, _, cx| toggle(this, cx)),
+              )
               .map(|d| {
                 let name = msg::toggle_item(self.lang, label);
                 hints::hinted(d, ("expand", i), name, None, (Side::Below, 0.), cx)
@@ -4963,20 +5003,23 @@ impl Viewer {
             d.role(gpui::Role::TreeItem)
               .aria_selected(selected)
               .cursor_pointer()
-              .on_click(cx.listener(move |this, _, window, cx| {
-                if let RowKind::Page(id) = kind {
-                  if let Some(doc) = &mut this.doc {
-                    doc.tree.go_to(kind);
+              .on_press(
+                format_args!("row:{i}"), // i18n-ok: control id
+                cx.listener(move |this, _, window, cx| {
+                  if let RowKind::Page(id) = kind {
+                    if let Some(doc) = &mut this.doc {
+                      doc.tree.go_to(kind);
+                    }
+                    this.select(Some(id), cx);
+                    // the arrows go on from here, unless a text that could not be saved kept its box open
+                    if !this.editing_text() {
+                      window.focus(&this.tree_focus, cx);
+                    }
+                  } else {
+                    toggle(this, cx)
                   }
-                  this.select(Some(id), cx);
-                  // the arrows go on from here, unless a text that could not be saved kept its box open
-                  if !this.editing_text() {
-                    window.focus(&this.tree_focus, cx);
-                  }
-                } else {
-                  toggle(this, cx)
-                }
-              }))
+                }),
+              )
           }),
       )
   }

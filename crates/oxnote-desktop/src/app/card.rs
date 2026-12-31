@@ -173,7 +173,8 @@ fn card_row(
       #[cfg(gui_test)]
       let d = {
         // the padding, the icon and the tick
-        let text = super::automation::layout::Text::Wraps(label, if ticked { 70. } else { 45. });
+        let words = [label, more.unwrap_or_default()].join(" ");
+        let text = super::automation::layout::Text::Wraps(&words, if ticked { 70. } else { 45. }, 1.);
         super::automation::layout::button(d, key, 0., text)
       };
       d
@@ -375,16 +376,19 @@ impl Viewer {
           items.clone(),
         )
         .track_focus(&self.card_focus[i])
-        .on_click(cx.listener(move |this, _, window, cx| {
-          this.dismiss_card(window, cx);
-          match action {
-            SyncAction::MarkSeen => this.mark_conflicts_seen(cx),
-            SyncAction::Retry => this.retry_sync_now(cx),
-            SyncAction::ShowDetails => this.open_sync_panel(window, cx),
-            SyncAction::KeepInFolder | SyncAction::ExportCopy => {}
-          }
-          cx.notify();
-        }))
+        .on_press(
+          key,
+          cx.listener(move |this, _, window, cx| {
+            this.dismiss_card(window, cx);
+            match action {
+              SyncAction::MarkSeen => this.mark_conflicts_seen(cx),
+              SyncAction::Retry => this.retry_sync_now(cx),
+              SyncAction::ShowDetails => this.open_sync_panel(window, cx),
+              SyncAction::KeepInFolder | SyncAction::ExportCopy => {}
+            }
+            cx.notify();
+          }),
+        )
       }))
       .into_any_element()
   }
@@ -446,10 +450,13 @@ impl Viewer {
             .track_focus(&self.card_focus[i])
             .role(gpui::Role::MenuItemRadio)
             .aria_toggled(selected.into())
-            .on_click(cx.listener(move |this, _, window, cx| {
-              this.dismiss_card(window, cx);
-              this.set_touch_mode(choice, cx);
-            })),
+            .on_press(
+              key,
+              cx.listener(move |this, _, window, cx| {
+                this.dismiss_card(window, cx);
+                this.set_touch_mode(choice, cx);
+              }),
+            ),
           );
         }
         TouchMenuEntry::OpenSettings => {
@@ -473,12 +480,15 @@ impl Viewer {
                 items.clone(),
               )
               .track_focus(&self.card_focus[i])
-              .on_click(cx.listener(|this, _, window, cx| {
-                this.dismiss_card(window, cx);
-                if !this.settings_open {
-                  this.toggle_settings(false, window, cx);
-                }
-              })),
+              .on_press(
+                "settings",
+                cx.listener(|this, _, window, cx| {
+                  this.dismiss_card(window, cx);
+                  if !this.settings_open {
+                    this.toggle_settings(false, window, cx);
+                  }
+                }),
+              ),
             );
         }
       }

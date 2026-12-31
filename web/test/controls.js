@@ -1,20 +1,26 @@
 // Every control of `oxnote-editor/contracts/controls.json` is pressed in every way it has, and does what the list says
 // and nothing else. The rules are those of the desktop (`oxnote-desktop/tests/automation/controls.rs`), in the same
-// words. A control that is not in the list fails, and one of the list that is never seen.
+// words. A control that is not in the list fails, and one of the list that is never seen. What lies over a control
+// and is not painted is caught here: the press does not arrive.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const layout = require("../../crates/oxnote-editor/contracts/layout.json");
 const contract = require("../../crates/oxnote-editor/contracts/controls.json");
 const { runCases } = require("./shell.js");
 
 const selectorOf = (c) => c.web !== undefined ? c.web : layout.controls.find(({ id }) => id === c.id).web;
-const controls = contract.controls.map((c) => ({ ...c, web: selectorOf(c), effect: c.effect.web ?? c.effect }))
+const controls = contract.controls
+  .map((c) => ({ ...c, web: selectorOf(c), effect: c.effect.web ?? c.effect, press: c.press.web ?? c.press }))
   .filter((c) => c.web && (c.only ?? "web") === "web");
 const nameOf = (c) => `${c.id}@${c.in}`;
+const KEYS = ["enter", "space", "tab", "arrows", "type"];
+const TOUCH = ["touch", "long", "swipe"];
 
 // in the page: what is open and set, and what a press did to it
 async function install(controls) {
   const { focusedByKey } = await import("./keys.js");
-  const { currentItem, itemOf } = await import("./tree.js");
+  const { currentItem, foldAll, itemOf, stuckItem } = await import("./tree.js");
   const $ = (selector) => document.querySelector(selector);
   const { t } = window.oxLang;
   const seen = (el) => el.checkVisibility() && el.getClientRects().length > 0;
@@ -52,6 +58,18 @@ async function install(controls) {
       list: t.page_list, here: t.section };
     return Object.keys(names).find((name) => names[name] === $("#menu").getAttribute("aria-label")) ?? "unknown";
   }
+  // all rows, also those that are folded or scrolled away now: each was there once
+  const ids = new Set();
+  const allRows = () => {
+    for (const el of document.querySelectorAll("#tree .rows .entry")) ids.add(el.item.id);
+    return [...ids].map(itemOf).filter(Boolean)
+      .map(({ id, kind, parent, place }) => [id, kind, parent.id ?? null, place].join()).sort().join("|");
+  };
+  me.seeAll = async () => {
+    foldAll(false);
+    for (let i = 0; i < 3; i++) await frame();
+    allRows();
+  };
   me.read = () => {
     if (me.saves !== window.oxnote.saves()) asked.push("folder");
     me.saves = window.oxnote.saves();
@@ -84,7 +102,7 @@ async function install(controls) {
       pressure: JSON.parse(viewer.pressure_options()).find((o) => o.on).name,
       theme: $("[name=theme]:checked").value,
       dock: root.dataset.dock,
-      language: window.oxLang.choice(),
+      language: window.oxLang.choice() || "system",
       page: currentItem()?.id ?? null,
       rows: viewer.op_count() && rows.length + $("#tree .rows").textContent.length,
       folded: rows.filter((el) => el.getAttribute("aria-expanded") === "false").map((el) => el.item.id).join(),
@@ -93,11 +111,12 @@ async function install(controls) {
       strip: Math.round($("#strip").scrollLeft),
       view: [seen.x, seen.y, viewer.zoom()].map((v) => Math.round(v * 100)).join(),
       edits: viewer.op_count(),
+      tree: allRows(),
       selection: viewer.has_selection(),
       marked,
       saved: Object.values(window.__oxnoteFs.written).reduce((n, bytes) => n + bytes.length, 0),
       seen: Object.entries(localStorage).filter(([k]) => k.startsWith("oxnote-seen-conflicts/")).join(),
-      asked: asked.join(),
+      asked: [...asked],
       answer: me.answer,
     };
   };
@@ -134,35 +153,101 @@ async function install(controls) {
   me.on = (el) => el.matches(chosen) || !!el.querySelector("input:checked");
   const can = "button,input,select,textarea,a[href],label[role=button],[tabindex='0'],[aria-expanded]>.arrow,.add," +
     "#here .label";
-  me.unlisted = (state) => {
-    // these are parts of another menu
-    const whole = { undone: "canvas", selection: "canvas", first: "row", subpage: "row", "window-list": "window" };
-    const all = whole[state.replace("-menu", "")] + "-menu";
-    const listed = new Set(controls.filter((c) => !c.label || c.in === state || c.in === all).flatMap(me.elements));
-    for (const { web, label } of controls) {
-      if (!label) document.querySelectorAll(web).forEach((el) => listed.add(el));
-    }
-    return [...document.querySelectorAll(can)].filter((el) => seen(el) && el.id !== "text-input")
-      .filter((el) => ![...listed].some((l) => l.contains(el)))
-      .map((el) => `${el.tagName}#${el.id} ${el.className} ${el.textContent || el.getAttribute("aria-label")}`);
+  // the names in the list of what can be pressed: of a menu only its own count, or those of the one it is a variant of
+  me.names = (el, state) => {
+    const whole = { undone: "canvas", selection: "canvas", first: "row", subpage: "row", "window-list": "window",
+      retry: "sync", seen: "sync" };
+    const at = (el.matches("input") && el.closest("label")) || el;
+    const menu = !!at.closest("#menu");
+    const of = (some) => [...new Set(some.filter((c) => c.web.startsWith("#menu") === menu)
+      .filter((c) => (c.label ? me.elements(c).includes(at) : at.matches(c.web))).map((c) => c.id))];
+    const own = of(controls.filter((c) => c.in === state));
+    const all = whole[state.replace(/-menu$/, "")] + "-menu";
+    return own.length ? own : of(controls.filter((c) => !menu || c.in === all));
   };
-  const met = (effect, before, now) => {
-    const [, verb, key, value] = /^(\w+)(?::([\w-]+)(?:=(.*))?)?$/.exec(effect);
-    if (verb === "edits") return [now.edits !== before.edits, "edits"];
-    if (verb === "asks") return [now.asked !== before.asked && now.asked.endsWith(key), "asked"];
+  me.unlisted = (state) => {
+    const told = (el) => `${el.tagName}#${el.id} ${el.className} ${el.textContent || el.getAttribute("aria-label")}`;
+    const all = [...document.querySelectorAll(can)].filter((el) => seen(el) && el.id !== "text-input");
+    const named = all.map((el) => [el, me.names(el, state)]);
+    const wrong = named.filter(([, names]) => names.length !== 1);
+    const entries = named.filter(([el]) => el.closest("#menu")).map(([, names]) => names.join());
+    const twice = entries.filter((name, i) => entries.indexOf(name) !== i);
+    return [...wrong.map(([el, names]) => `${told(el)} [${names}]`), ...twice.map((name) => "twice " + name)];
+  };
+  const numbers = new WeakMap();
+  let stops = 0;
+  // where Tab came to: a number for the place, and the names of what it is; a group of choices is one place
+  me.stop = (state) => {
+    const at = document.activeElement;
+    if (!numbers.has(at)) numbers.set(at, ++stops);
+    const group = at.type === "radio" ? [...document.getElementsByName(at.name)] : [at];
+    const tree = at.closest("#tree");
+    return { n: numbers.get(at), inside: at.closest("dialog")?.id ?? null, told: at.id || at.className || at.tagName,
+      names: at === document.body ? ["page"] : tree ? ["tree"] : group.flatMap((el) => me.names(el, state)) };
+  };
+  const differs = (a, b) => (Array.isArray(a) ? a.join() !== b.join() : a !== b);
+  // `value`: of this one of a kind
+  const met = ({ effect, value: own, how }, before, now) => {
+    const [, verb, key, named] = /^(\w+)(?::([\w-]+)(?:=(.*))?)?$/.exec(effect);
+    // a step that undo takes back as one
+    if (verb === "edits") return [now.edits === before.edits + 1, "edits"];
+    if (verb === "asks") return [now.asked.join() === [...before.asked, key].join(), "asked"];
     if (verb === "tool") return [now.tool !== before.tool && now.tool === key, "tool"];
-    const changed = now[key] !== before[key];
-    if (value?.startsWith("answer:")) return [changed && now.answer === value.slice(7), key];
-    const right = !value || value === "*" || String(now[key]) === value;
+    const changed = differs(now[key], before[key]);
+    const value = named === "*" ? own : named;
+    if (value?.startsWith?.("answer:")) return [changed && now.answer === value.slice(7), key];
+    if (key === "seen") return [changed && now.seen.includes(me.conflict), key];
+    // a pointer puts the caret into the name, else all of it is marked
+    const longer = now.typed?.length === before.typed?.length + 1;
+    if (key === "typed") return [how === "type" ? now.typed === "a" : longer, key];
+    const right = !value || String(now[key]) === String(value);
     if (verb === "opens") return [changed && !!now[key] && right, key];
     if (verb === "closes") return [changed && !now[key], key];
     if (verb === "toggles") return [changed && right, key];
     throw Error("unknown effect " + effect);
   };
+  const listOf = ({ tree }) => new Map(tree.split("|").map((row) => {
+    const [id, kind, parent, place] = row.split(",");
+    return [id, { kind, parent, place: Number(place) }];
+  }));
+  // whether the change is where it belongs: seen from the row that was pressed, from the open page or in the notebook
+  const placed = (where, before, now, row) => {
+    const [what, how, whom] = where.split(" ");
+    const [old, rows] = [listOf(before), listOf(now)];
+    const fresh = [...rows.keys()].filter((id) => !old.has(id));
+    const gone = [...old.keys()].filter((id) => !rows.has(id));
+    const id = what === "open" || whom === "open" ? before.page : row;
+    const [was, is] = [old.get(id), rows.get(id)];
+    if (how === "folds") {
+      const folded = (read) => read.folded.split(",").filter(Boolean);
+      const [a, b] = [folded(before), folded(now)];
+      return [...a.filter((v) => !b.includes(v)), ...b.filter((v) => !a.includes(v))].join() === id;
+    }
+    if (how === "renamed") return $(".entry.editing")?.item.id === id && !fresh.length && !gone.length;
+    if (how === "gone") return gone.join() === id && !fresh.length;
+    if (gone.length) return false;
+    if (how === "out") return !fresh.length && is.parent === old.get(was.parent).parent;
+    if (what === "target") {
+      const above = [...old].find(([, v]) => v.parent === was.parent && v.place === was.place - 1);
+      return !fresh.length && is.parent === above[0];
+    }
+    const { kind, parent, place } = rows.get(fresh[0]) ?? {};
+    if (fresh.length !== 1 || kind !== what || $(".entry.editing")?.item.id !== fresh[0]) return false;
+    if (how === "below") return parent === was.parent && place === was.place + 1;
+    return parent === (whom === "notebook" ? "" : id);
+  };
   const frame = () => new Promise((done) => requestAnimationFrame(done));
+  const within = async (what, done) => {
+    for (const began = performance.now(); !done(); await frame()) {
+      if (performance.now() - began > 5000) throw Error("still waits: " + what);
+    }
+  };
   // begins before the press; answers with what it did once that is seen and all is quiet
-  me.watch = (effect, el) => {
+  me.watch = (press, el) => {
+    const { effect, where } = press;
     const before = me.read();
+    const row = el.closest("#here") ? stuckItem()?.id : (el.closest(".entry") ?? $("[data-test-row]"))?.item?.id;
+    if (press.value === "target") press.value = row;
     let at = null;
     const note = (e) => (at = e.timeStamp);
     const events = ["pointerdown", "pointerup", "click", "dblclick", "contextmenu", "keydown", "keyup"];
@@ -176,7 +261,7 @@ async function install(controls) {
           if (performance.now() - began > 5000) throw Error("no event came");
           continue;
         }
-        if (effect === "nothing" ? ++frames > 3 : met(effect, before, me.read())[0]) {
+        if (effect === "nothing" ? ++frames > 3 : met(press, before, me.read())[0]) {
           ms = now - at;
           break;
         }
@@ -188,21 +273,22 @@ async function install(controls) {
       const { ms } = await me.done;
       for (const type of events) window.removeEventListener(type, note, true);
       await window.oxnote.saves();
-      while ($(".notice.leaving")) await frame();
+      await within("notice", () => !$(".notice.leaving"));
       let calm = 0;
-      while (calm < 2) calm = (await frame(), window.oxnote.quiet() ? calm + 1 : 0);
+      await within("quiet", () => (calm = window.oxnote.quiet() ? calm + 1 : 0) > 2);
       const now = me.read();
-      const ok = effect === "nothing" || met(effect, before, now);
+      const ok = effect === "nothing" || met(press, before, now);
       const own = effect === "nothing" ? null : ok[1];
-      const changed = Object.keys(now).filter((k) => now[k] !== before[k] && k !== own);
+      const changed = Object.keys(now).filter((k) => differs(now[k], before[k]) && k !== own);
       // the same read in another way
       const same = { list: ["pane"], settings: ["category"], rename: ["typed"], tool: ["color", "width"] };
       // a notice goes by itself
-      const others = changed.filter((k) => k !== "notice" || now.notice)
+      const others = changed.filter((k) => (k !== "notice" || now.notice) && (k !== "tree" || !where))
         .filter((k) => ![own, ...changed].some((by) => same[by]?.includes(k)))
         .map((k) => [k, `${before[k]} -> ${now[k]}`.slice(0, 200)]);
       const came = ms !== null && (effect === "nothing" || ok[0]);
-      return { ms, ok: came, changed: others, value: now[own], focus: me.focus(el) };
+      return { ms, ok: came, changed: others, value: JSON.stringify(now[own]), focus: me.focus(el), menu: now.menu,
+        placed: !where || !came || placed(where, before, now, row), tree: `${row}: ${before.tree} -> ${now.tree}` };
     };
   };
 }
@@ -229,7 +315,7 @@ async function enter(page, state, control) {
     delete viewer.presented_conflicts;
     delete viewer.mark_conflicts_seen;
     getSelection().removeAllRanges();
-    const list = /^(list|filtered|rename|here|row|first|subpage|section|group|reader|delete|field|window-list)/;
+    const list = /^(list|filtered|rename|here|hovered|row|first|subpage|section|group|reader|delete|field|window-list)/;
     if ($("#pane").hidden === list.test(state)) $("#navigation").click();
     // the choice is made from another one
     const [, key, value] = /^(tool|toggles:\w+)[:=](.*)$/.exec(effect) ?? [];
@@ -243,15 +329,13 @@ async function enter(page, state, control) {
       radio.onchange();
     }
     const undone = state.startsWith("undone");
-    while (!undone && viewer.can_undo()) viewer.undo();
+    for (let steps = 0; !undone && viewer.can_undo(); viewer.undo()) if (++steps > 100) throw Error("undo has no end");
     document.activeElement.blur();
   }, [state, control]);
-  const middle = async (selector) => {
-    const box = await page.locator(selector).first().boundingBox();
-    return [box.x + box.width / 2, box.y + box.height / 2];
-  };
   const right = async (at) => {
-    await page.mouse.click(...(typeof at === "string" ? await middle(at) : at), { button: "right" });
+    // a click on an element waits until it stands still, and a list may still move after an undo
+    if (typeof at === "string") await page.locator(at).first().click({ button: "right" });
+    else await page.mouse.click(...at, { button: "right" });
     await page.waitForSelector("#menu");
   };
   // on the page, beside what lies on it
@@ -271,6 +355,7 @@ async function enter(page, state, control) {
   };
   // a row that has what the menu needs, marked for the press
   const row = async (kind, place) => {
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
     const find = () => page.evaluate(async ([kind, place]) => {
       const { currentItem } = await import("./tree.js");
       const fits = ({ item }) => item.kind === kind && (kind !== "page" ||
@@ -308,6 +393,7 @@ async function enter(page, state, control) {
     const viewer = window.oxnote.viewer();
     const own = viewer.sync_status.bind(viewer);
     const id = Math.random().toString(16).slice(2).padEnd(32, "0").slice(0, 32);
+    window.__press.conflict = id;
     // the folder has no such conflict
     viewer.mark_conflicts_seen = (chunks, ids) => viewer.join_conflicts(JSON.stringify([...JSON.parse(chunks), ids]));
     viewer.presented_conflicts = () => JSON.stringify({ ids: [id] });
@@ -365,6 +451,12 @@ async function enter(page, state, control) {
         }
       });
       assert(await page.evaluate(() => !document.querySelector("#here").hidden), "no section stays on top");
+      break;
+    case "hovered-page":
+      await page.locator(await row("page", "any")).first().hover();
+      break;
+    case "hovered-section":
+      await page.locator(await row("section")).first().hover();
       break;
     case "settings":
       await settings();
@@ -506,8 +598,8 @@ async function enter(page, state, control) {
   }
 }
 
-async function press(page, how, control, el, { touches }) {
-  const { effect } = control;
+async function press(page, how, control, el, { touches, value }) {
+  const { effect, where } = control;
   const point = async () => {
     // that line is always in view, and scrolling takes it away
     const near = { block: "nearest", inline: "nearest", behavior: "instant" };
@@ -520,8 +612,21 @@ async function press(page, how, control, el, { touches }) {
     assert(hit, "something lies over it");
     return [x, y];
   };
-  const watch = () => el.evaluate((el, effect) => window.__press.watch(effect, el), effect);
-  if (["enter", "space", "arrows", "tab"].includes(how)) {
+  const watch = () => el.evaluate((el, press) => window.__press.watch(press, el), { effect, value, where, how });
+  const has = () => el.evaluate((el) => el === document.activeElement);
+  if (how === "tab") {
+    await page.evaluate(() => /** @type {HTMLElement} */ (document.activeElement).blur());
+    for (let i = 0; !(await has()); i++) {
+      if (i > 60) return { rule: "tab" };
+      await page.keyboard.press("Tab");
+    }
+    await watch();
+    await page.keyboard.type("a");
+  } else if (how === "type") {
+    if (!(await has())) return { rule: "type" };
+    await watch();
+    await page.keyboard.type("a");
+  } else if (["enter", "space", "arrows"].includes(how)) {
     await page.keyboard.press("Shift");
     const reached = await el.evaluate((el, arrows) => {
       const radio = el.querySelector("input[type=radio]");
@@ -540,8 +645,7 @@ async function press(page, how, control, el, { touches }) {
     }, how === "arrows");
     if (!reached) return { rule: "tab" };
     await watch();
-    if (how === "tab") await page.keyboard.type("a");
-    else if (how !== "arrows") await page.keyboard.press(how === "enter" ? "Enter" : "Space");
+    if (how !== "arrows") await page.keyboard.press(how === "enter" ? "Enter" : "Space");
     else {
       const on = () => el.evaluate((el) => el.isConnected ? window.__press.on(el) : true);
       const choice = await el.evaluate((el) => el.dataset.choice ?? null);
@@ -564,6 +668,10 @@ async function press(page, how, control, el, { touches }) {
       await page.mouse.down();
       await page.mouse.move(at[0] + 40, at[1], { steps: 3 });
       await page.mouse.up();
+    } else if (how === "swipe") {
+      await touches("touchStart", at);
+      for (const by of [20, 40]) await touches("touchMove", [at[0] + by, at[1]]);
+      await touches("touchEnd");
     } else if (how === "long") {
       await touches("touchStart", at);
       await page.evaluate(() => window.__press.done);
@@ -576,7 +684,7 @@ async function press(page, how, control, el, { touches }) {
 
 const groups = {
   "the bars": /^(plain|edited|undone|moved|strip|strip-end|panel|(sync|touch)-menu|(retry|seen)-(menu|panel))$/,
-  "the page list": /^(list|filtered|rename|here|row-menu|first-menu|subpage-menu)$/,
+  "the page list": /^(list|filtered|rename|here|hovered-page|hovered-section|row-menu|first-menu|subpage-menu)$/,
   "sections, groups and questions": /^(section-menu|group-menu|list-menu|question|delete-question|problem|offer)$/,
   "the settings": /^(settings|appearance|writing|about|searched)$/,
   "the menus of the page": /^(canvas|undone|selection|dock|window|window-list|field|box|text)-menu$/,
@@ -585,24 +693,40 @@ const groups = {
 
 module.exports = async (tools) => {
   const issues = new Map();
-  const pressed = new Set();
+  const tried = new Set();
   const times = [];
   const fail = (control, how, rule, what = "") => issues.set([nameOf(control), how, rule].join("/"), what);
-  const waysOf = (c, touch) => (c.press.web ?? c.press).filter((how) => ["touch", "long"].includes(how) === touch);
+  const waysOf = (c, touch) => c.press.filter((how) => TOUCH.includes(how) === touch);
+  const hosts = ["web", "desktop"];
+  const twice = (all) => all.filter((v, i) => all.indexOf(v) !== i).join(", ");
+  for (const c of contract.controls) assert(!c.only || hosts.includes(c.only), "no such host: " + nameOf(c));
+  assert.equal(twice(controls.flatMap((c) => c.press.map((how) => `${nameOf(c)}/${how}`))), "", "twice in the list");
+  for (const { id, host, by: [file, text], why } of contract.left_out) {
+    assert(why && [...hosts, "both"].includes(host), "no reason or host: " + id);
+    assert(host === "desktop" || fs.readFileSync(path.resolve(__dirname, "../..", file), "utf8").includes(text),
+      `${id} is not in ${file} any more`);
+  }
+  for (const { id, web, region } of layout.controls) {
+    assert(!web || region || controls.some((c) => c.id === id), "not pressed: " + id);
+  }
   for (const c of controls) {
-    const keys = (c.press.web ?? c.press).some((how) => ["enter", "space", "tab", "arrows"].includes(how));
-    const extra = c.disabled || (c.press.web ?? c.press).every((how) => ["right", "long"].includes(how));
-    assert(keys || c.no_key || extra, "no reason: " + nameOf(c));
+    // the other way to a menu, beside what a press does
+    const extra = c.disabled || c.press.every((how) => ["right", "long"].includes(how));
+    assert(c.press.some((how) => KEYS.includes(how)) || c.no_key || extra, "no reason for no key: " + nameOf(c));
+    assert(c.press.some((how) => TOUCH.includes(how)) || c.no_touch || extra, "no reason for no touch: " + nameOf(c));
+    assert(!c.effect.endsWith("=*") || c.values || c.id === "row", "no values: " + nameOf(c));
     assert(c.effect !== "nothing" || c.why, "no reason: " + nameOf(c));
     assert(Object.values(groups).some((states) => states.test(c.in)), "no group: " + nameOf(c));
   }
   const run = (states, touch) => async (page, { open, pickFolder, notebook, dir }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     const own = async () => {
-      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.setViewportSize({ width: 1280, height: 2000 });
       if (states.test("reader-menu")) await open(page, "testdata/onenote-rs/New Section Group");
       else await pickFolder(page, notebook, { layout: true });
       await page.evaluate(install, controls);
+      await page.evaluate(() => window.__press.seeAll());
+      await page.setViewportSize({ width: 1280, height: 800 });
     };
     await own();
     if (states.test("list")) {
@@ -624,61 +748,54 @@ module.exports = async (tools) => {
     const cdp = await page.context().newCDPSession(page);
     const touches = (type, ...points) => cdp.send("Input.dispatchTouchEvent",
       { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
-    const checked = new Set();
     const find = async (control) => {
       const list = await page.evaluateHandle((c) => window.__press.elements(c), control);
       return [...(await list.getProperties()).values()].map((h) => h.asElement());
     };
     for (const control of controls.filter((c) => states.test(c.in))) {
       for (const how of waysOf(control, touch)) {
-        const values = new Set();
-        // the first way presses all of a kind, the others one
-        const all = control.effect.endsWith("=*") && ["click", "touch"].includes(how);
+        const kind = control.effect.endsWith("=*");
+        const what = `${nameOf(control)}/${how}`;
         for (let i = 0, n = 1; i < n; i++) {
-          const what = `${nameOf(control)}/${how}`;
+          tried.add(what);
           try {
             await page.setViewportSize({ width: 1280, height: 800 });
             await enter(page, control.in, control);
-            if (!checked.has(control.in)) {
-              checked.add(control.in);
-              const unlisted = await page.evaluate((state) => window.__press.unlisted(state), control.in);
-              assert(!unlisted.length, `not in the list: ${unlisted.join(", ")}`);
-            }
+            const unlisted = await page.evaluate((state) => window.__press.unlisted(state), control.in);
+            assert(!unlisted.length, `not in the list, or not once: ${unlisted.join(", ")}`);
             let els = await find(control);
             if (!els.length) {
               fail(control, how, "missing");
               break;
             }
-            if (all) n = els.length;
-            if (control.effect.endsWith("=*") && await els[i].evaluate((el) => window.__press.on(el))) {
+            if (kind) n = els.length;
+            if (control.values && n !== control.values.length) fail(control, how, "count", String(n));
+            if (kind && await els[i].evaluate((el) => window.__press.on(el))) {
               await els[(i + 1) % els.length].click();
               els = await find(control);
             }
             if (control.disabled) {
               const off = await els[i].evaluate((el) => el.disabled || el.getAttribute("aria-disabled") === "true");
               if (!off) fail(control, how, "enabled");
-              else if (["enter", "space"].includes(how) && control.web !== "#menu button") {
-                pressed.add(nameOf(control));
-                continue;
-              }
+              else if (["enter", "space"].includes(how) && control.web !== "#menu button") continue;
             }
-            const result = await press(page, how, control, els[i], { touches });
-            pressed.add(nameOf(control));
+            const value = kind ? control.values?.[i] ?? "target" : null;
+            const result = await press(page, how, control, els[i], { touches, value });
             if (result.rule) {
               fail(control, how, result.rule);
               continue;
             }
-            if (!result.ok) fail(control, how, "effect");
+            if (!result.ok) fail(control, how, "effect", `${value ?? ""} ${result.value}`);
             else times.push([result.ms, what]);
-            if (all) {
-              if (values.has(result.value)) fail(control, how, "same", String(result.value));
-              values.add(result.value);
-            }
-            const also = [...(control.also ?? []), ...(/-menu$/.test(control.in) && !control.disabled ? ["menu"] : [])];
+            if (!result.placed) fail(control, how, "where", result.tree);
+            // a command closes the menu it is in
+            const command = /-menu$/.test(control.in) && !control.disabled;
+            if (command && result.menu) fail(control, how, "menu", result.menu);
+            const also = [...(control.also ?? []), ...(command ? ["menu"] : [])];
             for (const [key, what] of result.changed) if (!also.includes(key)) fail(control, how, "other:" + key, what);
             const focus = [control.focus].flat();
-            const wanted = focus[["enter", "space", "arrows", "tab"].includes(how) ? focus.length - 1 : 0];
-            if (wanted !== "any" && !result.focus.includes(wanted)) fail(control, how, "focus", result.focus.join());
+            const wanted = focus[KEYS.includes(how) ? focus.length - 1 : 0];
+            if (!result.focus.includes(wanted)) fail(control, how, "focus=" + result.focus[0]);
           } catch (e) {
             throw Error(`${what}: ${e.message}`);
           }
@@ -686,8 +803,44 @@ module.exports = async (tools) => {
       }
     }
   };
+  // Tab as a user presses it: all around, and back by one
+  const walk = async (page, state, names, inside) => {
+    const stop = () => page.evaluate((state) => window.__press.stop(state), state);
+    const stops = [];
+    for (;;) {
+      await page.keyboard.press("Tab");
+      const at = await stop();
+      if (at.n === stops[0]?.n) break;
+      assert(!stops.some(({ n }) => n === at.n), `Tab is held at ${at.told}`);
+      assert(stops.length < 100, "Tab has no end");
+      assert(at.names.length, `Tab comes to what is not in the list: ${at.told}`);
+      assert(at.inside === inside, `Tab leaves ${inside}: ${at.told}`);
+      stops.push(at);
+    }
+    await page.keyboard.press("Shift+Tab");
+    assert.equal((await stop()).n, stops.at(-1).n, "Shift+Tab does not go back");
+    const seen = stops.flatMap((at) => at.names);
+    const missed = names.filter((name) => !seen.includes(name));
+    assert(!missed.length, `Tab does not come to ${missed}: ${stops.map(({ told }) => told)}`);
+  };
+  const byKey = (...states) => [...new Set(controls
+    .filter((c) => states.includes(c.in) && !c.disabled && c.press.some((how) => KEYS.includes(how)))
+    .map(({ id }) => (["row", "section"].includes(id) ? "tree" : id)))];
+  const all = "Tab goes to every control of the window and of the settings, and on";
+  const walks = { [all]: async (page, { pickFolder, notebook }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await pickFolder(page, notebook, { layout: true });
+    await page.evaluate(install, controls);
+    await enter(page, "list", controls[0]);
+    await walk(page, "list", byKey("plain", "list"), null);
+    await page.focus("#settings-button");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#settings[open]");
+    await walk(page, "settings", byKey("settings", "appearance"), "settings");
+  } };
   for (const touch of [false, true]) {
-    const cases = {};
+    const cases = touch ? {} : walks;
     for (const [name, states] of Object.entries(groups)) {
       if (!controls.some((c) => states.test(c.in) && waysOf(c, touch).length)) continue;
       const how = touch ? "touched" : "with mouse and keys";
@@ -695,19 +848,24 @@ module.exports = async (tools) => {
     }
     await runCases(cases, { ...tools, start: () => tools.start(touch) });
   }
-  if (process.env.CASE) return void console.log([...issues].map(([k, v]) => `${k} ${v}`).join("\n"));
   times.sort(([a], [b]) => b - a);
   console.log("ms to the first frame with the effect, slowest first: " +
     times.slice(0, 12).map(([ms, what]) => `${what} ${Math.round(ms)}`).join(", "));
-  const known = new Set(contract.known.filter((k) => k.host === "web").flatMap(({ ids, press, rule, why }) => {
-    assert(why, "no reason");
-    return ids.flatMap((id) => press.map((how) => [id, how, rule].join("/")));
-  }));
+  const ways = controls.flatMap((c) => c.press.map((how) => `${nameOf(c)}/${how}`));
+  const mistakes = contract.known.flatMap(({ host, ids, press, rule, why }) => {
+    assert(why && hosts.includes(host), "no reason or host: " + ids);
+    return host === "web" ? ids.flatMap((id) => press.map((how) => [id, how, rule].join("/"))) : [];
+  });
+  assert.equal(twice(mistakes), "", "known twice");
+  const wayOf = (key) => key.split("/").slice(0, 2).join("/");
+  const nowhere = mistakes.filter((key) => !ways.includes(wayOf(key))).join(", ");
+  assert(!nowhere, "known of what is not pressed: " + nowhere);
+  const known = new Set(mistakes);
   const lines = (keys) => keys.sort().map((key) => `\n  ${key} ${issues.get(key) ?? ""}`).join("");
   const fresh = lines([...issues.keys()].filter((key) => !known.has(key)));
-  const gone = lines([...known].filter((key) => !issues.has(key)));
-  const never = controls.map(nameOf).filter((name) => !pressed.has(name)).join(", ");
+  const gone = lines([...known].filter((key) => tried.has(wayOf(key)) && !issues.has(key)));
+  const never = process.env.CASE ? "" : ways.filter((way) => !tried.has(way)).join(", ");
   tools.check(!fresh && !gone && !never, fresh || gone || never
     ? `controls: not known:${fresh}\nno longer there:${gone}\nnever pressed: ${never}`
-    : `${new Set(controls.map((c) => c.id)).size} controls pressed`);
+    : `${new Set([...tried].map((way) => way.split("@")[0])).size} controls pressed`);
 };

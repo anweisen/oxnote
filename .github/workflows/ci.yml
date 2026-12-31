@@ -97,6 +97,7 @@ jobs:
           # not set yet: the check prints `skipped (no patterns)` and passes
           OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
       - run: cargo xtask i18n
+      - run: cargo xtask clicks
       - run: cargo xtask layers
       # typos knows English only
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends hunspell hunspell-de-de
