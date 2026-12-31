@@ -107,6 +107,7 @@ in each run.
 | resize | menu open | as above | as above. The menu was open before; on the web it closes with the first step, so each change is one step |
 | panels | settings, menu of the sync button, sync details, menu of the touch switch (right click), page list | web: button released (right click: pressed). Desktop: pressed, released at once; the sync details by Enter in the menu | the panel can be seen at all; the rest of an animation is not inside |
 | pen | a sample of the pen (in `ink-20000` on the page with the strokes) | each of 120 samples a second for one second, three strokes | web: the first drawing after the viewer was given the sample. Desktop: ink at the place of the sample |
+| pen | the pen is lifted; the same for a stroke that is the only one to undo, which turns Undo on (since M25-3) | the lift, after a rest with the pen down | web: the first drawing after the stroke was stored. Desktop: the next picture of the window; its work is all until the window rests |
 | reader | a letter in the search, change of page, jumps in the list, opening the settings, with a screen reader on (web) | as above | as above |
 | memory | at rest, during and after a walk through the list and ten pages | | see below |
 

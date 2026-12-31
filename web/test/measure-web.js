@@ -105,6 +105,7 @@ function agent() {
     window.addEventListener(type, (e) => {
       if (!e.isTrusted) return;
       begin(type, e.timeStamp);
+      if (type === "pointerup") m.liftedAt = e.timeStamp;
       if (type === "pointermove" && m.pen) {
         // as the app does: without a list the event is the sample
         const all = e.getCoalescedEvents();
@@ -577,13 +578,26 @@ const groups = {
       await page.evaluate(() => (window.__m.pen = null));
       assert.ok(times.length >= 100, `${times.length} samples of ${samples} came`);
       out.push({ name: "a sample of the pen", times, sent: samples });
-      await page.mouse.up();
-      await page.waitForFunction((before) => window.oxnote.viewer().op_count() > before, before);
+      out.push({ name: "the pen is lifted", times: [await lift(before)] });
     };
+    // to the first picture with the stroke as it is stored
+    const lift = (before) => s.once("pointerup", (before) =>
+      window.oxnote.viewer().op_count() > before && window.__m.drew(window.__m.liftedAt), before, () => page.mouse.up());
     // the first stroke starts a layer
     await stroke(0, []);
     await s.traced(async (out) => {
       for (const k of [1, 2, 3]) await stroke(k, out);
+      for (let i = 0; i < 6; i++) {
+        while (await page.evaluate(() => window.oxnote.viewer().can_undo())) {
+          await page.keyboard.press("Control+z");
+          await s.quiet();
+        }
+        const before = await page.evaluate(() => window.oxnote.viewer().op_count());
+        await page.mouse.move(box.x + 200, box.y + 400);
+        await page.mouse.down();
+        await page.mouse.move(box.x + 300, box.y + 420, { steps: 10 });
+        out.push({ name: "the pen is lifted, the first stroke to undo", times: [await lift(before)] });
+      }
     });
     return [s];
   },

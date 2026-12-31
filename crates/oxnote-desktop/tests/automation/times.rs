@@ -247,6 +247,27 @@ impl User {
     }
   }
 
+  /// Lifts the pen: until the next picture. `work` is all that comes of it, until the window rests.
+  fn lift(&mut self) -> Time {
+    self.calm();
+    let (work, start) = (self.work(), Instant::now());
+    self.button(false, 1);
+    let (mut first, mut last) = (None, start);
+    while first.is_none() || last.elapsed() < CALM {
+      if let Some(at) = self.new_pixels() {
+        first.get_or_insert(at);
+        last = at;
+      }
+      assert!(start.elapsed() < QUICK, "no picture after the lift, or no rest");
+      std::thread::sleep(Duration::from_micros(200));
+    }
+    self.rested.set(true);
+    Time {
+      ms: ms(start, first.unwrap()),
+      work: self.work() - work,
+    }
+  }
+
   fn click(&self, at: (f32, f32)) {
     self.point(at);
     self.button(true, 1);
@@ -825,10 +846,11 @@ fn pen_samples(v: &mut Visit) {
       assert!(begin.elapsed() < QUICK, "{} samples are not shown", open.len());
       std::thread::sleep(Duration::from_micros(200));
     }
-    v.user.button(false, 1);
+    let lifted = v.user.lift();
     assert!(times.len() >= 40, "only {} samples can be seen", times.len());
     // the first stroke starts a layer
     if k > 0 {
+      v.add("the pen is lifted", lifted);
       v.row("a sample of the pen", "ms").add_stream(Stream {
         begin,
         sent,
@@ -837,6 +859,21 @@ fn pen_samples(v: &mut Visit) {
         shown,
       });
     }
+  }
+  for _ in 0..6 {
+    while v.state()["undone"][0] == true {
+      v.c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+      v.idle();
+    }
+    let (x, y) = (f32::from(cx) + 200.0, f32::from(cy) + 400.0);
+    v.user.point((x, y));
+    v.user.button(true, 1);
+    for i in 1..=10 {
+      v.user.point((x + 10.0 * i as f32, y + 2.0 * i as f32));
+    }
+    let lifted = v.user.lift();
+    assert_eq!(v.state()["undone"][0], true, "the stroke is there");
+    v.add("the pen is lifted, the first stroke to undo", lifted);
   }
 }
 

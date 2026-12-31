@@ -25,12 +25,12 @@ const { difference, keyOf, parse, parts, slots, tables } = require("./measure-re
 // a visit that hangs.
 const HOSTS = {
   web: {
-    seconds: { start: 9, page: 6, type: 5, list: 5, resize: 16, panels: 7, pen: 7, reader: 6, memory: 4 },
+    seconds: { start: 9, page: 6, type: 5, list: 5, resize: 16, panels: 7, pen: 12, reader: 6, memory: 4 },
     slow: [1, 6],
   },
   desktop: {
     // no search and no field for a name there, and no way to have it slower
-    seconds: { start: 8, page: 7, list: 5, resize: 26, panels: 14, pen: 7, memory: 5 },
+    seconds: { start: 8, page: 7, list: 5, resize: 26, panels: 14, pen: 13, memory: 5 },
     slow: [1],
   },
 };
