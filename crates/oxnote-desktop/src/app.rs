@@ -4982,10 +4982,28 @@ impl Viewer {
   }
 }
 
-/// Records the bounds of the element it fills, so the child window host leaves that area to GPUI.
+/// Who gets the pointer, the wheel and the pinch over something that lies on the page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Over {
+  /// It has controls: nothing of them reaches the page.
+  Takes,
+  /// Only to read: a stroke begins and goes on under it.
+  Lets,
+}
+
+/// All that lies over the page says so here, before its own parts are laid out. The child window host leaves the area to
+/// GPUI, and GPUI gives the canvas below only what `over` lets through.
+fn lies_over(viewer: &Entity<Viewer>, bounds: Bounds<Pixels>, over: Over, window: &mut Window, cx: &mut App) {
+  viewer.update(cx, |v, _| v.overlays.push(bounds));
+  if over == Over::Takes {
+    window.insert_hitbox(bounds, HitboxBehavior::BlockMouse);
+  }
+}
+
+/// Tells [`lies_over`] the bounds of the element it fills, which only shows something.
 fn overlay_probe(viewer: Entity<Viewer>) -> impl IntoElement {
   canvas(
-    move |b, _, cx| viewer.update(cx, |v, _| v.overlays.push(b)),
+    move |b, window, cx| lies_over(&viewer, b, Over::Lets, window, cx),
     |_, _, _, _| {},
   )
   .absolute()

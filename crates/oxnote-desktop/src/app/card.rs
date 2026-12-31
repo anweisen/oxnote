@@ -566,7 +566,7 @@ impl Viewer {
         };
         let bounds = Bounds::new(point(px(left), px(top)), sz);
         card_bounds_slot.set(Some(bounds));
-        viewer.update(cx, |v, _| v.overlays.push(bounds));
+        lies_over(&viewer, bounds, Over::Takes, window, cx);
         element.prepaint_at(bounds.origin, window, cx);
         (element, bounds)
       },

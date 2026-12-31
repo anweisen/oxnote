@@ -158,7 +158,6 @@
     {"host": "desktop", "ids": ["section@list", "expand@list"], "press": ["click", "touch"], "rule": "focus", "why": "A click on a section takes the focus to the page, one on a page row leaves it in the list."},
     {"host": "desktop", "ids": ["settings@settings"], "press": ["click", "touch"], "rule": "focus", "why": "The button keeps the focus after a click, all others leave it to the page."},
     {"host": "desktop", "ids": ["details@sync-menu"], "press": ["enter", "space"], "rule": "focus", "why": "The panel opens without the focus; on the web it goes to its close button."},
-    {"host": "desktop", "ids": ["details@sync-menu", "retry@retry-menu", "seen@seen-menu", "touch-auto@touch-menu", "touch-draw@touch-menu", "touch-pan@touch-menu", "touch-settings@touch-menu"], "press": ["click", "touch"], "rule": "other:edits", "why": "The click goes through the menu to the page: with the pen it leaves a dot there."},
     {"host": "web", "ids": ["here@here"], "press": ["click", "touch"], "rule": "focus", "why": "A press on the section that stays on top leaves the focus on the page, one on a row takes it to the list."}
   ]
 }

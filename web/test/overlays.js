@@ -357,6 +357,56 @@ const cases = {
     assert.equal(await page.locator("#menu").count(), 0, "the right button closes it as well");
   },
 
+  async "what is done on a menu does not reach the page"(page, tools) {
+    await long(page, tools);
+    await page.click("#t-pen");
+    const cdp = await page.context().newCDPSession(page);
+    const now = () => page.evaluate(() => {
+      const viewer = window.oxnote.viewer();
+      const { view } = JSON.parse(viewer.view_extent());
+      // not its width: the sync panel takes a part of it
+      return [viewer.op_count(), view.x, view.y, viewer.zoom()].join();
+    });
+    const settled = () => page.waitForFunction(() => window.oxnote.quiet());
+    const before = await now();
+    for (const button of ["#sync-button", "#touch"]) {
+      const open = async () => {
+        await page.click(button, { button: "right" });
+        await page.waitForSelector("#menu");
+      };
+      await open();
+      const n = await page.locator("#menu button").count();
+      const [x, y] = await middle(page, "#menu");
+      await page.mouse.move(x, y);
+      for (const key of [null, "Control"]) {
+        if (key) await page.keyboard.down(key);
+        await page.mouse.wheel(0, 240);
+        await painted(page);
+        if (key) await page.keyboard.up(key);
+        await settled();
+        assert.equal(await now(), before, `${button}: the wheel, ${key}`);
+      }
+      await page.keyboard.press("Escape");
+      // a press on each entry that moves and is released there or on the page
+      for (const pointerType of ["mouse", "pen"]) for (let i = 0; i < n; i++) for (const dx of [10, -400]) {
+        await open();
+        const box = await page.locator("#menu button").nth(i).boundingBox();
+        const [left, top] = [box.x + box.width / 2, box.y + box.height / 2];
+        const send = (type, x, buttons) => cdp.send("Input.dispatchMouseEvent",
+          { type, x, y: top, button: "left", buttons, clickCount: 1, pointerType });
+        await send("mousePressed", left, 1);
+        for (const part of [0.5, 1]) await send("mouseMoved", left + dx * part, 1);
+        await send("mouseReleased", left + dx, 0);
+        await painted(page);
+        await page.keyboard.press("Escape");
+        if (await page.isVisible("#sync")) await page.click("#close-sync");
+        await page.evaluate(() => document.querySelector("#settings").close());
+        await settled();
+        assert.equal(await now(), before, `${button}: ${pointerType} on entry ${i}, ${dx}`);
+      }
+    }
+  },
+
   async "the page's menu has undo, zoom and tools; the keyboard walks it and returns the focus"(page, tools) {
     await long(page, tools);
     await tools.penStroke(page, 0.4, 0.4);

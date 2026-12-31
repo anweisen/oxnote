@@ -268,8 +268,7 @@ impl Viewer {
         let bounds = Bounds::new(point(px(x), px(y)), size);
         #[cfg(gui_test)]
         drawn.set(Some(bounds));
-        // the canvas of the Windows host is a window of its own above this one
-        viewer.update(cx, |v, _| v.overlays.push(bounds));
+        lies_over(&viewer, bounds, Over::Lets, window, cx);
         element.prepaint_at(bounds.origin, window, cx);
         Some(element)
       },

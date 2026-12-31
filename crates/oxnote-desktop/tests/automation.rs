@@ -8498,6 +8498,91 @@ fn a_tool_key_does_not_end_a_drag_of_the_selection() {
 
 /// Sync icon shows each state at fixed 32x32 size, opens the sync card with Mark as seen (persisted across restart),
 /// confirms Ctrl+S when allowed, and settles with zero idle repaints.
+/// A menu lies over the page: what is done on it stays there. The zoom level is only to read, a stroke goes on under it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_menu_keeps_the_pointer_and_the_wheel_from_the_page() {
+  let dir = TempDir::new("over-the-page");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "sync_preview", "state": "paused", "reduced_motion": true}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let canvas = state(&mut c)["canvas"].clone();
+  let mouse = |c: &mut Client, steps: &[(&str, f32, f32)], button: &str, by: &Value| {
+    for (phase, x, y) in steps {
+      c.ok(json!({"cmd": "mouse", "phase": phase, "x": x, "y": y, "button": button, "by": by}));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+  };
+  let open = |c: &mut Client, control: &str| {
+    let (x, y) = centre(&state(c)["controls"][control]);
+    mouse(c, &[("down", x, y), ("up", x, y)], "right", &Value::Null);
+    let items = state(c)["card_items"].as_object().unwrap().clone();
+    assert!(items.len() > 1, "{control}: {items:?}");
+    items
+  };
+  let drawn = |c: &mut Client| state(c)["undone"][0] == true;
+  let view = |c: &mut Client| [state(c)["origin"].clone(), state(c)["zoom"].clone()];
+  let mut leaks = Vec::new();
+  for control in ["sync:0", "touch:0"] {
+    let items = open(&mut c, control);
+    let (x, y) = centre(items.values().next().unwrap());
+    let beside = (side(&canvas, 0) + 40.0, side(&canvas, 1) + side(&canvas, 3) - 40.0);
+    for (pad, ctrl) in [("scroll", false), ("scroll", true), ("pinch", false)] {
+      let mut moves = |at: (f32, f32)| {
+        let before = view(&mut c);
+        for (phase, d) in [("down", 0.0), ("move", -90.0), ("up", 0.0)] {
+          c.ok(json!({"cmd": "trackpad", "pad": pad, "phase": phase, "x": at.0, "y": at.1, "d": d, "ctrl": ctrl}));
+        }
+        c.ok(json!({"cmd": "wait_idle"}));
+        view(&mut c) != before
+      };
+      if moves((x, y)) {
+        leaks.push(format!("{control}: {pad}, ctrl {ctrl}"));
+      }
+      assert!(moves(beside), "{pad}, ctrl {ctrl}: the page beside the menu");
+    }
+    c.ok(json!({"cmd": "key", "keys": "escape"}));
+    for name in items.keys() {
+      for by in [Value::Null, json!("touch"), json!("pen")] {
+        for (what, dx) in [("a click", 12.0), ("a press that ends on the page", -400.0)] {
+          let (x, y) = centre(&open(&mut c, control)[name]);
+          let steps = [
+            ("down", x, y),
+            ("move", x + dx / 2.0, y),
+            ("move", x + dx, y),
+            ("up", x + dx, y),
+          ];
+          mouse(&mut c, &steps, "left", &by);
+          if drawn(&mut c) {
+            leaks.push(format!("{control}: {what} on {name}, by {by}"));
+            c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+            c.ok(json!({"cmd": "wait_idle"}));
+          }
+          let s = state(&mut c);
+          if s["settings_open"] == true || !s["card"].is_null() {
+            c.ok(json!({"cmd": "key", "keys": "escape"}));
+          }
+          c.ok(json!({"cmd": "tool", "name": "pen"}));
+        }
+      }
+    }
+  }
+  assert!(leaks.is_empty(), "came through to the page:\n{}", leaks.join("\n"));
+  let (x, y) = (
+    side(&canvas, 0) + side(&canvas, 2) - 30.0,
+    side(&canvas, 1) + side(&canvas, 3) - 24.0,
+  );
+  mouse(
+    &mut c,
+    &[("down", x, y), ("move", x - 5.0, y), ("up", x - 9.0, y)],
+    "left",
+    &Value::Null,
+  );
+  assert!(drawn(&mut c), "the zoom level is in the way");
+  stop(app, c);
+}
+
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn sync_icon_card_mark_seen_and_touch_switch_menu() {
