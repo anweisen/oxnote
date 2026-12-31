@@ -92,6 +92,9 @@ function options([host, ...rest]) {
     o.groups[n] = GROUPS[n].filter((g) => known.includes(g) && (!o.wanted || o.wanted.includes(g)));
     check(o.groups[n].length, `none of these groups on ${n}: ${GROUPS[n].join(", ")}`);
   }
+  for (const g of o.wanted ?? []) {
+    check(o.notebooks.some((n) => o.groups[n].includes(g)), `no group ${g} on ${o.notebooks.join(", ")}`);
+  }
   return o;
 }
 
@@ -282,7 +285,11 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((e) => {
-  console.error(e instanceof Refused ? e.message : e);
-  process.exit(e instanceof Refused ? 2 : 1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e instanceof Refused ? e.message : e);
+    process.exit(e instanceof Refused ? 2 : 1);
+  });
+}
+
+module.exports = { options };

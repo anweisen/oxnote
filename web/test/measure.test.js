@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
 
+const { options } = require("./measure.js");
 const { difference, parse, slots, tables } = require("./measure-report.js");
 const { missedFrames, readTrace } = require("./measure-trace.js");
 const { agent, timed } = require("./measure-web.js");
@@ -27,8 +28,8 @@ const many = (n, value) => Array(n).fill(value);
 
 test("late frames count although the median and the work are the same", () => {
   const text = file(manifest(5, "today", "late"), (name) => name === "late"
-    ? { values: [...many(90, 10), ...many(10, 200)], work: 3, frames: [50, 100] }
-    : { values: many(100, 10), work: 3, frames: [0, 100] });
+    ? { values: [...many(90, 10), ...many(10, 200)], sent: 100, work: 3, frames: [50, 100] }
+    : { values: many(100, 10), sent: 100, work: 3, frames: [0, 100] });
   const report = tables(parse(text));
   assert.match(report, /late, .*: 95 % \+190/);
   assert.match(report, /late, .*: worst \+190/);
@@ -75,9 +76,10 @@ test("the second run of the first build has a row of its own, with as many value
 });
 
 test("inputs that cannot be seen are named", () => {
-  const some = tables(parse(file(manifest(1, "today"), () => ({ values: many(40, 10), sent: 120 }))));
+  const stream = { sent: 120, work: 1, frames: [0, 60] };
+  const some = tables(parse(file(manifest(1, "today"), () => ({ values: many(40, 10), ...stream }))));
   assert.match(some, /\| 80 of 240 \|$/m);
-  const all = tables(parse(file(manifest(1, "today"), () => ({ values: many(120, 10), sent: 120 }))));
+  const all = tables(parse(file(manifest(1, "today"), () => ({ values: many(120, 10), ...stream }))));
   assert.match(all, /\| 240 \|$/m);
 });
 
@@ -115,6 +117,44 @@ test("half a round, a repeated one, a repeated row and a damaged line are refuse
   assert.throws(changed((p) => (p.visits[1].rows[0].values = [null])), /a value is missing/);
   assert.throws(changed((p) => (p.round = 1)), /twice or not planned/);
   assert.throws(() => parse(`${lines[0]}\n{"rou\n${lines[1]}\n`), SyntaxError);
+});
+
+// a file of five rounds in which `change` was made to the rows of all visits of the second
+function changed(row, change) {
+  const lines = file(manifest(5, "today"), () => row).trimEnd().split("\n").map((l) => JSON.parse(l));
+  for (const { rows } of lines[1].visits.concat(...lines.slice(2).map((l) => l.visits))) {
+    rows.push({ group: "pen", scenario: "another", unit: "MB", values: [1] });
+  }
+  lines[2].visits.forEach(change);
+  return () => parse(`${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+}
+
+test("a scenario, a unit or a field that one round lacks is refused", () => {
+  const plain = { values: [10], work: 1 };
+  assert.doesNotThrow(changed(plain, () => {}));
+  assert.throws(changed(plain, (v) => v.rows.pop()), /round 2.*not in every round: pen\|another/);
+  assert.throws(changed(plain, (v) => (v.rows[1].unit = "ms")), /round 2.*not in every round: pen\|another\|MB/);
+  assert.throws(changed(plain, (v) => delete v.rows[0].work), /round 2.*not in every round: pen\|a sample/);
+});
+
+test("a stream without its inputs, its work or its frames is refused, also when no round has them", () => {
+  const stream = { scenario: "a sample of the pen", values: [10], sent: 1, work: 1, frames: [0, 1] };
+  const all = (row) => () => parse(file(manifest(5, "today"), () => row));
+  assert.doesNotThrow(all(stream));
+  for (const field of ["sent", "work", "frames"]) {
+    assert.throws(all({ ...stream, [field]: undefined }), /a stream without/);
+    assert.throws(all({ ...stream, scenario: "a new one", [field]: undefined }), /a stream without/);
+  }
+  assert.throws(all({ scenario: "scrolling the list", values: [10] }), /a stream without/);
+  assert.throws(all({ ...stream, frames: [0, 0] }), /a stream without/);
+});
+
+test("groups that no chosen notebook has are refused, those of one of them are not", () => {
+  const of = (notebooks, groups) =>
+    options(["web", "a=.", "--notebooks-in", ".", "--notebooks", notebooks, "--groups", groups]).groups;
+  assert.throws(() => of("one-page", "pen,list"), /no group list on one-page/);
+  assert.throws(() => of("one-page", "list"), /none of these groups/);
+  assert.deepEqual(of("one-page,many-3000", "panels,pen"), { "one-page": ["panels", "pen"], "many-3000": ["panels"] });
 });
 
 test("another order of the builds is another experiment", () => {

@@ -47,8 +47,18 @@ function parts(manifest) {
   }
   return all;
 }
+// each input of these has its own time; a row of them also says how many were sent, their work and the missed pictures
+const STREAMS = ["scrolling the list", "a sample of the pen"];
+const FIELDS = ["sent", "work", "frames"];
 const keyOf = ({ round, notebook, slow }) => `${round}|${notebook}|${slow}`;
 const scenarioOf = (r) => `${r.group}|${r.scenario}|${r.unit}`;
+// the scenarios of a visit, each with the fields it has beside its values
+const contentOf = ({ rows }) => rows.map((r) => [scenarioOf(r), ...FIELDS.filter((f) => r[f] !== undefined)].join("|"));
+// a scenario that one of them lacks, or has in another form
+function odd(a, b) {
+  const [one, other] = [a, b].map(contentOf);
+  return one.find((s) => !other.includes(s)) ?? other.find((s) => !one.includes(s));
+}
 
 function checkPart(manifest, part) {
   const where = `round ${keyOf(part)}`;
@@ -58,9 +68,16 @@ function checkPart(manifest, part) {
   if (new Set(wanted).size !== wanted.length) throw new Error(`${where}: a scenario twice in one visit`);
   const groups = new Set(part.visits[0].rows.map((r) => r.group));
   if (manifest.groups[part.notebook].some((g) => !groups.has(g))) throw new Error(`${where}: a group is missing`);
-  for (const { rows } of part.visits) {
-    if (JSON.stringify(rows.map(scenarioOf)) !== JSON.stringify(wanted)) throw new Error(`${where}: other scenarios`);
-    const known = (v) => typeof v === "number" && Number.isFinite(v);
+  const known = (v) => typeof v === "number" && Number.isFinite(v);
+  for (const visit of part.visits) {
+    const { rows } = visit;
+    const other = odd(part.visits[0], visit);
+    if (other || rows.length !== wanted.length) throw new Error(`${where}: other scenarios: ${other ?? "one twice"}`);
+    for (const r of rows) {
+      const stream = STREAMS.includes(r.scenario) || r.sent !== undefined || r.frames !== undefined;
+      const whole = known(r.work) && r.sent > 0 && r.frames?.length === 2 && r.frames.every(known) && r.frames[1] > 0;
+      if (stream && !whole) throw new Error(`${where}: ${r.scenario}: a stream without its inputs, work or frames`);
+    }
     if (!rows.every((r) => r.values.length && r.values.every(known))) throw new Error(`${where}: a value is missing`);
   }
 }
@@ -73,9 +90,14 @@ function parse(text) {
   const [{ manifest }, ...rounds] = lines;
   if (!manifest) throw new Error("the first line is no manifest");
   const planned = new Set(parts(manifest).map(keyOf));
+  const first = new Map();
   for (const part of rounds) {
     if (!planned.delete(keyOf(part))) throw new Error(`round ${keyOf(part)}: twice or not planned`);
     checkPart(manifest, part);
+    const of = `${part.notebook}|${part.slow}`;
+    if (!first.has(of)) first.set(of, part);
+    const other = odd(first.get(of).visits[0], part.visits[0]);
+    if (other) throw new Error(`round ${keyOf(part)}: not in every round: ${other}`);
   }
   return { manifest, parts: rounds, end };
 }
