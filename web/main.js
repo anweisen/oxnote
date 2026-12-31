@@ -14,7 +14,7 @@ import { dismissHint, hintsInput } from "./hints.js";
 import { holdNotices, notice, noticed, solved, sentence } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
 import { closeSettings, listShortcuts, openSettings, renderPressure, renderTouch, settingsOpen } from "./settings.js";
-import { newPage, newSubpage, panelOpened, preview, rowsChanged, shell, showEditable } from "./shell.js";
+import { arrange, layoutReady, newPage, newSubpage, preview, rowsChanged, shell, showEditable } from "./shell.js";
 import { currentItem, itemOf, markPage, newName, outline, reveal, settleName } from "./tree.js";
 
 /** @returns {any} */
@@ -777,6 +777,7 @@ function updateSync(animate = true) {
     $("sync-glyph").replaceChildren();
     panelOpen = false;
     $("sync").hidden = true;
+    arrange();
     return;
   }
   const s = JSON.parse(json);
@@ -814,7 +815,7 @@ function showSync(open, focusClose = false) {
   $("sync-button").setAttribute("aria-expanded", open);
   panelOpen = open;
   $("sync").hidden = !open;
-  if (open) panelOpened();
+  arrange();
   $("sync-button").classList.toggle("on", open);
   updateSync(false);
   if (open && focusClose) $("close-sync").focus();
@@ -3077,6 +3078,7 @@ async function main() {
   memory = wasm.memory;
   installGlyphs(glyph_manifest());
   keysReady();
+  layoutReady();
   listShortcuts();
   hintsInput({ stage: $("stage"), drags: () => pointersDown.size > 0 || bars.dragging() });
   $("build").textContent = `oxnote ${build_info()}`; // i18n-ok: build label

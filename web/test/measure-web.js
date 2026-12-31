@@ -25,9 +25,9 @@ const TYPES = {
 };
 const WINDOW = { width: 1280, height: 800 };
 const BROWSER = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=en-US"];
-// the layout changes today between 1160 and 1120, 1000 and 960, 680 and 640
+// the layout changes today between 1120 and 1080, 960 and 840, 680 and 640
 const WIDTHS = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
-const CHANGES = [[1160, 1120], [1000, 960], [680, 640]];
+const CHANGES = [[1120, 1080], [960, 840], [680, 640]];
 
 // how often the wheel turns while scrolling the list, and how far each goes
 const [TURNS, TURN] = [60, 40];

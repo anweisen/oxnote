@@ -4,6 +4,7 @@
 pub mod hint;
 pub mod how;
 pub mod keys;
+pub mod layout;
 pub mod lazy;
 pub mod notebook;
 pub mod pen;

@@ -427,6 +427,39 @@ const cases = {
     assert.equal((await focused(page)).id, "text-input", "nor does a smaller window take it");
   },
 
+  async "the panel is beside the page, over it or in its place, and the list gives way to it first"(page, { pickFolder, notebook }) {
+    await pickFolder(page, notebook);
+    const list = () => page.isVisible("#tree");
+    const panel = async (width, height = 800) => {
+      await page.setViewportSize({ width, height });
+      await painted(page);
+      const [stage, side] = [await page.locator("#stage").boundingBox(), await page.locator("#sync").boundingBox()];
+      assert.ok(side.x >= 0 && side.x + side.width <= width + 0.5, "in the window");
+      return { place: await page.getAttribute("#sync", "data-place"), wide: side.width, list: await list(),
+        beside: side.x >= stage.x + stage.width - 1 };
+    };
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.click("#sync-button");
+    await page.waitForSelector("#menu");
+    await page.locator("#menu button").last().click();
+    await page.waitForSelector("#sync:not([hidden])");
+    assert.deepEqual(await panel(1280), { place: "beside", wide: 304, list: true, beside: true });
+    assert.deepEqual(await panel(959), { place: "over", wide: 304, list: true, beside: false });
+    assert.deepEqual(await panel(673), { place: "over", wide: 304, list: true, beside: false });
+    assert.deepEqual(await panel(672), { place: "whole", wide: 672, list: false, beside: false });
+    assert.deepEqual(await panel(1280), { place: "beside", wide: 304, list: true, beside: true });
+    // a list this wide leaves the page too little beside a panel
+    await page.evaluate(() => document.documentElement.style.setProperty("--pane", "480px"));
+    assert.equal((await panel(1000)).list, false, "the list gives way");
+    await page.click("#close-sync");
+    assert.ok(await list(), "and comes back");
+    await page.click("#navigation");
+    await page.setViewportSize({ width: 600, height: 800 });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await painted(page);
+    assert.equal(await list(), false, "closed by hand it stays closed");
+  },
+
   async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {
     await pickFolder(page, notebook);
     await page.setViewportSize({ width: 360, height: 800 });

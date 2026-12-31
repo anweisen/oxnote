@@ -43,7 +43,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
   const beyond = (r, b, by) =>
     r.left < b.left - by || r.top < b.top - by || r.right > b.right + by || r.bottom > b.bottom + by;
   const view = { left: 0, top: 0, right: width, bottom: height };
-  const scroller = (el) => el.closest("#strip,#options,#menu,#tree,#sync");
+  const scroller = (el) => el.closest("#strip,#options,#menu,#tree,#sync,#notices");
   const inner = (el) => {
     const r = el.getBoundingClientRect();
     const [left, top] = [r.left + el.clientLeft, r.top + el.clientTop];
@@ -120,7 +120,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
 
   // reads what scrolls from its start to its end
   async function readings(state) {
-    const inside = { list: "#tree", settings: "#options", sync: "#sync", menu: "#menu" }[state.replace("-seen", "")];
+    const inside = { list: "#tree", settings: "#options", sync: "#sync", menu: "#menu", notice: "#notices" }[state.replace("-seen", "")];
     // without the arrows nobody can scroll the row of tools
     const arrows = !$("#previous").hidden || !$("#next").hidden;
     const scroll = state === "plain" ? arrows && $("#strip") : inside && $(inside);

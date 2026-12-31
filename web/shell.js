@@ -1,4 +1,6 @@
 // Everything around the canvas: the bars, the page list, the menus and what they do. `main.js` has the notebook.
+import { LAYOUT } from "./pkg/values.js";
+import { Around } from "./pkg/oxnote_web.js";
 import { focusedByKey, keysOf } from "./keys.js";
 import { icon } from "./icons.js";
 import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
@@ -30,13 +32,19 @@ export function preview(row) {
   return el;
 }
 
-const narrow = matchMedia("(max-width: 42rem)");
-const overlay = matchMedia("(max-width: 60rem)");
+const narrow = matchMedia(LAYOUT.narrow);
+// whether the list is open beside the page, kept while the window is too narrow or a panel needs its place
+let beside = true;
 
 // the list is open for a title alone: what had the focus before
 let visit = null;
 
 function navigation(open) {
+  if (!narrow.matches) beside = open;
+  showPane(open);
+}
+
+function showPane(open) {
   visit = null;
   pane.classList.remove("over");
   if (open === !pane.hidden) return;
@@ -48,7 +56,7 @@ function navigation(open) {
 function visitPane() {
   if (!pane.hidden) return;
   const from = document.activeElement;
-  navigation(true);
+  showPane(true);
   pane.classList.add("over");
   visit = { from };
 }
@@ -62,11 +70,40 @@ function leavePane(to = null) {
     document.activeElement.blur();
     if (!to && from.isConnected) from.focus({ preventScroll: true });
   }
-  navigation(false);
+  showPane(false);
 }
 
-export function panelOpened() {
+const root = document.documentElement;
+let ready = false;
+const paneWidth = () => parseFloat(root.style.getPropertyValue("--pane")) || undefined;
+
+// asks the shared plan about the window as it is
+function around(ask) {
+  const now = new Around(innerWidth, innerHeight, parseFloat(getComputedStyle(root).fontSize) / 16,
+    root.dataset.dock === "top" ? 0 : $("dock").offsetWidth, innerHeight - $("stage").offsetHeight,
+    beside, paneWidth(), !$("sync").hidden);
+  try {
+    return ask(now);
+  } finally {
+    now.free();
+  }
+}
+
+// after the panel opened or closed, or the window has another size
+export function arrange() {
+  const panel = $("sync");
+  if (panel.hidden) {
+    if (!narrow.matches && !visit && pane.hidden === beside) showPane(beside);
+    return;
+  }
+  const [place, list] = around((now) => [now.panel(), now.list()]);
+  panel.dataset.place = place;
   if (narrow.matches) navigation(false);
+  else if (!visit && pane.hidden === list) showPane(list);
+}
+
+export function layoutReady() {
+  ready = true;
 }
 
 // whether the open notebook takes edits, and why it does not now
@@ -426,23 +463,22 @@ function menuFor(target, at) {
 
 function resizePane() {
   const handle = $("resize");
-  const root = document.documentElement;
-  const limit = (px) => Math.round(Math.max(180, Math.min(px, 560, innerWidth / 2)));
   const set = (px) => {
-    if (px) root.style.setProperty("--pane", `${limit(px)}px`);
+    if (px) root.style.setProperty("--pane", `${px}px`);
     else root.style.removeProperty("--pane");
-    handle.setAttribute("aria-valuenow", px ? limit(px) : 248);
+    handle.setAttribute("aria-valuenow", px ?? LAYOUT.listWidth);
   };
+  const drag = (px) => ready && set(around((now) => now.dragged(px)));
   const store = () => {
     try {
-      const px = parseFloat(root.style.getPropertyValue("--pane"));
+      const px = paneWidth();
       if (px) localStorage.setItem("oxnote-pane", px);
       else localStorage.removeItem("oxnote-pane");
     } catch {}
   };
-  handle.setAttribute("aria-valuemin", 180);
-  handle.setAttribute("aria-valuemax", 560);
-  set(parseFloat(root.style.getPropertyValue("--pane")));
+  handle.setAttribute("aria-valuemin", LAYOUT.listMin);
+  handle.setAttribute("aria-valuemax", LAYOUT.listMax);
+  set(paneWidth());
   let from = null;
   handle.onpointerdown = (e) => {
     if (e.button !== 0) return;
@@ -451,21 +487,21 @@ function resizePane() {
     handle.classList.add("held");
     e.preventDefault();
   };
-  handle.onpointermove = (e) => from && e.clientX !== from.x && set(from.width + e.clientX - from.x);
+  handle.onpointermove = (e) => from && e.clientX !== from.x && drag(from.width + e.clientX - from.x);
   handle.onlostpointercapture = () => {
     from = null;
     handle.classList.remove("held");
     store();
   };
   handle.ondblclick = () => {
-    set(null);
+    set(undefined);
     store();
   };
   handle.onkeydown = (e) => {
     const by = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
     if (!by) return;
     e.preventDefault();
-    set(pane.offsetWidth + by);
+    drag(pane.offsetWidth + by);
     store();
   };
 }
@@ -520,10 +556,15 @@ export function shell(actions) {
   $("new-page").onclick = newPage;
   resizePane();
   navigation(!narrow.matches);
-  narrow.onchange = () => navigation(!narrow.matches);
+  narrow.onchange = () => {
+    showPane(!narrow.matches && beside);
+    arrange();
+  };
+  window.addEventListener("resize", arrange);
   $("navigation").onclick = () => {
-    if (overlay.matches && pane.hidden) app.closePanels();
-    navigation(pane.hidden);
+    const open = pane.hidden;
+    if (open && !$("sync").hidden && !around((now) => now.stays())) app.closePanels();
+    navigation(open);
     if (!pane.hidden) focusTree();
   };
   window.addEventListener("pointerdown", (e) => {
@@ -542,8 +583,10 @@ export function shell(actions) {
   }, true);
   window.addEventListener("keydown", (e) => {
     if (modalOpen()) return;
-    if (e.key === "Tab" && overlay.matches && !e.defaultPrevented) {
-      const panel = document.querySelector("aside:not([hidden])");
+    if (e.key === "Tab" && !e.defaultPrevented) {
+      // the window may have another size already, and tells it only with the next frame
+      if (!$("sync").hidden) arrange();
+      const panel = document.querySelector('aside:not([hidden], [data-place="beside"])');
       const layer = panel ?? (narrow.matches && !pane.hidden ? pane : null);
       const focusable = [...(layer?.querySelectorAll(
         'button:not([disabled], [tabindex="-1"], [hidden]), input, .entry[tabindex="0"]') ?? [])];
@@ -568,7 +611,6 @@ export function shell(actions) {
     relabelSettings();
     renewMenu();
   });
-  const root = document.documentElement;
   const strip = $("strip");
   const horizontal = () => root.dataset.dock === "top";
   const resize = new ResizeObserver(() => {
@@ -577,6 +619,8 @@ export function shell(actions) {
       ? strip.scrollWidth <= dock.clientWidth - parseFloat(style.paddingLeft) * 2
       : strip.scrollHeight <= dock.clientHeight - parseFloat(style.paddingTop) * 2;
     $("previous").hidden = $("next").hidden = fits;
+    // another side for the tools leaves the panel another width
+    if (!$("sync").hidden) arrange();
   });
   for (const id of ["dock", "pen-row", "touch"]) resize.observe($(id));
   for (const [id, sign] of [["previous", -1], ["next", 1]]) {
