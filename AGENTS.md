@@ -42,14 +42,23 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 
 ## Workflow
 
-- **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec `docs/superpowers/specs/YYYY-MM-DD-mN-<slug>-design.md` -> writing-plans -> plan `docs/superpowers/plans/YYYY-MM-DD-mN-<slug>.md` -> subagent-driven-development, one plan per milestone; status and items in `docs/superpowers/milestones/mN-<slug>.md` (and the milestone's row in `docs/superpowers/roadmap.md`), updated in the commit that changes them. Use subagent-driven-development, not executing-plans: the supervisor only coordinates (reads plan, spec and subagent reports, never source, full diffs or test logs) and each implementation gets an independent review. Keep a milestone to 5-10 tasks so one fresh session can run it.
+- **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec `docs/superpowers/specs/YYYY-MM-DD-mN-<slug>-design.md` -> writing-plans -> plan `docs/superpowers/plans/YYYY-MM-DD-mN-<slug>.md` -> subagent-driven-development, one plan per milestone; status and items in `docs/superpowers/milestones/mN-<slug>.md` (and the milestone's row in `docs/superpowers/roadmap.md`), updated in the commit that changes them. Use subagent-driven-development, not executing-plans: the supervisor only coordinates (reads plan, spec and subagent reports, never source, full diffs or test logs) and reviews follow the rule below. Keep a milestone to 5-10 tasks so one fresh session can run it.
+- **Pace** (user 2026-12-31, on trial, how to judge it: decision of that date below):
+  - Every step of a milestone ships something a user sees or can use, in less than half a day of work. Groundwork (tests,
+    tools, moves) comes with the first step that needs it, not as a step of its own.
+  - One independent review for each step of a milestone, at its end. A task gets one of its own only if it touches
+    storage, sync, ink or a file format. Only what is wrong for a user or loses data holds a step up; the rest goes into
+    the milestone as an item. The author's repairs are not reviewed again, but for those four.
+  - Only the regression test of a bug fix has to be seen failing without the fix. Other tests need no such proof.
+  - A review or a check that finds nothing new is not repeated. An open check on a device does not hold up the next step.
 - Dependencies: since 2026-12-29 (user) agents may add what they need once they have reasoned that it is the best fit
   (compared with doing without and with the alternatives, licence, upkeep, size measured); the reason goes into the spec
   and the user is told. Approved before that: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow; for M3 (user 2026-12-04): wgpu, bytemuck, pollster, glyphon or cosmic-text, image, GPUI + gpui_platform (git), windows, raw-window-handle; for M5 (user 2026-12-04): hayro (PDF rendering; raises MSRV to 1.92); for M8 (user 2026-12-04): wasm-bindgen, web-sys, wasm-bindgen-futures (web viewer). For M6 (user 2026-12-04): yrs (per-character text merge in text blocks). Test tooling only (not shipped): OfficeIMO.OneNote in `tools/onenote-harness`, `insta` (dev), `libfuzzer-sys` (`fuzz/`), Playwright (`web/test`, browser smoke test; user 2026-12-04) (user 2026-12-03: "add all best practice tests"). Build tooling only: binaryen `wasm-opt` (user 2026-12-05; measured, not in the build, see `specs/2026-12-04-m8-web-design.md`). uuid's `js` feature on wasm32 only. For M21 (user 2026-12-29): fluent-syntax (build only), sys-locale (desktop).
-- **No change may worsen performance** (user 2026-12-22): frame rate and input delay never get worse, in no case, also not
-  as the price of a feature or a fix. A change to canvas, input, hosts, editor, loading or caches ships with before and
-  after numbers for what it touches (small and large page); one that makes a case slower is not merged until that is
-  fixed. Compare two builds interleaved with
+- **No change may worsen performance** of the pen, the canvas, scrolling or loading (user 2026-12-22, narrowed by the user
+  2026-12-31): frame rate and input delay never get worse there, in no case, also not as the price of a feature or a fix.
+  A change to one of them ships with before and after numbers for what it touches (small and large page); one that makes
+  a case slower is not merged until that is fixed. The rest of the interface (panels, menus, lists, settings) is measured
+  once for each milestone with `scripts/measure.sh`, and what got slower is repaired before the milestone closes. Compare two builds interleaved with
   `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick] --against <base bench>`, on a quiet
   machine: with `--quick` about 9 minutes, large pages only; the small pages need the run without `--quick` (give `small`
   as filter: about 6 minutes). `-- --matrix --quick` alone times one build in 40 s. Memory is a guideline, not a
@@ -57,7 +66,11 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
   and do not hog memory, above all on weak machines; never save it at the cost of speed. Rules for input and painting:
   `docs/superpowers/milestones/m19-responsiveness.md`.
 - **Keep tests current with every change** (user 2026-12-03): a change ships with its tests, and fixing a known gap removes its `tools/onenote-harness/known-failures.json` entry in the same commit. `.one` interfaces are tested by `tools/onenote-harness`: every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote. CI: `.github/workflows/ci.yml` (hosted: fmt, clippy, tests on 3 OS, MSRV, wasm32, cargo-deny, harness fast tier, the `gate` job), `coverage.yml` (manual, for information), `audit.yml` (daily: advisories, `cargo xtask pins` for git-pinned crates; a new git pin needs a `[workspace.metadata.git-pins.reviewed]` entry), `fuzz.yml` (weekly), `onenote.yml` (self-hosted OneNote runner, manual), `release.yml` (manual release zips, SHA256SUMS, provenance; README "Release builds"). Test map: README "Tests and CI". New parsing code gets a fuzz target; a new sample gets a probe snapshot.
-- **Run `cargo xtask ci` before every commit** (fmt, clippy, tests, text rules, private names, layers, spelling; stops at the first failure). Opt-in git hooks: `cargo xtask hooks` (`pre-commit` runs fmt, text, private names; `commit-msg` checks the Conventional Commits subject and private names in the message). Private-name patterns come from the gitignored `.private-names` or env `OXNOTE_PRIVATE_NAMES`, never from the repo.
+- **Run `cargo xtask check` before every commit** (user 2026-12-31): the text checks, tests of the crates the change
+  touches and clippy of all that use them. It is never left out: code that did not even compile once reached CI without
+  it. Beside it run the browser parts or desktop tests of what you changed, by name. **CI runs everything**: code goes to
+  `main` over a branch whose run is green (`gh workflow run ci.yml --ref <branch>`), prose directly. Do not repeat the
+  whole suite locally (`cargo xtask ci`); use it when CI is not reachable or to look into a failure. Opt-in git hooks: `cargo xtask hooks` (`pre-commit` runs fmt, text, private names; `commit-msg` checks the Conventional Commits subject and private names in the message). Private-name patterns come from the gitignored `.private-names` or env `OXNOTE_PRIVATE_NAMES`, never from the repo.
 - **Push every commit right away** (user 2026-12-03).
 - Commits: Conventional Commits subject and a model-specific `Co-Authored-By:` trailer. Omit session IDs for every provider.
 - Style: `.editorconfig` + `rustfmt.toml` (2 spaces, 120 columns), no em dashes, minimal comments.
@@ -111,6 +124,11 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 - (2026-12-30) M25: the interface is decided once in Rust (`oxnote-ui`), HTML draws it on the web, GPUI on the desktop; the
   web layer is strict TypeScript without a framework, file by file as each is rewritten. **No architecture here is fixed**
   (user): what turns out better, with numbers, replaces it. Looked at again every three months and with each GPUI update.
+- (2026-12-31) Faster steps, on trial (user): `cargo xtask check` before a commit and everything on CI, one review for each
+  step, speed of panels and menus once for each milestone, red proofs for bug fixes only, no steps of groundwork alone, CI
+  split further. Looked at again when M25-2 closes: hours from the start of a step to `main`, minutes of a CI run, runs on
+  `main` that are not green, and bugs found after the merge that the old checks would have found. Worse in quality
+  without being clearly faster: revert the commits of `git log --grep 'on trial'`, each stands alone.
 - (2026-12-29) A fix or feature on one platform names every other one in the milestone (user): done, not affected (why), or
   an open item of its own. What a system does not report is measured there, with the raw events, before it is written
   down as a limit.
