@@ -39,10 +39,14 @@ The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.js
 ### M25-2 Values
 
 Status: in progress. Crate `oxnote-ui`; colours, sizes, motion and icon paths once, CSS and icons of the web generated, a guard
-against new values in the shells. The desktop's new dark theme is a commit of its own.
+against new values in the shells.
 
-Done: the crate, and the web's values and icons made from it at the build (`web/pkg/values.css`, `web/pkg/values.js`).
-Open: the desktop reads them, the guard, one dark theme.
+Done: the crate; the web's values and icons made from it at the build (`web/pkg/values.css`, `web/pkg/values.js`); the
+desktop reads the same colours, icons, line, icon size and corners, so both have one dark theme; `cargo xtask values`
+refuses a colour or an icon path in a shell that is not in its list of exceptions. Selected is `on` on `sel` on both, without
+the desktop's line below it. An icon of 18 px instead of 17 does not make the bars of the desktop wider: the gap before a
+name is 4 px, and a control without a name has 6 px beside its icon.
+Open: the review of the step. The size of a control for a finger is still 40 px on the web, not 44.
 
 ### M25-3 Layout plan
 

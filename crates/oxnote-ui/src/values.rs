@@ -4,6 +4,13 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba(pub u32);
 
+impl Rgba {
+  /// `0xrrggbb`, for the opaque ones.
+  pub const fn rgb(self) -> u32 {
+    self.0 >> 8
+  }
+}
+
 /// Below what lies over the page: `y` down and `blur` wide, in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
@@ -146,7 +153,13 @@ mod tests {
         ("white", Rgba(0xffffffff), "bad_fill", c.bad_fill, 4.5),
         ("edge", c.edge, "panel", c.panel, 3.),
       ];
-      for (ground, below) in [("rail", c.rail), ("panel", c.panel), ("raised", c.raised)] {
+      for (ground, below) in [
+        ("rail", c.rail),
+        ("panel", c.panel),
+        ("raised", c.raised),
+        ("hover", c.hover),
+        ("sel", c.sel),
+      ] {
         for (text, color) in [
           ("fg", c.fg),
           ("dim", c.dim),

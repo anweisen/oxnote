@@ -17,10 +17,11 @@ use oxnote_editor::route::TouchMode;
 use oxnote_store::SyncState;
 use oxnote_ui::icons::{self, Tone};
 use oxnote_ui::motion::{self, morph};
+use oxnote_ui::values::size as values;
 
 use super::chrome::Palette;
 
-const SIZE: f32 = icons::DISPLAY_PX;
+const SIZE: f32 = values::ICON;
 const SCALE: f32 = SIZE / icons::VIEWBOX;
 const STROKE_PX: f32 = icons::STROKE_WIDTH * SCALE;
 

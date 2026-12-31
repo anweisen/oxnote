@@ -30,6 +30,7 @@ use oxnote_editor::{
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 use oxnote_ui::hint::Side;
+use oxnote_ui::values::size;
 use press::OnPress;
 
 use crate::clock::EditClock;
@@ -203,9 +204,6 @@ const TOOLS: [Option<Tool>; 7] = [
 ];
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
-
-/// Same 24x24 gear icon as `web/index.html`, tinted via `text_color`.
-const GEAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.5.39 1.04.71 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.55 1.62-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>"#;
 
 struct ModifierState(Option<gpui::ModifiersChangedEvent>);
 
@@ -3507,13 +3505,11 @@ impl Viewer {
                   .flex_none()
                   .rounded_full()
                   .border_2()
-                  .border_color(rgb(if selected { p.text } else { p.muted }))
+                  .border_color(rgb(if selected { p.on } else { p.muted }))
                   .flex()
                   .items_center()
                   .justify_center()
-                  .when(selected, |d| {
-                    d.child(div().size(px(6.0)).rounded_full().bg(rgb(p.text)))
-                  }),
+                  .when(selected, |d| d.child(div().size(px(6.0)).rounded_full().bg(rgb(p.on)))),
               )
               .child(format::pressure(self.lang, opt.response)),
           )
@@ -3521,7 +3517,7 @@ impl Viewer {
             div()
               .pl(px(22.0))
               .text_xs()
-              .text_color(rgb(if selected { p.text } else { p.muted }))
+              .text_color(rgb(if selected { p.on } else { p.muted }))
               .child(format::pressure_description(self.lang, opt.response)),
           )
           .map(|d| {
@@ -4436,7 +4432,7 @@ impl Viewer {
                 let key = format!("{id}:0"); // i18n-ok: control id
                 let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
                 // the padding, and the gap before the keys
-                let beside = if keys.is_some() { 19. + around } else { 14. };
+                let beside = if keys.is_some() { 18. + around } else { 14. };
                 let text = [label, &caps].concat();
                 automation::layout::button(d, key, 2., automation::layout::Text::Line(&text, beside))
               };
@@ -4530,7 +4526,7 @@ impl Viewer {
                   .size(px(18.0))
                   .rounded_full()
                   .border_1()
-                  .border_color(rgb(0x6a7080))
+                  .border_color(rgb(p.edge))
                   .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
               )
               .on_press(
@@ -4547,7 +4543,8 @@ impl Viewer {
         );
       }
       for (i, width) in presets.widths_mm.iter().copied().enumerate() {
-        let [base, hover] = p.fills(chosen.width_mm == width);
+        let selected = chosen.width_mm == width;
+        let [base, hover] = p.fills(selected);
         names.push(format!("width:{width}"));
         items.push(
           hints::hinted(
@@ -4557,7 +4554,7 @@ impl Viewer {
               .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
               .role(gpui::Role::Button)
               .aria_label(format::width(s.lang, width))
-              .aria_selected(chosen.width_mm == width)
+              .aria_selected(selected)
               .flex_none()
               .border_2()
               .border_color(rgba(0))
@@ -4570,7 +4567,12 @@ impl Viewer {
               .cursor_pointer()
               .bg(base)
               .hover(move |s| s.bg(hover))
-              .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
+              .child(
+                div()
+                  .size(px(16.0 * presets.dot(width)))
+                  .rounded_full()
+                  .bg(rgb(if selected { p.on } else { p.muted })),
+              )
               .on_press(
                 format_args!("width:{i}"),
                 cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)),
@@ -4640,7 +4642,7 @@ impl Viewer {
             let now = Instant::now();
             let auto = matches!(mode, TouchMode::Auto);
             let label = format::touch_tooltip(s.lang, draws, auto);
-            let color = if draws { p.accent } else { p.muted };
+            let color = if draws { p.on } else { p.muted };
             let glyph = glyph::touch_glyph(
               draws,
               self.glyphs.touch_morph.as_ref(),
@@ -4682,7 +4684,7 @@ impl Viewer {
               .items_center()
               .justify_center()
               .size(px(32.))
-              .rounded(px(5.))
+              .rounded(px(size::RADIUS))
               .cursor_pointer()
               .border_2()
               .border_color(rgba(0))
@@ -4941,10 +4943,10 @@ impl Viewer {
       .items_center()
       .pl(px(4. + 14. * row.depth.min(8) as f32))
       .pr_1()
-      .rounded(px(5.))
+      .rounded(px(size::RADIUS))
       .when(selected, |d| {
         d.bg(rgb(p.selected))
-          .text_color(rgb(p.accent))
+          .text_color(rgb(p.on))
           .font_weight(gpui::FontWeight::SEMIBOLD)
       })
       .when(!selected, |d| d.hover(move |s| s.bg(rgb(p.hover))))

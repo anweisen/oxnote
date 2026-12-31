@@ -5,7 +5,6 @@ use oxnote_editor::TouchMode;
 use oxnote_store::SyncState;
 
 pub const VIEWBOX: f32 = 24.0;
-pub const DISPLAY_PX: f32 = 18.0;
 pub const STROKE_WIDTH: f32 = 1.7;
 
 /// Colour role of a sync state icon, mapped to the host palette.
@@ -109,6 +108,10 @@ pub const FINGER: &str = "M10 16v-6a2 2 0 0 1 4 0v4l4 1q2 .6 1.4 3l-1 4h-7l-4.5-
 pub const TOUCH_DRAW_SIGN: &str = "M2.5 7C4 1.5 6.5 1.5 7 4s2.5 3 4 0 4-2 4.5 0 2.5 2 5.5-1.5";
 pub const TOUCH_PAN_SIGN: &str = "M3 5h18M6 2L3 5l3 3M18 2l3 3-3 3";
 pub const TOUCH_AUTO_SIGN: &str = "M6.2 12a6.5 6.5 0 1 1 11.6 0";
+
+/// Of the buttons that the app draws in its title bar; the third is [`Icon::Close`].
+pub const WINDOW_MINIMIZE: &str = "M4 12h16";
+pub const WINDOW_MAXIMIZE: &str = "M4 4h16v16H4z";
 
 macro_rules! icons {
   ($($icon:ident $name:literal $path:literal;)+) => {

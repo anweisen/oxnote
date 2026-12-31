@@ -1,6 +1,8 @@
 use super::hints::hinted;
 use super::*;
 use gpui::WindowControlArea;
+use oxnote_ui::icons::{self, Icon};
+use oxnote_ui::values::{DARK, LIGHT, size};
 
 /// Room for the thickest stroke sample and its outline: the dock keeps its size whatever the pen is.
 pub(super) const SAMPLE_HEIGHT: f32 = 13.;
@@ -9,12 +11,18 @@ pub(super) const SAMPLE_HEIGHT: f32 = 13.;
 pub(super) struct Palette {
   pub panel: u32,
   pub rail: u32,
+  /// Ground of menus.
+  pub raised: u32,
   pub text: u32,
   pub muted: u32,
   pub hover: u32,
   pub line: u32,
+  /// Outline of a control that nothing else shows.
+  pub edge: u32,
   pub accent: u32,
   pub selected: u32,
+  /// Text and icons on `selected`.
+  pub on: u32,
   pub warning: u32,
   pub bad: u32,
 }
@@ -258,74 +266,63 @@ impl PartState for DockState {
   }
 }
 
-fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
-  macro_rules! path { ($d:literal)=>{concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d=""#,$d,r#""/></svg>"#)}; }
-  let data = match id {
-    "navigation" => path!("M3 4H21V20H3ZM9 4V20"),
-    "t-hand" => path!(
-      "M6 13V6Q7.5 3 9 6V11 4Q10.5 1 12 4V11 5Q13.5 2 15 5V11 7Q17 5 18 7L19 14Q19 21 13 21H11Q8 21 6 18L2 12Q3 10 6 13Z"
-    ),
-    "t-pen" => {
-      path!("M3 21 6 9 14 6 18 10 15 18ZM3 21 9 15M9 13a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M13 5 16 2 22 8 19 11Z")
-    }
-    "t-pencil" => path!("M3 21 4 16 17 3Q18 2 20 4T21 7L8 20ZM4 16 8 20M14 6 18 10"),
-    "t-marker" => path!("M3 21H10M5 18 8 15 6 13 16 3 22 9 12 19 10 17 8 19ZM9 10 15 16"),
-    "t-eraser" => path!("M8 20 2 14 13 3 21 11 12 20ZM7 9 15 17M12 20H22"),
-    "t-lasso" => {
-      path!("M9 17C15 19 22 15 22 10S16 3 12 3 2 6 2 10Q2 14 5 15M5 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 18Q10 24 16 20")
-    }
-    "t-text" => path!("M4 7V4H20V7M12 4V20M8 20H16"),
-    "undo" => path!("M3 10 9 4M3 10 9 16M3 10H14Q21 10 21 19"),
-    "redo" => path!("M21 10 15 4M21 10 15 16M21 10H10Q3 10 3 19"),
-    "fit" => path!("M3 4V20M21 4V20M6 12H18M9 9 6 12 9 15M15 9 18 12 15 15"),
-    "open-folder" => path!("M2 19V5H9L11 8H22V19ZM2 10H22"),
-    "open-file" => path!("M5 3H14L19 8V21H5ZM14 3V8H19M8 12H16M8 16H14"),
-    "sync" => path!("M7 18H6A4.5 4.5 0 0 1 5 9A7 7 0 0 1 18.5 10A4 4 0 0 1 18 18H17M9 15 11.5 17.5 16 13"),
-    "insert" => path!("M4 12H20M12 4V20"),
-    "minimize" => path!("M4 12H20"),
-    "maximize" => path!("M4 4H20V20H4Z"),
-    "close" => path!("M5 5 19 19M19 5 5 19"),
+/// The icon of a control, if it has one.
+fn icon_of(id: &str) -> Option<&'static str> {
+  let icon = match id {
+    "navigation" => Icon::Rail,
+    "open-file" => Icon::File,
+    "open-folder" => Icon::Folder,
+    "fit" => Icon::Fit,
+    "insert" => Icon::Insert,
+    "undo" => Icon::Undo,
+    "redo" => Icon::Redo,
+    "settings" => Icon::Gear,
+    "t-hand" => Icon::Hand,
+    "t-pen" => Icon::Pen,
+    "t-pencil" => Icon::Pencil,
+    "t-marker" => Icon::Marker,
+    "t-eraser" => Icon::Eraser,
+    "t-lasso" => Icon::Lasso,
+    "t-text" => Icon::Text,
+    "close" => Icon::Close,
+    "minimize" => return Some(icons::WINDOW_MINIMIZE),
+    "maximize" => return Some(icons::WINDOW_MAXIMIZE),
     _ => return None,
   };
+  Some(icon.path())
+}
+
+fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
+  let path = icon_of(id)?;
   Some(
     svg()
       .text_color(rgb(color))
-      .data(data.as_bytes())
-      .size(px(17.))
+      .data(glyph::static_svg_bytes(path))
+      .size(px(size::ICON))
       .flex_none(),
   )
 }
 
 impl Palette {
-  pub fn new(light: bool) -> Self {
-    if light {
-      Self {
-        panel: 0xffffff,
-        rail: 0xf4f6fa,
-        text: 0x20293b,
-        muted: 0x566479,
-        hover: 0xe6ebf3,
-        line: 0xdce1ea,
-        accent: 0x2456b8,
-        selected: 0xdae7ff,
-        warning: 0x97410e,
-        bad: 0xb3261e,
-      }
-    } else {
-      Self {
-        panel: 0x202632,
-        rail: 0x181d25,
-        text: 0xedf2fa,
-        muted: 0xafbbcc,
-        hover: 0x313b4a,
-        line: 0x394352,
-        accent: 0xb4d2ff,
-        selected: 0x284776,
-        warning: 0xffc893,
-        bad: 0xff9b91,
-      }
+  pub const fn new(light: bool) -> Self {
+    let c = if light { LIGHT } else { DARK };
+    Self {
+      panel: c.panel.rgb(),
+      rail: c.rail.rgb(),
+      raised: c.raised.rgb(),
+      text: c.fg.rgb(),
+      muted: c.dim.rgb(),
+      hover: c.hover.rgb(),
+      line: c.line.rgb(),
+      edge: c.edge.rgb(),
+      accent: c.accent.rgb(),
+      selected: c.sel.rgb(),
+      on: c.on.rgb(),
+      warning: c.warn.rgb(),
+      bad: c.bad.rgb(),
     }
   }
+
   pub fn button(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     self.control(id, label, false)
   }
@@ -362,6 +359,7 @@ impl Palette {
 
   fn control(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     let [base, hover] = self.fills(selected);
+    let says = id != "navigation" && !label.is_empty();
     div()
       .id(id)
       .role(gpui::Role::Button)
@@ -373,9 +371,9 @@ impl Palette {
       .items_center()
       .justify_center()
       .h(px(32.))
-      .px(px(7.))
+      .px(px(if says { 7. } else { 6. }))
       .whitespace_nowrap()
-      .rounded(px(5.))
+      .rounded(px(size::RADIUS))
       .cursor_pointer()
       .border_2()
       .border_color(rgba(0))
@@ -383,9 +381,10 @@ impl Palette {
       .hover(move |d| d.bg(hover))
       .active(move |d| d.bg(rgb(self.selected)))
       .focus_visible(move |s| s.border_color(rgb(self.accent)))
-      .gap(px(5.))
-      .children(icon(id, if selected { self.accent } else { self.text }))
-      .when(id != "navigation" && !label.is_empty(), |d| d.child(label))
+      .gap(px(4.))
+      .children(icon(id, if selected { self.on } else { self.muted }))
+      .when(selected, |d| d.text_color(rgb(self.on)))
+      .when(says, |d| d.child(label))
   }
   /// What happened, below the canvas, until it is dismissed.
   pub fn banner(
@@ -431,14 +430,7 @@ impl Palette {
   }
 
   pub fn toggle(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-    self
-      .control(id, label, selected)
-      .aria_selected(selected)
-      .when(selected, |d| {
-        d.text_color(rgb(self.accent))
-          .relative()
-          .child(div().absolute().bottom_0().h(px(2.)).w(px(14.)).bg(rgb(self.accent)))
-      })
+    self.control(id, label, selected).aria_selected(selected)
   }
 }
 
@@ -618,7 +610,7 @@ impl Viewer {
           .items_center()
           .justify_center()
           .size(px(32.))
-          .rounded(px(5.))
+          .rounded(px(size::RADIUS))
           .cursor_pointer()
           .border_2()
           .border_color(rgba(0))
@@ -658,7 +650,6 @@ impl Viewer {
           .aria_label(msg::settings(s.lang))
           .aria_expanded(s.settings_open)
           .child(bounds_probe(gear_bounds))
-          .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(p.text)))
           .on_press(
             "settings:0",
             cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)),
