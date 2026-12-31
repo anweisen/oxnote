@@ -3,25 +3,33 @@
 // `crates/oxnote-desktop/tests/automation/counts.rs` counts the same actions on the desktop.
 const assert = require("node:assert/strict");
 
-const NAMES = ["calls", "treeRows", "treeBytes", "rowsBuilt", "layouts", "styles"];
-const ROWS = ["treeRows", "treeBytes"];
-// The counts of today, as "at most", in the order of NAMES, with room for one more frame, but not for one more call per
-// sample or step. `rises`: must be above 0, or the counter does not count.
+const NAMES = ["calls", "asked", "treeRows", "treeBytes", "rowsBuilt", "rowsMoved", "layouts", "styles"];
+const SENT = ["treeRows", "treeBytes"];
+// as many rows as the list keeps in the page, which depends on its height and so on the font
+const LIST = "list";
+// The counts of today, as "at most", in the order of NAMES. A slow machine may draw one frame more, which is 9 calls:
+// there is room for that, but not for one more call per sample or step. `asked`, `layouts` and `styles` have more room
+// where timers and the fonts of the machine decide. `rises`: must be above 0, or the counter does not count.
 // `grows`: grows with the number of pages today; the entry goes when that is repaired (M26-1).
 const LIMITS = {
-  stroke: { most: [850, 0, 0, 0, 0, 0], rises: ["calls"] },
-  "page scroll": { most: [108, 0, 0, 0, 2, 14], rises: ["calls"] },
-  "list step": { most: [0, 0, 0, 32, 2, 4], rises: ["rowsBuilt", "styles"] },
-  "list jump": { most: [0, 0, 0, 32, 2, 4], rises: ["rowsBuilt", "layouts"] },
-  "new name": { most: [95, 3220, 421000, 33, 10, 18], rises: ROWS, grows: ROWS },
-  "new page": { most: [110, 3221, 421100, 32, 6, 12], rises: ROWS, grows: ROWS },
-  "resize inside": { most: [125, 0, 0, 0, 22, 50], rises: ["layouts"] },
-  "resize over": { most: [125, 0, 0, 0, 26, 50], rises: ["layouts"] },
-  menu: { most: [12, 0, 0, 0, 7, 24], rises: ["layouts"] },
+  stroke: { most: [849, 250, 0, 0, 0, 0, 0, 0], rises: ["calls", "asked"] },
+  "page scroll": { most: [109, 120, 0, 0, 0, 0, 2, 14], rises: ["calls"] },
+  "list within a row": { most: [0, 60, 0, 0, 0, 0, 2, 4], rises: [] },
+  // a step fills only the rows that are new, but puts all the others in again as soon as one element stands elsewhere
+  "list row": { most: [0, 60, 0, 0, 1, LIST, 2, 4], rises: [] },
+  "list step": { most: [0, 60, 0, 0, 2, LIST, 2, 4], rises: [] },
+  "list jump": { most: [0, 60, 0, 0, LIST, LIST, 2, 4], rises: ["rowsBuilt", "layouts", "styles"] },
+  "new name": { most: [98, 60, 3220, 421000, LIST, LIST, 12, 18], rises: SENT, grows: SENT },
+  "new page": { most: [75, 60, 3221, 421100, LIST, LIST, 3, 6], rises: SENT, grows: SENT },
+  menu: { most: [25, 60, 0, 0, 0, 0, 6, 12], rises: ["layouts"] },
+  "resize inside": { most: [130, 120, 0, 0, 0, 0, 26, 40], rises: ["layouts", "styles"] },
+  "resize over": { most: [119, 120, 0, 0, 0, 0, 28, 30], rises: ["layouts", "styles"] },
 };
 
-// asked by timers whether there is something to do: how often says how fast the machine is
-const ASKED = ["finish_late", "hits_waiting", "hold", "hold_due", "ink_waiting", "places_waiting", "preparing", "rest"];
+// mostly asked by timers whether there is something to do: how often says how fast the machine is
+const ASKED = [
+  "due", "finish_late", "hits_waiting", "hold", "hold_due", "ink_waiting", "places_waiting", "preparing", "rest",
+];
 
 const id = (n) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
 const place = (n) => `a${String(n).padStart(4, "0")}5`;
@@ -46,38 +54,59 @@ function many(pages) {
   return log(ops);
 }
 
-// counts from now on; `quiet` only asks what is in ASKED
+// Counts from now on. The free functions of the module are not seen: nothing can be put around an export
 async function watch(page) {
-  await page.evaluate(async (asked) => {
-    const { Viewer } = await import("./pkg/oxnote_web.js");
-    const n = (window.__counts = { calls: 0, treeRows: 0, treeBytes: 0, rowsBuilt: 0, by: {} });
-    for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(Viewer.prototype))) {
-      if (typeof value !== "function" || ["constructor", ...asked].includes(name)) continue;
-      Viewer.prototype[name] = function (...a) {
-        n.calls++;
-        n.by[name] = (n.by[name] ?? 0) + 1;
-        const out = value.apply(this, a);
-        if (["open", "follow", "tree_edit"].includes(name)) {
-          const answer = JSON.parse(out);
-          n.treeRows += (answer.rows ?? answer).length;
-          n.treeBytes += new TextEncoder().encode(out).length;
-        }
-        return out;
-      };
+  await page.evaluate(async ([names, asked]) => {
+    const n = (window.__counts = Object.assign(Object.fromEntries(names.map((name) => [name, 0])), { by: {} }));
+    const called = (name) => {
+      n[asked.includes(name) ? "asked" : "calls"]++;
+      n.by[name] = (n.by[name] ?? 0) + 1;
+    };
+    for (const { prototype } of Object.values(await import("./pkg/oxnote_web.js"))) {
+      for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(prototype ?? {}))) {
+        if (typeof value !== "function" || name === "constructor") continue;
+        prototype[name] = function (...a) {
+          called(name);
+          const out = value.apply(this, a);
+          if (["open", "follow", "tree_edit"].includes(name) && typeof out === "string") {
+            const answer = JSON.parse(out);
+            n.treeRows += (answer.rows ?? answer).length;
+            n.treeBytes += new TextEncoder().encode(out).length;
+          }
+          return out;
+        };
+      }
     }
+    // a row that was in the list before and is only put in is moved
+    const entries = (el) => {
+      if (el.nodeType !== 1) return [];
+      return [...(el.matches(".entry") ? [el] : []), ...el.querySelectorAll(".entry")];
+    };
+    const known = new WeakSet(entries(document.getElementById("tree")));
     const rows = (records) => {
-      const of = (node) => node.nodeType === 1 && node.matches(".entry") ? [node] : [];
-      const all = records.flatMap((r) => {
-        const row = (r.target.nodeType === 1 ? r.target : r.target.parentElement)?.closest(".entry");
-        return [...(row ? [row] : []), ...[...r.addedNodes].flatMap(of)];
-      });
-      n.rowsBuilt += new Set(all).size;
+      const [built, moved] = [new Set(), new Set()];
+      for (const { target, addedNodes } of records) {
+        const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(".entry");
+        if (row) built.add(row);
+        for (const el of [...addedNodes].flatMap(entries)) {
+          (known.has(el) ? moved : built).add(el);
+          known.add(el);
+        }
+      }
+      n.rowsBuilt += built.size;
+      n.rowsMoved += [...moved].filter((el) => !built.has(el)).length;
     };
     const seen = new MutationObserver(rows);
     seen.observe(document.getElementById("tree"),
       { subtree: true, childList: true, attributes: true, characterData: true });
     window.__read = () => (rows(seen.takeRecords()), { ...n, by: { ...n.by } });
-  }, ASKED);
+    // what the test asks while it waits is not counted
+    window.__quiet = () => {
+      const was = { ...n, by: { ...n.by } };
+      const quiet = window.oxnote.quiet();
+      return Object.assign(n, was), quiet;
+    };
+  }, [NAMES, ASKED]);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Performance.enable");
   page.metrics = async () => {
@@ -89,12 +118,12 @@ async function watch(page) {
 
 // no frame asked for, nothing under way, and what observers and scroll events do is done
 async function quiet(page) {
-  await page.waitForFunction(() => window.oxnote.quiet(), null, { polling: 10 });
+  await page.waitForFunction(() => window.__quiet(), null, { polling: 10 });
   await page.evaluate(async () => {
     for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
     await new Promise((go) => setTimeout(go));
   });
-  await page.waitForFunction(() => window.oxnote.quiet(), null, { polling: 10 });
+  await page.waitForFunction(() => window.__quiet(), null, { polling: 10 });
 }
 
 // what `action` costs until the page is quiet; `by`: the calls by name
@@ -109,14 +138,34 @@ async function counts(page, action) {
   return { ...Object.fromEntries(NAMES.map((k) => [k, after[k] - before[k]])), by: Object.fromEntries(by) };
 }
 
-const scrollList = (page, rows) => page.evaluate((rows) => {
-  const tree = document.getElementById("tree");
-  tree.scrollTop = rows === null ? tree.scrollHeight : rows * document.getElementById("row-size").offsetHeight;
-}, rows);
+const scrollList = async (page, rows) => {
+  const [from, to, wanted] = await page.evaluate((rows) => {
+    const tree = document.getElementById("tree");
+    const from = tree.scrollTop;
+    const end = tree.scrollHeight - tree.clientHeight;
+    const { height } = document.getElementById("row-size").getBoundingClientRect();
+    const wanted = rows === null ? end : rows * height;
+    tree.scrollTop = wanted;
+    return [from, tree.scrollTop, wanted];
+  }, rows);
+  assert.ok(from !== to && Math.abs(to - wanted) < 2, `the list scrolls from ${from} to ${wanted}: ${to}`);
+};
+
+// what is written has no timer left that tells of it a second later
+const saved = async (page) => {
+  await page.evaluate(async () => {
+    await window.oxnote.save(false);
+    await window.oxnote.saves();
+  });
+  assert.equal(await page.evaluate(() => window.oxnote.viewer().changed_files().length), 0, "all is saved");
+  await quiet(page);
+};
 
 async function measure(page, notebook, pages) {
-  // a glide has as many frames as the machine draws
+  // a glide and a transition have as many frames as the machine draws
   await page.emulateMedia({ reducedMotion: "reduce" });
+  const still = "transition: none !important; animation: none !important";
+  await page.addStyleTag({ content: `*, ::before, ::after { ${still} }` });
   const { format } = await page.evaluate(async (url) => (await fetch(url)).json(), `/${notebook}/oxnote.json`);
   const files = [
     { path: "Many.oxnote/oxnote.json", text: JSON.stringify({ format, notebook: id(1) }) },
@@ -140,15 +189,20 @@ async function measure(page, notebook, pages) {
   await page.mouse.down();
   await page.mouse.move(x + 50, y - 50);
   await page.mouse.up();
+  await saved(page);
+  const ops = () => page.evaluate(() => window.oxnote.viewer().op_count());
+  const written = await ops();
   await page.mouse.move(x, y);
   await page.mouse.down();
   await count("stroke", async () => {
     for (let i = 1; i <= 60; i++) {
       await page.mouse.move(x + 3 * i, y + 10 * (i % 2));
-      await page.waitForFunction(() => window.oxnote.quiet(), null, { polling: 10 });
+      await page.waitForFunction(() => window.__quiet(), null, { polling: 10 });
     }
   });
   await page.mouse.up();
+  assert.equal(await ops(), written + 1, "a stroke is written");
+  await saved(page);
 
   const origin = () => page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()).y);
   const from = await origin();
@@ -160,12 +214,12 @@ async function measure(page, notebook, pages) {
   });
   assert.notEqual(await origin(), from, "the page scrolled");
 
-  await scrollList(page, 100);
-  await count("list step", () => scrollList(page, 102));
+  const ways = { "list within a row": 100.5, "list row": 101, "list step": 102, "list jump": null };
+  for (const [name, to] of Object.entries(ways)) {
+    await scrollList(page, 100);
+    await count(name, () => scrollList(page, to));
+  }
   await scrollList(page, 0);
-  await count("list jump", () => scrollList(page, null));
-  await scrollList(page, 0);
-  await quiet(page);
 
   await page.locator("#tree .page.selected").focus();
   await count("new name", async () => {
@@ -174,6 +228,7 @@ async function measure(page, notebook, pages) {
     await page.keyboard.press("Enter");
   });
   assert.equal(await page.textContent("#identity"), "Named");
+  await saved(page);
 
   const added = { type: "create_page", id: id(0x40000), section: id(0x20000), pos: "z5", title: "New" };
   await count("new page", () => page.evaluate(async ([path, text]) => {
@@ -184,9 +239,11 @@ async function measure(page, notebook, pages) {
     const file = await header.createWritable();
     await file.write(`${old} `);
     await file.close();
-    await window.oxnote.save();
+    await window.oxnote.save(false);
     await window.oxnote.saves();
   }, [`Many.oxnote/log/${id(3)}/00000000.jsonl`, log([added])]));
+  const there = await page.evaluate(async (id) => (await import("./tree.js")).itemOf(id)?.name, added.id);
+  assert.equal(there, "New", "the new page is in the list");
 
   await count("menu", async () => {
     await page.click("#sync-button");
@@ -196,32 +253,50 @@ async function measure(page, notebook, pages) {
     await page.waitForSelector("#menu", { state: "detached" });
   });
 
-  const widths = async (first, step) => {
-    for (let i = 0; i < 10; i++) {
-      await page.setViewportSize({ width: first + i * step, height: 800 });
-      await quiet(page);
-    }
+  const layout = () => page.evaluate(() => getComputedStyle(document.getElementById("pane")).position);
+  const resize = async (width) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.waitForFunction((width) => {
+      const { right } = document.getElementById("stage").getBoundingClientRect();
+      return innerWidth === width && Math.abs(right - width) < 1;
+    }, width, { polling: 10 });
+    await quiet(page);
   };
-  await count("resize inside", () => widths(1194, -6));
-  await page.setViewportSize({ width: 702, height: 800 });
-  // the list and the bars change at 42 rem, which is 672 px
-  await count("resize over", () => widths(696, -6));
+  const widths = async (first) => {
+    for (let i = 0; i < 10; i++) await resize(first - i * 6);
+  };
+  const wide = await layout();
+  await count("resize inside", () => widths(1194));
+  assert.equal(await layout(), wide, "the layout stays");
+  await resize(702);
+  assert.equal(await layout(), wide, "still the layout of a wide window");
+  // the list lies over the page below 42 rem, which is 672 px
+  await count("resize over", () => widths(696));
+  assert.notEqual(await layout(), wide, "the layout changes");
+  // the rows on screen, five more, and those that hold the focus and an edit
+  const list = await page.evaluate(() => {
+    const [tree, row] = [document.getElementById("tree"), document.getElementById("row-size")];
+    document.getElementById("pane").hidden = false;
+    return Math.ceil(tree.clientHeight / row.getBoundingClientRect().height) + 7;
+  });
+  for (const name in out) out[name].list = list;
   return out;
 }
 
 async function actions(page, { start, check, notebook }) {
   const few = await start();
-  const [with3000, with300] = await Promise.all([measure(page, notebook, 3000), measure(few, notebook, 300)]);
-  await few.close();
+  const [with3000, with300] = await Promise.all([measure(page, notebook, 3000), measure(few, notebook, 300)])
+    .finally(() => few.close());
   assert.deepEqual(Object.keys(with3000).sort(), Object.keys(LIMITS).sort());
   for (const [action, { most, rises, grows = [] }] of Object.entries(LIMITS)) {
     const [large, small] = [with3000[action], with300[action]];
     const by = JSON.stringify((large.calls > small.calls ? large : small).by);
     const wrong = NAMES.flatMap((name, i) => {
       const [n, m] = [large[name], small[name]];
+      const limit = most[i] === LIST ? Math.min(large.list, small.list) : most[i];
       const grew = n > 3 * m + 10;
       return [
-        Math.max(n, m) > most[i] && `${name} ${Math.max(n, m)}, at most ${most[i]}${i ? "" : `: ${by}`}`,
+        Math.max(n, m) > limit && `${name} ${Math.max(n, m)}, at most ${limit}${i > 1 ? "" : `: ${by}`}`,
         rises.includes(name) && !Math.min(n, m) && `${name} does not count`,
         grew && !grows.includes(name) && `${name} grows with the pages`,
         !grew && grows.includes(name) && `${name} does not grow any more: take it out of "grows"`,

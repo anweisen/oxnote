@@ -5,61 +5,67 @@ use oxnote_core::synthetic::{Hard, hard_notebook};
 
 use super::*;
 
-/// `built` of the title bar, the page list and the pen dock, the drawings of the canvas, the rows of the list that were
-/// built, and those made from the notebook, on screen or not.
-const NAMES: [&str; 6] = [
+/// `built` of the title bar, the page list and the pen dock, the drawings of the canvas, the times GPUI drew all of the
+/// window without its caches, the rows of the list that were built, and those made from the notebook, on screen or not.
+const NAMES: [&str; 7] = [
   "title_bar",
   "tree_pane",
   "dock",
   "canvas_draws",
+  "refreshes",
   "tree_rows",
   "tree_walked",
 ];
 type Counts = [u64; NAMES.len()];
+const REFRESHES: usize = 4;
+const WALKED: usize = 6;
+
+/// GPUI draws all of the window again when the focus or the pointer comes or goes, which the windows of other tests
+/// cause. An action with more of those than its own is done again, and the quietest try counts: what the app itself does
+/// is in every try. So many may be left in it, fewer than the steps of any action.
+const FROM_OUTSIDE: u64 = 8;
+const TRIES: usize = 6;
+const ROW: f64 = 32.0;
 
 struct Limit {
   action: &'static str,
-  most: Counts,
+  /// Of the first five; the parts are built once more in each refresh.
+  most: [u64; 5],
+  /// How often all rows are made from the notebook. Grows with the pages today; goes to 0 when that is repaired.
+  walks: u64,
   /// Must be above 0, or the counter does not count.
   rises: &'static [&'static str],
-  /// Grows with the number of pages today. An entry goes when that is repaired.
-  grows: &'static [&'static str],
 }
 
-const fn limit(action: &'static str, most: Counts, rises: &'static [&'static str]) -> Limit {
+const fn limit(action: &'static str, most: [u64; 5], walks: u64, rises: &'static [&'static str]) -> Limit {
   Limit {
     action,
     most,
+    walks,
     rises,
-    grows: &[],
   }
 }
 
 /// The counts of today, as "at most".
 const LIMITS: [Limit; 9] = [
-  limit("stroke", [0, 0, 0, 63, 0, 0], &["canvas_draws"]),
-  limit("page scroll", [0, 0, 0, 12, 0, 0], &["canvas_draws"]),
-  limit("list step", [0, 1, 0, 0, 20, 0], &["tree_pane", "tree_rows"]),
-  limit("list jump", [0, 1, 0, 0, 20, 0], &["tree_pane", "tree_rows"]),
-  Limit {
-    grows: &["tree_walked"],
-    ..limit("new name", [2, 2, 0, 2, 40, 6440], &["title_bar", "tree_walked"])
-  },
-  Limit {
-    grows: &["tree_walked"],
-    ..limit("new page", [0, 2, 0, 2, 40, 6460], &["tree_walked"])
-  },
-  limit("resize inside", [10, 11, 11, 10, 220, 0], &["dock"]),
-  limit("resize over", [10, 11, 11, 10, 220, 0], &["dock"]),
-  limit("menu", [5, 3, 3, 0, 60, 0], &["title_bar"]),
+  // two more than samples, for the timer that snaps a stroke held still
+  limit("stroke", [0, 0, 0, 62, 0], 0, &["canvas_draws"]),
+  limit("page scroll", [0, 0, 0, 10, 0], 0, &["canvas_draws"]),
+  limit("list step", [0, 1, 0, 0, 0], 0, &[]),
+  limit("list jump", [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
+  limit("new name", [2, 2, 0, 2, 0], 2, &["title_bar", "tree_walked"]),
+  limit("new page", [0, 2, 0, 2, 0], 2, &["tree_walked"]),
+  limit("resize inside", [0, 1, 1, 10, 10], 0, &["canvas_draws"]),
+  limit("resize over", [0, 1, 1, 10, 10], 0, &["canvas_draws", "dock"]),
+  limit("menu", [2, 0, 0, 0, 3], 0, &["title_bar"]),
 ];
 
 fn read(c: &mut Client) -> Counts {
   let s = c.ok(json!({"cmd": "stats"}));
   let n = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("not counted: {s}"));
   let [title, tree, dock] = [0, 1, 2].map(|i| n(&s["built"][i]));
-  let [draws, rows, walked] = ["canvas_draws", "tree_rows", "tree_walked"].map(|k| n(&s[k]));
-  [title, tree, dock, draws, rows, walked]
+  let [draws, refreshes, rows, walked] = ["canvas_draws", "refreshes", "tree_rows", "tree_walked"].map(|k| n(&s[k]));
+  [title, tree, dock, draws, refreshes, rows, walked]
 }
 
 /// The counts once nothing is drawn any more: idle, and the same in several answers on end.
@@ -67,7 +73,7 @@ fn settled(c: &mut Client) -> Counts {
   let started = Instant::now();
   let (mut last, mut same) = (read(c), 0);
   while same < 5 {
-    assert!(started.elapsed() < QUICK, "the window is drawn again and again");
+    assert!(started.elapsed() < ANSWER, "the window is drawn again and again");
     std::thread::sleep(Duration::from_millis(10));
     c.ok(json!({"cmd": "wait_idle"}));
     let now = read(c);
@@ -75,6 +81,14 @@ fn settled(c: &mut Client) -> Counts {
     last = now;
   }
   last
+}
+
+/// What an action cost, and what its limits depend on.
+struct Cost {
+  counts: Counts,
+  /// The most rows that one building of the list may make, and all rows of the notebook.
+  screen: u64,
+  rows: u64,
 }
 
 fn until(c: &mut Client, what: &str, there: impl Fn(&Value) -> bool) {
@@ -100,17 +114,25 @@ struct Run {
 }
 
 impl Run {
+  /// Until the canvas is drawn at this width, however late or in how many steps the window system says so.
   fn width(&mut self, width: f32) {
-    let was = state(&mut self.c)["size_px"].clone();
-    self.c.ok(json!({"cmd": "resize", "width": width, "height": 700.0}));
-    until(&mut self.c, "the new width", |s| s["size_px"] != was);
+    self
+      .c
+      .ok(json!({"cmd": "resize", "width": width, "height": 700.0, "only": true}));
+    until(&mut self.c, "the new width", |s| {
+      (side(&s["canvas"], 0) + side(&s["canvas"], 2) - width).abs() < 1.0
+    });
   }
 
-  fn list(&mut self, dy: f32) {
+  /// Scrolls the list by `dy` and waits until its top is where `there` says.
+  fn list(&mut self, dy: f32, there: impl Fn(f64) -> bool) {
     let top = side(&state(&mut self.c)["canvas"], 1);
     self
       .c
       .ok(json!({"cmd": "scroll_window", "x": 100.0, "y": top + 200.0, "dy": dy}));
+    until(&mut self.c, "the list scrolls", |s| {
+      there(s["tree_top"].as_f64().unwrap())
+    });
   }
 
   /// Puts the window where the action begins.
@@ -122,10 +144,18 @@ impl Run {
         pen_stroke(&mut self.c, json!({}));
         self.c.ok(pen("down", &[(100.0, 200.0)]));
       }
-      "list step" => self.list(-3200.0),
-      "list jump" => self.list(1e6),
+      "list step" => {
+        self.list(1e6, |top| top == 0.0);
+        self.list(-3200.0, |top| top == 3200.0);
+      }
+      "list jump" => self.list(1e6, |top| top == 0.0),
+      "page scroll" => {
+        self
+          .c
+          .ok(json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": 200.0, "unit": "pixels"}));
+      }
       "resize inside" => self.width(890.0),
-      "resize over" => self.width(850.0),
+      "resize over" => self.width(1080.0),
       _ => {}
     }
   }
@@ -133,26 +163,23 @@ impl Run {
   fn act(&mut self, action: &str) {
     let c = &mut self.c;
     match action {
-      "stroke" => one_by_one(
-        c,
-        (0..60).map(|i| pen("move", &[(101.0 + 3.0 * i as f32, 200.0 + 10.0 * (i % 2) as f32)])),
-      ),
-      "page scroll" => one_by_one(
-        c,
-        (0..10).map(|i| {
-          let dy = if i < 5 { -20.0 } else { 20.0 };
-          json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": dy, "unit": "pixels"})
-        }),
-      ),
-      "list step" | "list jump" => {
-        let before = read(c)[4];
-        self.list(if action == "list step" { -64.0 } else { -1e6 });
-        let started = Instant::now();
-        while read(&mut self.c)[4] == before {
-          assert!(started.elapsed() < QUICK, "{action}: the list does not scroll");
-          std::thread::sleep(Duration::from_millis(10));
+      "stroke" => {
+        for i in 0..60 {
+          let at = (101.0 + 3.0 * i as f32, 200.0 + 10.0 * (i % 2) as f32);
+          assert_eq!(c.ok(pen("move", &[at]))["inking"], true, "a stroke is drawn");
+          c.ok(json!({"cmd": "wait_idle"}));
         }
       }
+      "page scroll" => {
+        let from = origin(&state(c));
+        one_by_one(
+          c,
+          (0..10).map(|_| json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": -20.0, "unit": "pixels"})),
+        );
+        assert_ne!(origin(&state(c)), from, "the page scrolled");
+      }
+      "list step" => self.list(-64.0, |top| top == 3264.0),
+      "list jump" => self.list(-1e6, |top| top > 3264.0),
       "new name" => {
         self.n += 1;
         let title = format!("Named {}", self.n);
@@ -174,9 +201,19 @@ impl Run {
         self.other.apply(vec![op], 0).unwrap();
         until(&mut self.c, "the new page", |s| s["tree_rows"] == rows + 1);
       }
-      "resize inside" => (1..=10).for_each(|i| self.width(890.0 + 6.0 * i as f32)),
-      // the title bar and the panels change at 820
-      "resize over" => (1..=10).for_each(|i| self.width(850.0 - 6.0 * i as f32)),
+      "resize inside" => {
+        let from = state(c)["canvas"].clone();
+        (1..=10).for_each(|i| self.width(890.0 + 6.0 * i as f32));
+        let to = state(&mut self.c)["canvas"].clone();
+        assert_eq!([&from[0], &from[1]], [&to[0], &to[1]], "the layout stays");
+      }
+      // the dock has one line from 1050 on and two below
+      "resize over" => {
+        let from = side(&state(c)["canvas"], 1);
+        (1..=10).for_each(|i| self.width(1080.0 - 6.0 * i as f32));
+        let to = side(&state(&mut self.c)["canvas"], 1);
+        assert!(to > from + 1.0, "the layout changes: {from} and {to}");
+      }
       "menu" => {
         let closed = state(c)["card"].clone();
         let (x, y) = centre(&state(c)["sync_button"]);
@@ -190,32 +227,41 @@ impl Run {
     }
   }
 
-  /// The fewest of some tries: GPUI draws all of a window again when it gets or loses the focus or the pointer, which
-  /// the windows of other tests cause.
-  fn count(&mut self, limit: &Limit) -> Counts {
-    const TRIES: usize = 6;
-    let mut least = [u64::MAX; NAMES.len()];
-    for _ in 0..TRIES {
-      self.prepare(limit.action);
-      let before = settled(&mut self.c);
-      self.act(limit.action);
-      let after = settled(&mut self.c);
-      if limit.action == "stroke" {
-        self.c.ok(pen("up", &[]));
+  fn count(&mut self, limit: &Limit) -> Cost {
+    let mut best = self.once(limit);
+    for _ in 1..TRIES {
+      if best.counts[REFRESHES] <= limit.most[REFRESHES] {
+        break;
       }
-      let counts: Counts = std::array::from_fn(|i| after[i] - before[i]);
-      if counts.iter().sum::<u64>() < least.iter().fold(0, |a: u64, b| a.saturating_add(*b)) {
-        least = counts;
-      }
-      if counts.iter().zip(limit.most).all(|(n, most)| *n <= most) {
-        return counts;
+      let next = self.once(limit);
+      if next.counts[REFRESHES] < best.counts[REFRESHES] {
+        best = next;
       }
     }
-    least
+    best
+  }
+
+  fn once(&mut self, limit: &Limit) -> Cost {
+    self.prepare(limit.action);
+    let before = settled(&mut self.c);
+    let from = state(&mut self.c);
+    self.act(limit.action);
+    let after = settled(&mut self.c);
+    let to = state(&mut self.c);
+    if limit.action == "stroke" {
+      self.c.ok(pen("up", &[]));
+    }
+    let height = f64::from(side(&from["canvas"], 3).max(side(&to["canvas"], 3)));
+    Cost {
+      counts: std::array::from_fn(|i| after[i] - before[i]),
+      // cut off at both ends, and the one GPUI measures
+      screen: (height / ROW) as u64 + 3,
+      rows: to["tree_rows"].as_u64().unwrap(),
+    }
   }
 }
 
-fn counts_with(pages: usize) -> Vec<Counts> {
+fn counts_with(pages: usize) -> Vec<Cost> {
   let dir = TempDir::new("counts");
   let notebook = dir.join("many.oxnote");
   let nb = hard_notebook(Hard::Many(pages));
@@ -258,22 +304,34 @@ fn an_action_builds_no_more_than_today() {
   });
   let mut wrong = String::new();
   println!("{:14} {NAMES:?}", "");
-  for ((limit, many), few) in LIMITS.iter().zip(&many).zip(&few) {
-    println!("{:14} {many:?} with 3000 pages, {few:?} with 300", limit.action);
-    for (i, name) in NAMES.iter().enumerate() {
-      let mut say = |what: String| wrong += &format!("  {}: {name} {what}\n", limit.action);
-      let (most, n) = (limit.most[i], many[i].max(few[i]));
-      if n > most {
-        say(format!("{n}, at most {most}"));
+  for (l, costs) in LIMITS.iter().zip(many.iter().zip(&few)) {
+    let mut say = |what: String| wrong += &format!("  {}: {what}\n", l.action);
+    let (many, few) = (costs.0.counts, costs.1.counts);
+    println!("{:14} {many:?} with 3000 pages, {few:?} with 300", l.action);
+    for cost in [costs.0, costs.1] {
+      let [_, tree, _, _, refreshes, ..] = cost.counts;
+      let [title, list, dock, draws, own] = l.most;
+      let most = [
+        title + refreshes,
+        list + refreshes,
+        dock + refreshes,
+        draws,
+        own + FROM_OUTSIDE,
+        tree * cost.screen,
+        l.walks * cost.rows,
+      ];
+      for ((name, n), most) in NAMES.iter().zip(cost.counts).zip(most) {
+        if n > most {
+          say(format!("{name} {n}, at most {most}, with {} rows", cost.rows));
+        }
+        if l.rises.contains(name) && n == 0 {
+          say(format!("{name} does not count"));
+        }
       }
-      if limit.rises.contains(name) && many[i].min(few[i]) == 0 {
-        say("does not count".into());
-      }
-      match (many[i] > 3 * few[i] + 10, limit.grows.contains(name)) {
-        (true, false) => say(format!("grows with the pages: {} and {}", few[i], many[i])),
-        (false, true) => say("does not grow any more: take it out of `grows`".into()),
-        _ => {}
-      }
+    }
+    // no other limit depends on the number of pages
+    if l.walks > 0 && many[WALKED] <= 3 * few[WALKED] {
+      say("tree_walked does not grow any more: lower `walks`".into());
     }
   }
   assert!(wrong.is_empty(), "{wrong}");

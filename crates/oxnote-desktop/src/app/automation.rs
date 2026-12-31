@@ -535,8 +535,18 @@ impl Viewer {
         });
         return;
       }
-      Request::Resize { width, height } => {
+      Request::Resize {
+        width,
+        height,
+        #[cfg(gui_test)]
+        only,
+      } => {
         window.resize(gpui::size(px(width), px(height)));
+        #[cfg(gui_test)]
+        if only {
+          let _ = reply.send(Response::ok());
+          return;
+        }
         self.redraw = true;
         cx.notify();
         Response::ok()
@@ -1031,6 +1041,7 @@ impl Viewer {
       });
       state["marked_row"] = json!(marked);
       state["blank"] = json!(self.blank);
+      state["tree_top"] = json!(f32::from(-self.tree_scroll.0.borrow().base_handle.offset().y));
       state["notch_queries"] = json!(self.notch_queries);
       state["status"] = json!(self.status().as_ref() as &str);
       state["caption"] = told

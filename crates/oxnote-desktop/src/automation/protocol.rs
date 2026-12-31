@@ -179,6 +179,10 @@ pub enum Request {
   Resize {
     width: f32,
     height: f32,
+    /// Asks for no frame of its own: only the window system says when the size is there.
+    #[cfg(gui_test)]
+    #[serde(default)]
+    only: bool,
   },
   State,
   WaitIdle,
@@ -511,6 +515,8 @@ mod tests {
         Request::Resize {
           width: 800.0,
           height: 700.0,
+          #[cfg(gui_test)]
+          only: false,
         },
       ),
       (r#"{"cmd":"state"}"#, Request::State),
