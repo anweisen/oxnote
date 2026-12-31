@@ -25,9 +25,9 @@ const HEIGHT: u32 = 800;
 const FRAME: Duration = Duration::from_micros(16_667);
 /// With no new pixels for so long the app is done.
 const CALM: Duration = Duration::from_millis(120);
-/// The layout changes today between 1160 and 1120, 1080 and 1040, 840 and 800, 640 and 600.
+/// The layout changes today between 1160 and 1120, 1080 and 1040, 960 and 840, 680 and 640, 640 and 600.
 const WIDTHS: [u32; 12] = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
-const CHANGES: [(u32, u32); 4] = [(1160, 1120), (1080, 1040), (840, 800), (640, 600)];
+const CHANGES: [(u32, u32); 5] = [(1160, 1120), (1080, 1040), (960, 840), (680, 640), (640, 600)];
 /// Where things are in a window of `WIDTH`: the settings, the menu of the touch switch, the details of the sync, the pen
 /// and the touch switch in the tool bar, and what only the pen has there.
 const SETTINGS: Area = (1040, 250, 200, 300);
@@ -678,7 +678,18 @@ fn around(width: u32) -> [Area; 2] {
   [(0, 0, width as u16, 116), (0, 300, width as u16, 24)]
 }
 
+/// Opens the page with the strokes, if the notebook has one.
+fn to_the_strokes(v: &mut Visit) {
+  let s = v.state();
+  if s["tree_rows"].as_u64() == Some(3) {
+    v.user.click(page_row(&s, 1));
+    v.idle();
+    assert_eq!(v.text("page"), "Written");
+  }
+}
+
 fn resize(v: &mut Visit) {
+  to_the_strokes(v);
   let narrower: Vec<_> = WIDTHS.windows(2).map(|w| (w[0], w[1])).collect();
   let wider: Vec<_> = narrower.iter().rev().map(|&(a, b)| (b, a)).collect();
   let sweep = |v: &mut Visit, more: &str| {
@@ -770,13 +781,8 @@ fn pen_samples(v: &mut Visit) {
   // new ink further than `REACH` from the sample before: only the last one can bring ink there.
   const JUMP: usize = 44;
   const REACH: usize = 12;
+  to_the_strokes(v);
   let s = v.state();
-  if s["tree_rows"].as_u64() == Some(3) {
-    // the page with the strokes
-    v.user.click(page_row(&s, 1));
-    v.idle();
-    assert_eq!(v.text("page"), "Written");
-  }
   let (cx, cy, ..) = canvas(&s);
   for k in 0..4 {
     let (x, y) = (f32::from(cx) + 200.0, f32::from(cy) + 150.0 + 60.0 * k as f32);

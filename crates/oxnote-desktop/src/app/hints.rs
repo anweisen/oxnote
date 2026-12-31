@@ -239,7 +239,7 @@ impl Viewer {
       more: self.more,
       sync: self.around.sync,
       card: self.card.kind,
-      nav: self.around.nav,
+      nav: self.around.plan.list.shown(),
       dock: self.settings_file.appearance.dock,
       size: [window.viewport_size().width, window.viewport_size().height].map(f32::from),
       page: self.selected,

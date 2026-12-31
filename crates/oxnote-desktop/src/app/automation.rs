@@ -190,8 +190,22 @@ pub(super) mod layout {
           },
         };
         let inner = size(b.size.width - px(2. * border), b.size.height - px(2. * border));
-        // a control that cuts off its own text is clipped inside its border
-        let clip = window.content_mask().bounds.dilate(px(border));
+        // a control that cuts off its own text is clipped inside its border: there the clip is that of its outline
+        let mask = window.content_mask().bounds;
+        let own = b.dilate(px(-border));
+        let side = |mask: Pixels, own: Pixels, outer: Pixels| {
+          if (mask - own).abs() < px(0.5) { outer } else { mask }
+        };
+        let clip = Bounds::from_corners(
+          point(
+            side(mask.left(), own.left(), b.left()),
+            side(mask.top(), own.top(), b.top()),
+          ),
+          point(
+            side(mask.right(), own.right(), b.right()),
+            side(mask.bottom(), own.bottom(), b.bottom()),
+          ),
+        );
         let inside = cx.focus_handle();
         window.set_focus_handle(&inside, cx);
         let hit = Hit {
@@ -480,8 +494,10 @@ impl Viewer {
         x,
         y,
         button,
+        again,
         by,
       } => {
+        let click_count = 1 + usize::from(again);
         let button = match button {
           WireButton::Left => MouseButton::Left,
           WireButton::Middle => MouseButton::Middle,
@@ -493,7 +509,7 @@ impl Viewer {
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
             first_mouse: false,
           }),
           Phase::Move => PlatformInput::MouseMove(MouseMoveEvent {
@@ -505,7 +521,7 @@ impl Viewer {
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
           }),
         };
         window.defer(cx, move |window, cx| {
@@ -832,7 +848,12 @@ impl Viewer {
         self.dismiss_settings();
         self.tree_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.more = state == "more";
-        self.hide_nav = state != "list";
+        let list = state == "list";
+        self.list = oxnote_ui::layout::List {
+          open: list,
+          drawer: list,
+          width: None,
+        };
         self.sync_open = state == "sync";
         self.glyphs.reduced_motion_override = Some(true);
         self.glyphs.sync_preview = matches!(state.as_str(), "menu" | "sync").then_some(if lost {
@@ -1393,7 +1414,16 @@ impl Viewer {
       let shown = [self.around.failure.is_some(), self.around.notice.is_some()];
       let banners = self.banners.iter().zip(shown);
       state["focus_key"] = json!(layout::focused(window, _cx));
-      state["list"] = json!(self.nav_shown());
+      state["list"] = json!(self.around.plan.list.shown());
+      state["places"] = json!([self.around.plan.list, self.around.plan.panel].map(|p| format!("{p:?}")));
+      state["overlays"] = self.shown_overlays.iter().map(|b| rect(*b)).collect();
+      state["messages"] = json!(
+        self
+          .messages_bounds
+          .borrow()
+          .filter(|_| self.around.messages())
+          .map(rect)
+      );
       state["touched"] = json!(self.touched());
       state["sync_open"] = json!(self.sync_open);
       state["asked"] = json!(self.asked);

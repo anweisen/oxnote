@@ -209,7 +209,9 @@ pub(super) struct DockState {
   pub touch_anim_tick: u64,
 }
 
-const TITLE_HEIGHT: f32 = 36.;
+pub(super) const TITLE_HEIGHT: f32 = 36.;
+/// The row of the commands under "More" in a window that is wide enough for one.
+pub(super) const MORE_HEIGHT: f32 = 32.;
 
 /// Tooltips open towards the page.
 pub(super) fn hint_side(dock: Dock) -> Side {
@@ -228,8 +230,13 @@ const CAPTION: [WindowControlArea; 4] = [
   WindowControlArea::Close,
 ];
 
-fn tree_width(window: f32) -> f32 {
-  (window * 0.32).clamp(156., 240.)
+/// Of the tools: their width beside the canvas, their height above it.
+pub(super) fn dock_thickness(place: Dock, window: f32) -> f32 {
+  match place {
+    Dock::Top if window < 1050. => 78.,
+    Dock::Top => 40.,
+    _ => 96.,
+  }
 }
 
 impl PartState for TitleState {
@@ -243,21 +250,13 @@ impl PartState for TitleState {
 
 impl PartState for TreeState {
   fn size(&self) -> gpui::StyleRefinement {
-    gpui::StyleRefinement::default()
-      .flex_none()
-      .h_full()
-      .w(px(tree_width(self.width)))
+    gpui::StyleRefinement::default().flex_none().h_full().w(px(self.width))
   }
 }
 
 impl DockState {
-  /// Its width beside the canvas, its height above it.
   pub fn thickness(&self) -> f32 {
-    match self.place {
-      Dock::Top if self.width < 1050. => 78.,
-      Dock::Top => 40.,
-      _ => 96.,
-    }
+    dock_thickness(self.place, self.width)
   }
 }
 
@@ -398,7 +397,12 @@ impl Palette {
       .when(says && shows == 1., |d| d.child(label))
       .when(says && shows < 1., |d| d.child(div().opacity(shows).child(label)))
   }
-  /// What happened, below the canvas, until it is dismissed.
+  /// A button whose label goes on in a second line where it is wider than its place.
+  pub fn wraps(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    d.whitespace_normal().h_auto().min_h(px(32.)).max_w_full()
+  }
+
+  /// What happened, until it is dismissed.
   pub fn banner(
     self,
     lang: Lang,
@@ -713,7 +717,7 @@ impl Viewer {
       .flex()
       .flex_col()
       .relative()
-      .w(px(tree_width(s.width)))
+      .w(px(s.width))
       .flex_none()
       .h_full()
       .border_r_1()

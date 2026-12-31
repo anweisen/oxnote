@@ -6,6 +6,7 @@ use std::fmt::Write;
 use crate::focus::{Event, goes};
 use crate::hint::look;
 use crate::icons::{Icon, STROKE_WIDTH};
+use crate::layout;
 use crate::motion::{self, morph};
 use crate::values::{Colors, DARK, LIGHT, Rgba, size};
 
@@ -14,6 +15,12 @@ const HEAD: &str = "made from crates/oxnote-ui by scripts/build-web.sh";
 /// Relative to the text size chosen in the browser.
 fn rem(px: f32) -> String {
   format!("{}rem", px / 16.)
+}
+
+/// The condition of a media query for a window up to this width. The style sheet has to repeat it: a query cannot read a
+/// custom property.
+fn up_to(width: f32) -> String {
+  format!("(width <= {})", rem(width))
 }
 
 fn color(Rgba(c): Rgba) -> String {
@@ -52,6 +59,8 @@ fn colors(c: &Colors) -> [(&'static str, String); 16] {
 fn measures() -> Vec<(&'static str, String)> {
   let px = |v: f32| format!("{v}px");
   let ms = |v: u32| format!("{v}ms");
+  let share = |v: f32| (v * 100.).round();
+  let drawer = format!("min({}, {}vw)", rem(layout::DRAWER_WIDTH), share(layout::DRAWER_SHARE));
   vec![
     ("target", rem(size::TARGET_MOUSE)),
     ("row", rem(size::ROW)),
@@ -59,6 +68,12 @@ fn measures() -> Vec<(&'static str, String)> {
     ("icon", rem(size::ICON)),
     ("radius", px(size::RADIUS)),
     ("text", rem(size::TEXT)),
+    ("page-width", rem(layout::PAGE_WIDTH)),
+    ("list-width", rem(layout::LIST_WIDTH)),
+    ("drawer-width", drawer),
+    ("panel-width", rem(layout::PANEL_WIDTH)),
+    ("notice-width", rem(layout::NOTICE_WIDTH)),
+    ("notices-height", format!("{}%", share(layout::NOTICES_SHARE))),
     ("press", ms(motion::PRESS_MS)),
     ("press-scale", motion::PRESS_SCALE.to_string()),
     ("click", ms(motion::CLICK_MS)),
@@ -165,6 +180,14 @@ pub fn js() -> String {
     let _ = writeln!(out, "  {}: [\"{pointer}\", \"{keys}\"],", event.name());
   }
   let _ = writeln!(out, "}};");
+  let _ = writeln!(
+    out,
+    "export const LAYOUT = {{\n  narrow: \"{}\",\n  listWidth: {},\n  listMin: {},\n  listMax: {},\n}};",
+    up_to(layout::LIST_BESIDE),
+    layout::LIST_WIDTH,
+    layout::LIST_MIN,
+    layout::LIST_MAX
+  );
   out
 }
 
@@ -219,6 +242,29 @@ mod tests {
   }
 
   #[test]
+  fn the_page_changes_at_the_widths_of_the_plan() {
+    let sheet = include_str!("../../../web/shell.css");
+    let widths = [layout::LIST_BESIDE, layout::COMMANDS_NAMED].map(up_to);
+    let queries = sheet
+      .split("@media ")
+      .skip(1)
+      .map(|rest| rest.split_once(" {").unwrap().0);
+    let mut queries: Vec<_> = queries
+      .filter(|q| q.contains("width") || q.contains("height"))
+      .collect();
+    queries.sort_unstable();
+    queries.dedup();
+    assert_eq!(queries, {
+      let mut widths = widths.each_ref().map(String::as_str);
+      widths.sort_unstable();
+      widths
+    });
+    // before any file is there
+    let stored = format!("pane >= {} && pane <= {}", layout::LIST_MIN, layout::LIST_MAX);
+    assert!(include_str!("../../../web/index.html").contains(&stored));
+  }
+
+  #[test]
   fn the_scripts_get_every_icon() {
     let js = js();
     for icon in Icon::ALL {
@@ -227,5 +273,6 @@ mod tests {
     assert!(js.contains("\n  goneBlurPx: 1.5,\n") && js.contains("\n  lostStem: [180, 170],\n"));
     assert!(js.contains("\nexport const LONG_PRESS_MS = 500;\n"));
     assert!(js.contains("\n  closes: [\"page\", \"opener\"],\n"));
+    assert!(js.contains("\n  narrow: \"(width <= 42rem)\",\n  listWidth: 248,\n"));
   }
 }

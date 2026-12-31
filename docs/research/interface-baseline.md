@@ -103,7 +103,7 @@ in each run.
 | type | F2, a letter in a name, Enter (web) | key down | the field; the letter in it; the new name in the list and in the bar |
 | list | scrolling | each turn of the wheel, 60 turns of 40 points down and as many up on the web, at most to the end of the list; 60 notches each way on the desktop; both 120 a second | the list moved at least as far as up to this turn, filled at both edges (desktop: at the one where rows come in) |
 | list | jump to the end or the start | key down (End, Home) | the list at that end, filled at both edges |
-| resize | narrower and wider, without and with the settings open | web: the page hears of its new size. Desktop: the window has it | web: everything around the page is where it was at this size in a walk before the times, and the canvas has a picture of its new size. Desktop: the bars and a line across list, page and settings are as they stay |
+| resize | narrower and wider, without and with the settings open (in `ink-20000` on the page with the strokes) | web: the page hears of its new size. Desktop: the window has it | web: everything around the page is where it was at this size in a walk before the times, and the canvas has a picture of its new size. Desktop: the bars and a line across list, page and settings are as they stay |
 | resize | menu open | as above | as above. The menu was open before; on the web it closes with the first step, so each change is one step |
 | panels | settings, menu of the sync button, sync details, menu of the touch switch (right click), page list | web: button released (right click: pressed). Desktop: pressed, released at once; the sync details by Enter in the menu | the panel can be seen at all; the rest of an animation is not inside |
 | pen | a sample of the pen (in `ink-20000` on the page with the strokes) | each of 120 samples a second for one second, three strokes | web: the first drawing after the viewer was given the sample. Desktop: ink at the place of the sample |
@@ -113,7 +113,7 @@ in each run.
 
 - **Steps of the resizing:** 1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600 and back, twice. A step
   over a change of the layout has a row of its own in each direction, the others are put together. Today it changes at
-  1120, 960 and 672 on the web, at 1140, 1050, 820 and 610 on the desktop.
+  1120, 960 and 672 on the web, at 1140, 1050, 960, 672 and 610 on the desktop (820 instead of 960 and 672 before M25-3).
 - **Cold** is a start with nothing kept from before (web: a new browser; desktop: empty folders for settings and caches,
   though the system may still have the program in memory). **Warm** is the start after it, with the notebook as it was
   then.

@@ -25,9 +25,9 @@ const TYPES = {
 };
 const WINDOW = { width: 1280, height: 800 };
 const BROWSER = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=en-US"];
-// the layout changes today between 1160 and 1120, 1000 and 960, 680 and 640
+// the layout changes today between 1160 and 1120, 960 and 840, 680 and 640
 const WIDTHS = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
-const CHANGES = [[1160, 1120], [1000, 960], [680, 640]];
+const CHANGES = [[1160, 1120], [960, 840], [680, 640]];
 
 // how often the wheel turns while scrolling the list, and how far each goes
 const [TURNS, TURN] = [60, 40];
@@ -465,9 +465,12 @@ const groups = {
     return [s];
   },
 
-  async resize({ open }) {
+  async resize({ open, ink }) {
     const s = await open();
     const { page } = s;
+    if (ink) await page.locator("#tree .page").nth(1).click();
+    await s.quiet();
+    assert.equal(await page.evaluate(() => window.__m.title() === "Written"), ink, "the page that is meant");
     const settled = new Map();
     const pairs = WIDTHS.slice(1).map((to, i) => [WIDTHS[i], to]);
     const ways = [["narrower", pairs], ["wider", pairs.map(([a, b]) => [b, a]).toReversed()]];

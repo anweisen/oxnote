@@ -38,7 +38,7 @@ const GROUPS = {
   "one-page": ["start", "type", "resize", "panels", "pen", "reader", "memory"],
   "many-3000": ["start", "page", "type", "list", "resize", "panels", "reader", "memory"],
   "many-30000": ["start", "page", "type", "list", "resize", "panels", "reader", "memory"],
-  "ink-20000": ["start", "page", "pen", "memory"],
+  "ink-20000": ["start", "page", "resize", "pen", "memory"],
 };
 // Vulkan drivers of the desktop app: the processor draws, as in the browser here, unless the caller chooses others
 const DRIVERS = process.env.VK_LOADER_DRIVERS_SELECT ?? "*lvp*";

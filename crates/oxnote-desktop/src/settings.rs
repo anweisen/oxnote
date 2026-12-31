@@ -24,6 +24,8 @@ pub enum Dock {
 pub struct Appearance {
   pub light: bool,
   pub dock: Dock,
+  /// The width of the page list, if the user changed it.
+  pub list: Option<f32>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
@@ -251,7 +253,11 @@ mod tests {
     let mut file = SettingsFile::new(Some(path.clone()));
     assert_eq!(file.appearance, Appearance::default());
     for dock in [Dock::Left, Dock::Right, Dock::Top] {
-      file.appearance = Appearance { light: true, dock };
+      file.appearance = Appearance {
+        light: true,
+        dock,
+        list: Some(300.),
+      };
       file.save(&Settings::default());
       file.finish();
       let mut reopened = SettingsFile::new(Some(path.clone()));
@@ -264,7 +270,8 @@ mod tests {
       file.appearance,
       Appearance {
         light: true,
-        dock: Dock::Top
+        dock: Dock::Top,
+        list: None
       }
     );
     std::fs::remove_dir_all(dir).unwrap();

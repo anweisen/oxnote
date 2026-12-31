@@ -59,6 +59,9 @@ pub enum Request {
     y: f32,
     #[serde(default)]
     button: WireButton,
+    /// The second click of two.
+    #[serde(default)]
+    again: bool,
     /// What Windows made the mouse event from, while it is handled.
     #[serde(default)]
     by: Option<WireKind>,
