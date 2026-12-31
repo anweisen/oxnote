@@ -23,6 +23,7 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
 | `tools/onenote-harness/README.md` | testing anything that reads or writes `.one` (importer, export), the probe format, running OneNote as oracle |
 | `docs/research/ui-rendering.md` | GPUI, wgpu, winit, pen input, iPad shell, web target |
 | `docs/research/gpui-wgpu-embedding.md` | hosting the wgpu canvas in GPUI on Windows (M3), canvas latency, pen input on Windows, `spikes/gpui-wgpu` |
+| `docs/research/interface-baseline.md` | **after each step of M25**, comparing the speed of the interface of two builds (`scripts/measure.sh`), today's numbers, `web/test/measure*.js`, `tests/automation/times.rs` |
 | `docs/research/text-crdt.md` | M6 per-character text merging, Automerge vs Loro vs Yrs measurements |
 | `docs/research/tooling-legal-naming.md` | xtool/iOS builds, legal basis, the name, latency figures |
 | `docs/research/pdf-rendering.md` | rendering PDF pages (M5), choosing a PDF library (hayro vs PDFium, licenses, wasm/iOS), page text, matching pages when a PDF is replaced |

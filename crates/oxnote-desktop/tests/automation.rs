@@ -26,6 +26,9 @@ mod counts;
 #[cfg(target_os = "linux")]
 #[path = "automation/layout.rs"]
 mod layout;
+#[cfg(target_os = "linux")]
+#[path = "automation/times.rs"]
+mod times;
 
 #[cfg(not(target_os = "linux"))]
 #[test]

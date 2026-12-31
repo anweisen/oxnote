@@ -4,7 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use oxnote_core::synthetic::{Hard, hard_notebook};
+use oxnote_core::synthetic::{Hard, hard_notebook, ink_page};
+use oxnote_core::{Notebook, PageId, SectionEntry};
 use oxnote_store::{FsStorage, Store, into_ops};
 use uuid::Uuid;
 
@@ -18,6 +19,19 @@ fn main() -> ExitCode {
   }
 }
 
+/// A page with 20,000 strokes and an empty one.
+fn ink_notebook() -> Notebook {
+  let mut notebook = hard_notebook(Hard::OnePage);
+  let Some(SectionEntry::Section(section)) = notebook.entries.first_mut() else {
+    unreachable!("one page lies in a section")
+  };
+  let mut written = ink_page(20_000);
+  written.title = "Written".into();
+  written.id = PageId::derived(section.id.0, b"written");
+  section.pages.push(written);
+  notebook
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
   const USAGE: &str = "usage: hard_notebooks <dir> [--large]";
   const DEVICE: Uuid = Uuid::from_u128(0x9de6_53af_fac4_4ed9_8c49_7f3b_4be5_82d2);
@@ -29,22 +43,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       .ok_or(USAGE)?,
   );
   let mut fixtures = vec![
-    ("empty", Hard::Empty),
-    ("one-page", Hard::OnePage),
-    ("long-titles", Hard::LongTitles),
-    ("scripts", Hard::Scripts),
-    ("deep", Hard::Deep),
-    ("many-3000", Hard::Many(3_000)),
+    ("empty", hard_notebook(Hard::Empty)),
+    ("one-page", hard_notebook(Hard::OnePage)),
+    ("long-titles", hard_notebook(Hard::LongTitles)),
+    ("scripts", hard_notebook(Hard::Scripts)),
+    ("deep", hard_notebook(Hard::Deep)),
+    ("many-3000", hard_notebook(Hard::Many(3_000))),
   ];
   match args.next() {
-    Some(flag) if flag == "--large" && args.next().is_none() => fixtures.push(("many-30000", Hard::Many(30_000))),
+    Some(flag) if flag == "--large" && args.next().is_none() => {
+      fixtures.push(("many-30000", hard_notebook(Hard::Many(30_000))));
+      fixtures.push(("ink-20000", ink_notebook()));
+    }
     None => {}
     _ => return Err(USAGE.into()),
   }
 
   let outputs: Vec<_> = fixtures
     .into_iter()
-    .map(|(name, kind)| (out.join(format!("{name}.oxnote")), kind))
+    .map(|(name, notebook)| (out.join(format!("{name}.oxnote")), notebook))
     .collect();
   for (path, _) in &outputs {
     match fs::symlink_metadata(path) {
@@ -55,9 +72,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 
   fs::create_dir_all(out)?;
-  for (path, kind) in outputs {
+  for (path, notebook) in outputs {
     fs::create_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let notebook = hard_notebook(kind);
     let mut store = Store::create(FsStorage::new(&path), notebook.id, DEVICE)?;
     store.apply(into_ops(notebook), 0)?;
     println!("{}", path.display());
