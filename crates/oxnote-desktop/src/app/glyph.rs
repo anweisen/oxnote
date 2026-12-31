@@ -1,5 +1,5 @@
 //! Animated and static 18 px sync-state and touch-switch icons for GPUI. All paths, timings and curves come from
-//! `oxnote_editor::{icons, motion}`. Static layers use cached SVG byte slices (never generated per frame); partial
+//! `oxnote_ui::{icons, motion}`. Static layers use cached SVG byte slices (never generated per frame); partial
 //! pen-stroke draw-in during the 360 ms reveal uses GPUI's `PathBuilder::stroke` with round caps and joins.
 //! Note: GPUI `Svg` has no Gaussian blur filter, so the 1.5 px blur of the web spec is omitted in favour of the same
 //! scale + opacity crossfade.
@@ -13,10 +13,10 @@ use gpui::{
   AnyElement, Bounds, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, StrokeOptions, Transformation, canvas, div,
   point, prelude::*, px, radians, rgb, rgba, size, svg,
 };
-use oxnote_editor::icons::{self, Tone};
-use oxnote_editor::motion::{self, morph};
 use oxnote_editor::route::TouchMode;
 use oxnote_store::SyncState;
+use oxnote_ui::icons::{self, Tone};
+use oxnote_ui::motion::{self, morph};
 
 use super::chrome::Palette;
 

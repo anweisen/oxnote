@@ -37,6 +37,7 @@ oxnote-ink = { path = "crates/oxnote-ink" }
 oxnote-i18n = { path = "crates/oxnote-i18n" }
 oxnote-editor = { path = "crates/oxnote-editor" }
 oxnote-pdf = { path = "crates/oxnote-pdf" }
+oxnote-ui = { path = "crates/oxnote-ui" }
 oxnote-buildinfo = { path = "crates/oxnote-buildinfo" }
 # onenote_parser's path type; keep on the version it uses
 typed-path = "0.12"

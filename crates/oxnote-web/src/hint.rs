@@ -1,9 +1,10 @@
-//! The rules for tooltips (`oxnote_editor::hint`) for `web/hints.js`. The measures are in `web/shell.css`.
+//! The rules for tooltips (`oxnote_ui::hint`) for `web/hints.js`. The measures are in `web/shell.css`.
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn glyph_manifest() -> String {
-  use oxnote_editor::{icons, route::TouchMode};
+  use oxnote_editor::TouchMode;
   use oxnote_store::SyncState;
+  use oxnote_ui::icons;
   let mut sync = serde_json::Map::new();
   for state in SyncState::ALL {
     let i = icons::sync_icon(state);
@@ -24,7 +25,7 @@ pub fn glyph_manifest() -> String {
 
 #[cfg(target_arch = "wasm32")]
 mod page {
-  use oxnote_editor::hint::{By, Hints, Side, place};
+  use oxnote_ui::hint::{By, Hints, Side, place};
   use wasm_bindgen::prelude::*;
 
   /// Which tooltip shows: [`Hints`], with a number for each control. Times are those of the events.
@@ -89,10 +90,10 @@ mod page {
 
 #[cfg(test)]
 mod tests {
-  use oxnote_editor::hint::look::*;
-  use oxnote_editor::icons::{self, sync_icon};
-  use oxnote_editor::motion;
   use oxnote_store::SyncState;
+  use oxnote_ui::hint::look::*;
+  use oxnote_ui::icons::{self, sync_icon};
+  use oxnote_ui::motion;
 
   /// The page draws tooltips, key caps and motion with the measures of the desktop.
   #[test]

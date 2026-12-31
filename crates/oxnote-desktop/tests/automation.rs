@@ -8311,7 +8311,7 @@ fn the_tooltip_of_a_long_name_wraps() {
       };
       let [x, y, w, h] = rect_of(&tip["bounds"]);
       assert!(x >= 0.0 && x + w <= width && y >= 0.0 && y + h <= 800.0, "{tip}");
-      assert!(w <= f64::from(oxnote_editor::hint::look::MAX_WIDTH), "{tip}");
+      assert!(w <= f64::from(oxnote_ui::hint::look::MAX_WIDTH), "{tip}");
       wrapped += usize::from(h > 40.0);
     }
     assert_eq!(wrapped, 2, "{shown}");
@@ -8453,7 +8453,7 @@ fn a_tooltip_waits_for_the_pointer_and_goes_with_a_press_a_key_or_a_scroll() {
       std::thread::sleep(Duration::from_millis(20));
     }
   };
-  let wait = Duration::from_millis(u64::from(oxnote_editor::hint::SHOW_MS));
+  let wait = Duration::from_millis(u64::from(oxnote_ui::hint::SHOW_MS));
   let started = Instant::now();
   hover_control(&mut c, "t-pen:0");
   let first = state(&mut c)["tooltip"].clone();

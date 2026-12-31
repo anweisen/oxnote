@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use oxnote_canvas::{View, nav};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
-use oxnote_editor::hint::By;
 use oxnote_editor::pen::{PenButtons, PenFlags, PenStep, PenTip};
 use oxnote_editor::route::{
   Button, Device, InputRouter, Palm, Press, Route, TWO_FINGERS_MS, TWO_FINGERS_PX, TouchMode,
 };
 use oxnote_editor::{InkStyle, PointerKind, Response, Sample, picks_up};
+use oxnote_ui::hint::By;
 
 /// `0`: the lasso line and a finger's pan wait for the app's frame, as they did before the window procedure drew them.
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows host draws them"))]

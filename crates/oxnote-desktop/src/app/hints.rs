@@ -1,11 +1,11 @@
 //! Tooltips and key caps, the only ones of the app. When and where a tooltip shows and the measures are shared
-//! (`oxnote_editor::hint`), the keys come from the table of shortcuts.
+//! (`oxnote_ui::hint`), the keys come from the table of shortcuts.
 
 use std::cell::Cell;
 
 use gpui::{AnyElement, AvailableSpace, DispatchPhase, Stateful, Task};
-use oxnote_editor::hint::{By, Hints, SHOW_MS, Side, look, place};
 use oxnote_editor::shortcuts::{Action, Combo, Group, SHORTCUTS};
+use oxnote_ui::hint::{By, Hints, SHOW_MS, Side, look, place};
 
 use super::*;
 

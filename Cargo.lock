@@ -3974,6 +3974,7 @@ dependencies = [
  "oxnote-ink",
  "oxnote-pdf",
  "oxnote-store",
+ "oxnote-ui",
  "pollster 1.0.3",
  "raw-window-handle",
  "serde",
@@ -4084,6 +4085,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-ui"
+version = "0.1.0"
+dependencies = [
+ "oxnote-editor",
+ "oxnote-i18n",
+ "oxnote-store",
+ "serde",
+]
+
+[[package]]
 name = "oxnote-web"
 version = "0.1.0"
 dependencies = [
@@ -4096,6 +4107,7 @@ dependencies = [
  "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",
+ "oxnote-ui",
  "pollster 1.0.3",
  "serde",
  "serde_json",

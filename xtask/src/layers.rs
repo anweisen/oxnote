@@ -14,11 +14,16 @@ pub const CORE: &[&str] = &[
   "oxnote-canvas",
   "oxnote-import-one",
   "oxnote-pdf",
+  UI,
 ];
 pub const BANNED: &[&str] = &["gpui", "gpui_platform", "windows", "web-sys", "winit"];
 /// Allowed only for this core crate; never descended into (its platform crates are its own business).
 pub const WGPU: &str = "wgpu";
 pub const WGPU_USER: &str = "oxnote-canvas";
+/// What the interface is on every platform: for the shells alone, no other core crate may need it.
+pub const UI: &str = "oxnote-ui";
+/// The crates of this workspace that [`UI`] may use itself.
+pub const UI_USES: &[&str] = &["oxnote-editor", "oxnote-store", "oxnote-i18n"];
 
 /// `cargo metadata` for the workspace at `root`, all targets.
 pub fn metadata(root: &Path) -> Result<Value, String> {
@@ -90,7 +95,7 @@ pub fn check<'a>(metadata: &'a Value) -> Vec<String> {
         }
         parent.insert(dep, id);
         let dep_name = name(dep);
-        let banned = BANNED.contains(&dep_name) || (dep_name == WGPU && !wgpu_ok);
+        let banned = BANNED.contains(&dep_name) || (dep_name == WGPU && !wgpu_ok) || dep_name == UI;
         if banned {
           if !found.iter().any(|f| name(f) == dep_name) {
             found.push(dep);
@@ -109,6 +114,15 @@ pub fn check<'a>(metadata: &'a Value) -> Vec<String> {
       }
       path.reverse();
       violations.push(path.join(" -> "));
+    }
+  }
+  let uses = members
+    .iter()
+    .filter(|id| name(id) == UI)
+    .filter_map(|id| normal_deps.get(id));
+  for dep in uses.flatten().filter(|dep| members.contains(dep)) {
+    if !UI_USES.contains(&name(dep)) {
+      violations.push(format!("{UI} -> {}", name(dep)));
     }
   }
   violations
@@ -169,6 +183,29 @@ mod tests {
   fn layers_flag_transitive_windows() {
     let g = graph(&[("oxnote-store", "foo", None), ("foo", "windows", None)]);
     assert_eq!(check(&g), vec!["oxnote-store -> foo -> windows".to_string()]);
+  }
+
+  #[test]
+  fn layers_keep_the_interface_above_the_core() {
+    let g = graph(&[
+      ("oxnote-ui", "oxnote-editor", None),
+      ("oxnote-ui", "oxnote-store", None),
+      ("oxnote-ui", "oxnote-i18n", None),
+      ("oxnote-ui", "serde", None),
+      ("oxnote-desktop", "oxnote-ui", None),
+    ]);
+    assert_eq!(check(&g), Vec::<String>::new());
+    let g = graph(&[
+      ("oxnote-editor", "oxnote-ui", None),
+      ("oxnote-i18n", "helper", None),
+      ("helper", "oxnote-ui", None),
+    ]);
+    assert_eq!(
+      check(&g),
+      ["oxnote-i18n -> helper -> oxnote-ui", "oxnote-editor -> oxnote-ui"]
+    );
+    let g = graph(&[("oxnote-ui", "oxnote-canvas", None)]);
+    assert_eq!(check(&g), ["oxnote-ui -> oxnote-canvas"]);
   }
 
   #[test]

@@ -1,5 +1,5 @@
 //! Floating card / menu for the sync icon (click, right click, long press) and touch switch (right click, long press).
-//! Anchored beside its button, uses the shared entries from `oxnote_editor::menus`, and registers its bounds in
+//! Anchored beside its button, uses the shared entries from `oxnote_ui::menus`, and registers its bounds in
 //! `Viewer::overlays` so the Windows child HWND cuts out around it.
 
 use std::cell::Cell;
@@ -9,11 +9,11 @@ use gpui::{
   AnyElement, AvailableSpace, Bounds, DispatchPhase, MouseButton, MouseDownEvent, Pixels, Transformation, canvas, div,
   point, px, rgb, size, svg,
 };
-use oxnote_editor::icons;
-use oxnote_editor::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_menu_actions, touch_menu_entries};
-use oxnote_editor::motion;
 use oxnote_editor::route::TouchMode;
 use oxnote_i18n::{Lang, format};
+use oxnote_ui::icons;
+use oxnote_ui::menus::{SyncAction, SyncMenuCaps, TouchMenuEntry, sync_action, sync_menu_actions, touch_menu_entries};
+use oxnote_ui::motion;
 
 use super::chrome::Palette;
 use super::glyph::{static_svg_bytes, static_sync_glyph, static_touch_glyph};
@@ -219,7 +219,7 @@ impl Viewer {
       self.glyphs.press(kind, Instant::now());
       cx.notify();
     }
-    if super::pointed_by(window) != oxnote_editor::hint::By::Finger {
+    if super::pointed_by(window) != oxnote_ui::hint::By::Finger {
       return;
     }
     self.card.origin = Some(position);
@@ -370,7 +370,7 @@ impl Viewer {
           (p, scale),
           [id, key],
           icon,
-          format::sync_action(lang, action),
+          sync_action(lang, action),
           None,
           false,
           items.clone(),

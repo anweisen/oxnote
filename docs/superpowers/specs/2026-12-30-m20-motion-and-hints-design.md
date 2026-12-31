@@ -20,7 +20,7 @@ The more often something happens, the less it moves.
 | A state changes by itself (sync icon) | 600 ms | below |
 
 "Out" is `cubic-bezier(.23, 1, .32, 1)`. The values exist once and every platform takes them from there, like the look of
-tooltips from `oxnote_editor::hint`.
+tooltips from `oxnote_ui::hint`.
 
 - A change that interrupts another one starts from what is on screen. Nothing jumps, nothing queues.
 - Reduced motion shows the result at once.

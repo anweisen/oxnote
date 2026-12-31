@@ -21,7 +21,6 @@ use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
   Stroke, StrokeId,
 };
-use oxnote_editor::hint::Side;
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::shortcuts::{self, Action, Key, Place as KeyPlace};
 use oxnote_editor::{
@@ -30,6 +29,7 @@ use oxnote_editor::{
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
+use oxnote_ui::hint::Side;
 use press::OnPress;
 
 use crate::clock::EditClock;
@@ -511,9 +511,9 @@ fn mods_of(e: &KeyDownEvent) -> u8 {
 
 /// What the current input event came from: Windows `GetMessageExtraInfo` (or test override), else GPUI's
 /// touch modality when the platform backend reports `PlatformInput::Touch`.
-pub(super) fn pointed_by(window: &Window) -> oxnote_editor::hint::By {
+pub(super) fn pointed_by(window: &Window) -> oxnote_ui::hint::By {
   match crate::pen::pointed_by() {
-    oxnote_editor::hint::By::Mouse if window.last_input_was_touch() => oxnote_editor::hint::By::Finger,
+    oxnote_ui::hint::By::Mouse if window.last_input_was_touch() => oxnote_ui::hint::By::Finger,
     other => other,
   }
 }
@@ -3703,8 +3703,8 @@ impl Viewer {
       summary
     };
     let actions = self.sync_actions();
-    let show_seen = actions.contains(&oxnote_editor::menus::SyncAction::MarkSeen);
-    let show_retry = actions.contains(&oxnote_editor::menus::SyncAction::Retry);
+    let show_seen = actions.contains(&oxnote_ui::menus::SyncAction::MarkSeen);
+    let show_retry = actions.contains(&oxnote_ui::menus::SyncAction::Retry);
     div()
       .id("sync-panel")
       .map(|d| {

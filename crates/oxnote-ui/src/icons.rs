@@ -1,10 +1,10 @@
 //! Shared 24-unit icon path manifest for the sync states and touch switch, from
 //! `docs/superpowers/specs/2026-12-30-m20-motion-and-hints-design.md`.
 
+use oxnote_editor::TouchMode;
 use oxnote_store::SyncState;
 
 use crate::menus::SyncAction;
-use crate::route::TouchMode;
 
 pub const VIEWBOX: f32 = 24.0;
 pub const DISPLAY_PX: f32 = 18.0;

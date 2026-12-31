@@ -21,6 +21,7 @@ oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true
 oxnote-store.workspace = true
 oxnote-editor.workspace = true
+oxnote-ui.workspace = true
 oxnote-import-one.workspace = true
 oxnote-buildinfo.workspace = true
 anyhow.workspace = true

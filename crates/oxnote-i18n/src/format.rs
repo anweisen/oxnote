@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use oxnote_editor::menus::SyncAction;
 use oxnote_editor::shortcuts::{Action, Cap, Combo, Group, Key};
 use oxnote_editor::{Dropped, EditorError, Response, Tool, TouchMode, settings::InkColor};
 use oxnote_import_one::ImportError;
@@ -591,16 +590,6 @@ pub fn sync_copy(
 /// Tooltip and accessible name of the sync button: what it is and its state.
 pub fn sync_tooltip(lang: Lang, state: SyncState) -> String {
   msg::sync_label(lang, sync_state_name(lang, state))
-}
-
-pub fn sync_action(lang: Lang, action: SyncAction) -> &'static str {
-  match action {
-    SyncAction::MarkSeen => msg::sync_mark_seen(lang),
-    SyncAction::Retry => msg::sync_retry_now(lang),
-    SyncAction::KeepInFolder => msg::sync_keep_in_folder(lang),
-    SyncAction::ExportCopy => msg::sync_export_copy(lang),
-    SyncAction::ShowDetails => msg::sync_show_details(lang),
-  }
 }
 
 pub fn sync_saved_confirm(lang: Lang) -> &'static str {

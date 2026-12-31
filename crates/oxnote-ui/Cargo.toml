@@ -1,0 +1,17 @@
+[package]
+name = "oxnote-ui"
+description = "What the interface of oxnote is on every platform: tooltips, motion, icons and menus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+oxnote-editor.workspace = true
+oxnote-i18n.workspace = true
+oxnote-store.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

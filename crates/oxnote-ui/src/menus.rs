@@ -1,10 +1,10 @@
 //! Shared menu entries for controls that open a card or menu (sync icon, touch switch). Which entries exist is
 //! decided once here, not per platform.
 
+use oxnote_editor::TouchMode;
+use oxnote_i18n::{Lang, msg};
 use oxnote_store::SyncState;
 use serde::{Deserialize, Serialize};
-
-use crate::route::TouchMode;
 
 /// Which host actions are available for the open notebook's sync menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +38,16 @@ impl SyncAction {
       Self::ExportCopy => "copy",
       Self::ShowDetails => "info",
     }
+  }
+}
+
+pub fn sync_action(lang: Lang, action: SyncAction) -> &'static str {
+  match action {
+    SyncAction::MarkSeen => msg::sync_mark_seen(lang),
+    SyncAction::Retry => msg::sync_retry_now(lang),
+    SyncAction::KeepInFolder => msg::sync_keep_in_folder(lang),
+    SyncAction::ExportCopy => msg::sync_export_copy(lang),
+    SyncAction::ShowDetails => msg::sync_show_details(lang),
   }
 }
 

@@ -683,7 +683,7 @@ Built:
   first one, also if the second is pressed right when a drag or a text box ends. While a stroke or a drag of the
   selection is under way, or a text box is open that the held T made, the tool from before comes back when that ends.
   Other tool keys during a drag of the selection do nothing.
-- `oxnote-editor/src/hint.rs`: when a tooltip shows (after 500 ms, the next one at once within 300 ms), where, and the
+- `oxnote-ui/src/hint.rs`: when a tooltip shows (after 500 ms, the next one at once within 300 ms), where, and the
   measures of tooltip and key cap. `oxnote-desktop/src/app/hints.rs` and `web/hints.js` draw both, the only ones. They go with a
   press, a key, a scroll, a pinch and lost focus, and cause no frame of the canvas. A pen in the air gets them like a
   mouse; a finger, a pen that touches, and any drag or stroke do not. The last pointer event decides, as GPUI also tells

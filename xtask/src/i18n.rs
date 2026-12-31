@@ -272,7 +272,9 @@ fn scan<'a>(path: &str, src: &'a str) -> Vec<&'a str> {
     );
     literals(src, true, false, broad)
   } else if path.ends_with(".rs")
-    && (path.starts_with("crates/oxnote-desktop/src/") || path.starts_with("crates/oxnote-web/src/"))
+    && ["desktop", "ui", "web"]
+      .iter()
+      .any(|name| path.starts_with(&format!("crates/oxnote-{name}/src/")))
   {
     let broad = matches!(
       path.strip_prefix("crates/oxnote-desktop/src/"),
@@ -454,6 +456,11 @@ mod tests {
     let rs = r##"let c='"'; self.fail("Gone"); let a="Not saved"; el.tooltip("Hover");
       SharedString::new_static("Open"); eprintln!("Ignore me"); assert_eq!(a,"Ignore me"); #[doc="not text"]"##;
     assert_eq!(scan("crates/oxnote-desktop/src/app.rs", rs).len(), 4);
+    assert_eq!(
+      scan("crates/oxnote-ui/src/menus.rs", rs).len(),
+      scan("crates/oxnote-desktop/src/app/card.rs", rs).len()
+    );
+    assert!(!scan("crates/oxnote-ui/src/menus.rs", rs).is_empty());
     assert_eq!(
       scan(
         "crates/oxnote-web/src/lib.rs",

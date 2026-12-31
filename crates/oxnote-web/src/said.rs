@@ -1,11 +1,11 @@
 //! What the viewer says to the user. It crosses to the page in every language at once, as one JSON object by tag, so
 //! that what is on screen changes with the language without asking again. Libraries' own words stay as they are.
 
-use oxnote_editor::menus::{SyncMenuCaps, TouchMenuEntry, sync_menu_actions, touch_menu_entries};
 use oxnote_editor::{EditorError, TouchMode};
 use oxnote_i18n::{LANGUAGES, Lang, format, msg};
 use oxnote_import_one::ImportError;
 use oxnote_store::{AssetProblem, SeenConflicts, StoreError, SyncHost, SyncState, SyncStatus, Unreadable};
+use oxnote_ui::menus::{SyncMenuCaps, TouchMenuEntry, sync_action, sync_menu_actions, touch_menu_entries};
 use std::collections::BTreeMap;
 
 /// Why something was not done.
@@ -203,7 +203,7 @@ pub fn sync_json(
       serde_json::json!({
         "id": action,
         "icon": action.icon_name(),
-        "label": format::sync_action(lang, action),
+        "label": sync_action(lang, action),
       })
     })
     .collect();
@@ -233,7 +233,7 @@ pub fn read_only_sync_json(lang: Lang) -> String {
       serde_json::json!({
         "id": action,
         "icon": action.icon_name(),
-        "label": format::sync_action(lang, action),
+        "label": sync_action(lang, action),
       })
     })
     .collect();

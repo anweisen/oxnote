@@ -9,10 +9,10 @@ use gpui::{
   Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, Window, point, px,
 };
 use oxnote_canvas::Preview;
-#[cfg(gui_test)]
-use oxnote_editor::hint::By;
 use oxnote_editor::route::{Device, Press, Route};
 use oxnote_editor::{Tip, Tool};
+#[cfg(gui_test)]
+use oxnote_ui::hint::By;
 use serde_json::{Value, json};
 
 #[cfg(gui_test)]
