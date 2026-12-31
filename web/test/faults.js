@@ -547,11 +547,11 @@ self.postMessage = (m) => setTimeout(post, 150, m);
     },
     async "frames halved from the start"(name) {
       const toWorker = (page) =>
-        page.waitForFunction(() => window.oxnote.presenter.stats().mode === "worker", null, { timeout: 15000 });
+        page.waitForFunction(() => window.oxnote.presenter.stats().mode === "worker", null, { timeout: 6000 });
       const init = [() => (window.__throttleMainMs = 34)];
       let page = await opened("", init);
-      // a busy machine disturbs the one look at the start: then another start
-      for (let i = 0; i < 3 && !(await toWorker(page).then(() => true, () => false)); i++) {
+      // a busy machine disturbs the one look at the start, often several times in a row: then another start
+      for (let i = 0; i < 10 && !(await toWorker(page).then(() => true, () => false)); i++) {
         await page.close();
         page = await opened("", init);
       }

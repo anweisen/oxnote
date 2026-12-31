@@ -204,6 +204,8 @@ it in a step of its own that came later than that. "The browser's own menu never
 after the click, which can be before it opens.
 "A held tool goes when its release is not seen": the page let the key go by a timer of 300 ms, the test looked after 400.
 Two cases looked for a tooltip 700 ms after the pointer came: too early on a page that is held up for 1.5 seconds.
+"Frames halved from the start": a page looks for that once, and a busy machine disturbs the look (also on a build from
+before); the test waited 15 seconds for each of four looks, now 6 seconds for each of up to eleven.
 Also fixed: the desktop's work budgets counted the upload of the last drawn frame again whenever the window repainted
 ("small tool: upload_kib 21, budget 0" without a redraw, once in 33 runs).
 
