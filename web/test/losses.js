@@ -4,6 +4,7 @@
 const { cpus } = require("node:os");
 const { quiet, PAGE_ONLY, THROTTLE_INIT, GPU_ARGS } = require("./beat.js");
 const { COUNT_WORKERS_INIT } = require("./faults.js");
+const { chosen } = require("./shell.js");
 
 // keeps the devices and contexts, the oldest first, and can have them fail. `none`: there is no other canvas for now
 const LOSS_INIT = () => {
@@ -878,7 +879,7 @@ module.exports = async function lossChecks({ browser, start, check, pickFolder, 
     await draws(page, name);
     return page;
   });
-  const list = Object.entries(cases).filter(([name]) => name.includes(process.env.CASE ?? ""));
+  const list = Object.entries(cases).filter(([name]) => chosen(name));
   const from = Date.now();
   const lane = async () => {
     const own = await browser.browserType().launch({ args: GPU_ARGS });

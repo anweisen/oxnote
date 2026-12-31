@@ -620,9 +620,17 @@ const cases = {
   },
 };
 
-// runs `cases` a few at a time; CASE=text runs those whose name has it
+// whether CASE=text asks for what has this name. smoke.js fails if it asked for nothing in any part that ran
+const chosen = (name) => {
+  const yes = name.includes(process.env.CASE ?? "");
+  chosen.any ||= yes;
+  return yes;
+};
+chosen.any = false;
+
+// runs `cases` a few at a time, of them those that are chosen
 async function runCases(cases, tools) {
-  const runs = Object.entries(cases).filter(([name]) => name.includes(process.env.CASE ?? ""));
+  const runs = Object.entries(cases).filter(([name]) => chosen(name));
   const next = async () => {
     for (let run = runs.shift(); run; run = runs.shift()) {
       const [name, body] = run;
@@ -639,7 +647,7 @@ async function runCases(cases, tools) {
 module.exports = (tools) => runCases({
   "themes, dock positions, access and keyboard": workspaceChecks, ...cases, ...require("./counts.js"),
 }, tools);
-Object.assign(module.exports, { focused, list, painted, runCases, treeTexts, ops });
+Object.assign(module.exports, { chosen, focused, list, painted, runCases, treeTexts, ops });
 
 async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) {
   await page.emulateMedia({ colorScheme: "dark" });

@@ -13,6 +13,7 @@ use super::*;
 
 const PAUSE: Duration = Duration::from_secs(3);
 const KEYS: [&str; 2] = ["enter", "space"];
+const WAYS: [&str; 6] = ["click", "touch", "right", "long", "enter", "space"];
 const PAGES: [&str; 4] = ["One", "Two", "Three", "Lecture"];
 const OTHERS: [Uuid; 2] = [Uuid::from_u128(0xaaaa), Uuid::from_u128(0xbbbb)];
 
@@ -94,6 +95,12 @@ fn listed(contract: &Value, layout: &Value) -> Vec<Control> {
         .find(|v| v["id"] == c["id"]);
       let key = c.get("desktop").or_else(|| own?.get("desktop"))?.as_str()?.to_owned();
       let press = c["press"].get("desktop").unwrap_or(&c["press"]);
+      // what is not pressed in any way would be missed by no check
+      let can = |how: &Value| how.as_str().is_some_and(|how| WAYS.contains(&how));
+      let some = press
+        .as_array()
+        .is_some_and(|ways| !ways.is_empty() && ways.iter().all(can));
+      assert!(some, "no way to press, or an unknown one: {c}");
       let focus = texts(&c["focus"]);
       Some(Control {
         name: format!("{id}@{}", text(&c["in"])),
@@ -762,6 +769,11 @@ fn known(contract: &Value, controls: &[Control]) -> BTreeSet<String> {
     let host = text(&k["host"]);
     assert!(matches!(host.as_str(), "web" | "desktop"), "no such host: {k}");
     assert!(!text(&k["why"]).is_empty(), "no reason: {k}");
+    let some = |list: &str| k[list].as_array().is_some_and(|v| !v.is_empty());
+    assert!(
+      some("ids") && some("press") && k["rule"].is_string(),
+      "known of nothing: {k}"
+    );
     for (id, how) in texts(&k["ids"])
       .iter()
       .flat_map(|id| texts(&k["press"]).into_iter().map(move |how| (id, how)))
@@ -794,6 +806,10 @@ fn every_control_does_what_it_says() {
     .flat_map(|of| of.chunks(GROUP))
     .filter(|group| group.iter().any(|c| part(&c.name)))
     .collect();
+  assert!(
+    !groups.is_empty(),
+    "OXNOTE_CONTROL={only}: no control has this in its name"
+  );
   let next = AtomicUsize::new(0);
   let found = std::thread::scope(|s| {
     let apps = [(); APPS].map(|()| s.spawn(|| press_all(&controls, &groups, &next)));
@@ -810,7 +826,7 @@ fn every_control_does_what_it_says() {
   times.sort_by(|a, b| b.0.total_cmp(&a.0));
   let slowest = times.iter().take(12).map(|(ms, what)| format!("{what} {ms:.0}"));
   println!(
-    "ms until the effect is there, slowest first: {}",
+    "ms until the effect is there, the twelve slowest: {}",
     slowest.collect::<Vec<_>>().join(", ")
   );
   let list = |v: Vec<String>| v.iter().map(|v| format!("\n  {v}")).collect::<String>();

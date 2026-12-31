@@ -4,6 +4,7 @@
 const { cpus } = require("node:os");
 const { GPU_ARGS } = require("./beat.js");
 const { COUNT_WORKERS_INIT } = require("./faults.js");
+const { chosen } = require("./shell.js");
 
 // what may happen to a switch, at any of its steps. Each one gets what `TABLE_INIT` keeps: the contexts and canvases, the
 // oldest first, and the beat workers
@@ -219,7 +220,7 @@ module.exports = async function tableChecks({ browser, start, check, pickFolder,
         if (WITH_WEBGPU.includes(what)) rows.push([to, when, what, "WebGPU"]);
       }
   const failed = [];
-  const table = rows.filter((row) => row.join(", ").includes(process.env.CASE ?? ""));
+  const table = rows.filter((row) => chosen(row.join(", ")));
   let done = 0;
   // a browser each: its canvases share one software GPU
   const lane = async () => {

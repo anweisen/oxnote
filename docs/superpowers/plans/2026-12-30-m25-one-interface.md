@@ -126,7 +126,7 @@ with what the spec lists under "Settled before the code of a step".
 
 - [ ] **Step 1:** Entries for all controls, the items of each menu and the buttons of each dialog included, with the effect that is intended (from the texts, the specs of M18 and M20 and the shared menus, not from what the test happens to see).
 - [ ] **Step 2:** Both tests open a fresh notebook copy per group of controls, press, and check in this order: the effect, where the focus is, that nothing else of the listed state changed. Pickers are answered by the stub that exists; nothing leaves the test folder.
-- [ ] **Step 3:** The time to the first frame that shows the effect is written to the log of the test, slowest first; it fails nothing.
+- [ ] **Step 3:** The time to the first frame that shows the effect is written to the log of the test for the twelve slowest; it fails nothing.
 - [ ] **Step 4:** A difference between the hosts or from the intended effect goes into `known` as in Task 3 and into the report.
 - [ ] **Step 5:** Red once: take the handler of one control away.
 - [ ] **Step 6:** Commit `test: every control does what it says, on both hosts (M25-1)`.

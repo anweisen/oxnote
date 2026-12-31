@@ -4,6 +4,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { quiet, PAGE_ONLY, THROTTLE_INIT, CAPTURE_OFFSCREEN_INIT, turned } = require("./beat.js");
+const { chosen } = require("./shell.js");
 
 // init script that counts the beat workers alive
 const COUNT_WORKERS_INIT = () => {
@@ -563,7 +564,7 @@ self.postMessage = (m) => setTimeout(post, 150, m);
     },
   };
   for (const [name, run] of Object.entries(cases)) {
-    if (!name.includes(process.env.CASE ?? "")) continue;
+    if (!chosen(name)) continue;
     try {
       await (await run(`beat, ${name}`)).close();
     } catch (e) {

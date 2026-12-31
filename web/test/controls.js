@@ -11,11 +11,12 @@ const { runCases } = require("./shell.js");
 
 const selectorOf = (c) => c.web !== undefined ? c.web : layout.controls.find(({ id }) => id === c.id).web;
 const controls = contract.controls
-  .map((c) => ({ ...c, web: selectorOf(c), effect: c.effect.web ?? c.effect, press: c.press.web ?? c.press }))
+  .map((c) => ({ ...c, web: selectorOf(c), effect: c.effect.web ?? c.effect, press: c.press?.web ?? c.press }))
   .filter((c) => c.web && (c.only ?? "web") === "web");
 const nameOf = (c) => `${c.id}@${c.in}`;
 const KEYS = ["enter", "space", "tab", "arrows", "type"];
 const TOUCH = ["touch", "long", "swipe"];
+const WAYS = [...KEYS, ...TOUCH, "click", "right", "double", "drag"];
 
 // in the page: what is open and set, and what a press did to it
 async function install(controls) {
@@ -714,8 +715,19 @@ module.exports = async (tools) => {
   const waysOf = (c, touch) => c.press.filter((how) => TOUCH.includes(how) === touch);
   const hosts = ["web", "desktop"];
   const twice = (all) => all.filter((v, i) => all.indexOf(v) !== i).join(", ");
+  const some = (list) => Array.isArray(list) && list.length > 0;
+  // what is not pressed in any way would be missed by no check below
+  for (const c of controls) {
+    assert(some(c.press) && c.press.every((how) => WAYS.includes(how)),
+      `no way to press, or an unknown one: ${nameOf(c)} ${JSON.stringify(c.press)}`);
+  }
   for (const c of contract.controls) assert(!c.only || hosts.includes(c.only), "no such host: " + nameOf(c));
   assert.equal(twice(controls.flatMap((c) => c.press.map((how) => `${nameOf(c)}/${how}`))), "", "twice in the list");
+  const mistakes = contract.known.flatMap(({ host, ids, press, rule, why }) => {
+    assert(why && hosts.includes(host), "no reason or host: " + ids);
+    assert(some(ids) && some(press) && rule, "known of nothing: " + why);
+    return host === "web" ? ids.flatMap((id) => press.map((how) => [id, how, rule].join("/"))) : [];
+  });
   for (const { id, host, by: [file, text], why } of contract.left_out) {
     assert(why && [...hosts, "both"].includes(host), "no reason or host: " + id);
     assert(host === "desktop" || fs.readFileSync(path.resolve(__dirname, "../..", file), "utf8").includes(text),
@@ -867,13 +879,9 @@ module.exports = async (tools) => {
     await runCases(cases, { ...tools, start: () => tools.start(touch) });
   }
   times.sort(([a], [b]) => b - a);
-  console.log("ms to the first frame with the effect, slowest first: " +
+  console.log("ms to the first frame with the effect, the twelve slowest: " +
     times.slice(0, 12).map(([ms, what]) => `${what} ${Math.round(ms)}`).join(", "));
   const ways = controls.flatMap((c) => c.press.map((how) => `${nameOf(c)}/${how}`));
-  const mistakes = contract.known.flatMap(({ host, ids, press, rule, why }) => {
-    assert(why && hosts.includes(host), "no reason or host: " + ids);
-    return host === "web" ? ids.flatMap((id) => press.map((how) => [id, how, rule].join("/"))) : [];
-  });
   assert.equal(twice(mistakes), "", "known twice");
   const wayOf = (key) => key.split("/").slice(0, 2).join("/");
   const nowhere = mistakes.filter((key) => !ways.includes(wayOf(key))).join(", ");
