@@ -30,6 +30,7 @@ use oxnote_editor::{
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 use oxnote_ui::hint::Side;
+use oxnote_ui::layout::{self, List, Place as Spot, Plan};
 use oxnote_ui::values::size;
 use press::OnPress;
 
@@ -53,6 +54,7 @@ use oxnote_canvas::{
   View,
 };
 
+mod around;
 mod automation;
 mod card;
 mod chrome;
@@ -192,6 +194,8 @@ const PAUSE_LOOK: Duration = Duration::from_millis(25);
 
 /// In lower windows the caps of the keys would take a row of the canvas: the controls there have tooltips.
 const MENU_KEYS_MIN_HEIGHT: f32 = 480.;
+/// In narrower windows the commands are under "More".
+const COMMANDS_IN_BAR: f32 = 1140.;
 /// In the order of the dock.
 const TOOLS: [Option<Tool>; 7] = [
   None,
@@ -257,7 +261,13 @@ struct Around {
   close_error: Option<SharedString>,
   trace_note: Option<SharedString>,
   sync: bool,
-  nav: bool,
+  plan: Plan,
+}
+
+impl Around {
+  fn messages(&self) -> bool {
+    self.trace_note.is_some() || self.close_error.is_some() || self.failure.is_some() || self.notice.is_some()
+  }
 }
 
 type LayoutCommand = Box<dyn FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>)>;
@@ -267,10 +277,16 @@ struct Viewer {
   tree_focus: FocusHandle,
   nav_focus: FocusHandle,
   tree_scroll: gpui::UniformListScrollHandle,
-  hide_nav: bool,
-  narrow: bool,
+  /// The page list as the user left it; its width is in the settings.
+  list: List,
+  /// Where in the edge of the page list the mouse holds it, while it is dragged.
+  list_edge: Option<Pixels>,
   sync_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   nav_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  /// The page list where it was drawn last.
+  list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  /// The messages over the page, for automation.
+  messages_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
   choices: [Rc<RefCell<Option<Bounds<Pixels>>>>; 5],
   more: bool,
   focus: FocusHandle,
@@ -1454,30 +1470,27 @@ impl Viewer {
     }
   }
 
-  /// Whether there is room for the navigation and it is not hidden.
-  fn nav_shown(&self) -> bool {
-    !self.hide_nav && !(self.narrow && (self.settings_open || self.sync_open))
-  }
-
   /// Lays out what came or went around the canvas, but not while the canvas is touched: it would shrink or move under
-  /// the pointer.
+  /// the pointer, or something would lie down on what is drawn.
   fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let now = self.around_page(window);
+    self.list = layout::kept(now);
+    let plan = layout::plan(now);
     let a = &self.around;
-    let nav = self.nav_shown();
     if (
       a.notice.as_ref(),
       a.failure.as_ref(),
       a.close_error.as_ref(),
       a.trace_note.as_ref(),
       a.sync,
-      a.nav,
+      a.plan,
     ) == (
       self.notices.newest(),
       self.failures.newest(),
       self.close_error.as_ref().map(|t| t.at(self.lang)),
       self.trace_note.as_ref().map(|t| t.at(self.lang)),
       self.sync_open,
-      nav,
+      plan,
     ) {
       return;
     }
@@ -1490,7 +1503,7 @@ impl Viewer {
       close_error: self.close_error.as_ref().map(|t| t.get(self.lang)),
       trace_note: self.trace_note.as_ref().map(|t| t.get(self.lang)),
       sync: self.sync_open,
-      nav,
+      plan,
     };
     self.redraw = true;
   }
@@ -1676,6 +1689,7 @@ impl Viewer {
     self.show_paused();
     // this touch does nothing, so it says why at once
     self.around.sync = true;
+    self.around.plan.panel = Spot::Over(layout::PANEL_WIDTH);
     cx.notify();
     true
   }
@@ -2486,6 +2500,10 @@ impl Viewer {
         self.tool_keys.used();
         self.dismiss_tooltip(cx);
         self.focus_canvas = true;
+        if self.press_closes_drawer(cx) {
+          // the rest of this gesture finds no gesture in the editor and does nothing
+          return;
+        }
         if self.settings_open {
           self.dismiss_for_canvas();
           cx.notify();
@@ -2615,6 +2633,7 @@ impl Viewer {
       }
       PenEvent::Contact => {
         self.dismiss_tooltip(cx);
+        self.press_closes_drawer(cx);
         if self.settings_open {
           self.dismiss_for_canvas();
         }
@@ -3140,12 +3159,11 @@ impl Viewer {
   }
 
   fn toggle_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    self.lay_out_by(window, cx, |this, _, cx| {
-      this.hide_nav = this.nav_shown();
+    self.lay_out_by(window, cx, |this, window, cx| {
+      let (list, panel) = layout::toggled(this.around_page(window));
+      this.list = list;
       this.dismiss_settings();
-      if this.narrow {
-        this.sync_open = false;
-      }
+      this.sync_open &= panel;
       this.redraw = true;
       cx.notify();
     });
@@ -3160,6 +3178,8 @@ impl Viewer {
       if this.sync_open {
         this.sync_open = false;
         this.redraw = true;
+      } else if this.around.plan.list.is_over() {
+        this.close_drawer();
       } else {
         this.more = false;
       }
@@ -3216,8 +3236,6 @@ impl Viewer {
   }
 
   fn dismiss_for_canvas(&mut self) {
-    // Reopening the tree under the pen would shift the page during the stroke.
-    self.hide_nav |= self.narrow;
     self.dismiss_settings();
     self.focus_canvas = true;
     self.redraw = true;
@@ -3262,9 +3280,10 @@ impl Viewer {
     if restore_focus {
       let back = target
         .filter(|opener| {
-          // Settings temporarily hides the tree on narrow windows.
+          // Settings can hide the tree for as long as they are open.
           if opener == &self.tree_focus {
-            !self.hide_nav && self.doc.as_ref().is_some_and(|doc| !doc.tree.visible.is_empty())
+            layout::plan(self.around_page(window)).list.shown()
+              && self.doc.as_ref().is_some_and(|doc| !doc.tree.visible.is_empty())
           } else {
             opener.is_rendered(window)
           }
@@ -3303,83 +3322,6 @@ impl Viewer {
     self.settings_file.save(&self.settings);
     self.redraw = true;
     cx.notify();
-  }
-
-  /// What happened, below the canvas. It scrolls rather than take the canvas away in a low window.
-  fn messages(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-    let (a, p) = (&self.around, self.palette());
-    if a.trace_note.is_none() && a.close_error.is_none() && a.failure.is_none() && a.notice.is_none() {
-      return None;
-    }
-    Some(
-      div()
-        .id("messages")
-        .flex_none()
-        .max_h(window.viewport_size().height * 0.2)
-        .overflow_y_scroll()
-        .bg(rgb(p.rail))
-        .flex()
-        .flex_col()
-        .when_some(a.trace_note.clone(), |d, note| {
-          d.child(div().flex_none().px_2().py_1().child(note))
-        })
-        .when_some(a.close_error.clone(), |d, message| {
-          let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
-          let button = p
-            .button("give-up", msg::close_lose(self.lang))
-            .on_press("give-up", give_up);
-          #[cfg(gui_test)]
-          let button = automation::layout::button(button, "give-up", 2., automation::layout::Text::Told); // i18n-ok: control id
-          d.child(
-            div()
-              .flex()
-              .flex_none()
-              .items_start()
-              .gap_2()
-              .px_2()
-              .text_color(rgb(p.warning))
-              .child(div().flex_1().min_w_0().py(px(7.)).child(message))
-              .child(button.relative().child(bounds_probe(self.give_up_button.clone()))),
-          )
-        })
-        .when_some(a.failure.clone(), |d, message| {
-          let shown = message.text.clone();
-          let dismiss = cx.listener(move |this, _, _, cx| {
-            this.failures.remove(&shown);
-            cx.notify();
-          });
-          d.child(p.banner(
-            self.lang,
-            ["failure", "dismiss-failure"],
-            message,
-            self.banners[0].clone(),
-            dismiss,
-          ))
-        })
-        .when_some(a.notice.clone(), |d, message| {
-          let shown = message.text.clone();
-          let dismiss = cx.listener(move |this, _, _, cx| {
-            this.notices.remove(&shown);
-            cx.notify();
-          });
-          d.child(p.banner(
-            self.lang,
-            ["notice", "dismiss-notice"],
-            message,
-            self.banners[1].clone(),
-            dismiss,
-          ))
-        }),
-    )
-  }
-
-  fn panel_width(&self, window: &Window) -> Pixels {
-    let dock = if self.settings_file.appearance.dock == Dock::Top {
-      0.
-    } else {
-      96.
-    };
-    px((f32::from(window.viewport_size().width) - dock - 112.).clamp(220., 320.))
   }
 
   fn update_summary(&mut self, read_only: bool) {
@@ -3568,9 +3510,7 @@ impl Viewer {
       .id("settings-panel")
       .track_focus(&self.settings_focus)
       .relative()
-      .w(self.panel_width(window))
-      .flex_none()
-      .h_full()
+      .size_full()
       .child(bounds_probe(panel_bounds))
       .child(
         div()
@@ -3608,12 +3548,12 @@ impl Viewer {
                       (TouchMode::Pan, "settings-touch-pan"),
                     ]
                     .map(|(mode, id)| {
-                      p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode)
+                      Palette::wraps(p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode))
                         .map(|d| {
                           #[cfg(gui_test)]
                           let d = {
                             let name = format::touch_mode_label(self.lang, mode);
-                            automation::layout::button(d, id, 2., automation::layout::Text::Line(name, 14.))
+                            automation::layout::button(d, id, 2., automation::layout::Text::Wraps(name, 14., 1.))
                           };
                           d
                         })
@@ -3667,7 +3607,7 @@ impl Viewer {
       )
   }
 
-  fn sync_panel(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+  fn sync_panel(&self, cx: &Context<Self>) -> impl IntoElement {
     let p = self.palette();
     let failure = self
       .writes
@@ -3712,9 +3652,7 @@ impl Viewer {
         let d = automation::layout::region(d, "sync-panel"); // i18n-ok: control id
         d
       })
-      .w(self.panel_width(window))
-      .flex_none()
-      .h_full()
+      .size_full()
       .overflow_y_scroll()
       .border_l_1()
       .border_color(rgb(p.line))
@@ -5018,7 +4956,7 @@ impl Viewer {
                     }
                     this.select(Some(id), cx);
                     // the arrows go on from here, unless a text that could not be saved kept its box open
-                    if !this.editing_text() {
+                    if !this.press_closes_drawer(cx) && !this.editing_text() {
                       window.focus(&this.tree_focus, cx);
                     }
                   } else {
@@ -5049,10 +4987,10 @@ fn lies_over(viewer: &Entity<Viewer>, bounds: Bounds<Pixels>, over: Over, window
   }
 }
 
-/// Tells [`lies_over`] the bounds of the element it fills, which only shows something.
-fn overlay_probe(viewer: Entity<Viewer>) -> impl IntoElement {
+/// Tells [`lies_over`] the bounds of the element it fills.
+fn over_probe(viewer: Entity<Viewer>, over: Over) -> impl IntoElement {
   canvas(
-    move |b, window, cx| lies_over(&viewer, b, Over::Lets, window, cx),
+    move |b, window, cx| lies_over(&viewer, b, over, window, cx),
     |_, _, _, _| {},
   )
   .absolute()
@@ -5085,7 +5023,6 @@ impl Render for Viewer {
       window.focus(&self.focus, cx);
     }
     let width = f32::from(window.viewport_size().width);
-    self.narrow = width < 820.;
     self.give_tool_back(cx);
     self.settle(window, cx);
     self.glyphs.set_gpui_reduce_motion(cx.reduce_motion());
@@ -5096,18 +5033,31 @@ impl Render for Viewer {
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
     let p = self.palette();
-    let compact = width < 1140.;
+    let compact = width < COMMANDS_IN_BAR;
     let dock = self.settings_file.appearance.dock;
     let awaits_page = self.awaits_page();
     #[cfg(gui_test)]
     {
       self.said_loading = awaits_page;
     }
-    let nav = self.around.nav;
+    let plan = self.around.plan;
     let paint_entity = entity.clone();
     // a pen stroke draws a frame per sample, in which none of these changes
-    let title_bar = self.title_bar.show(self.title_state(nav, compact, window), window);
-    let tree_pane = nav.then(|| self.tree_pane.show(self.tree_state(width, window), window));
+    let title_bar = self
+      .title_bar
+      .show(self.title_state(plan.list.shown(), compact, window), window);
+    let list = self.page_list(plan.list, window, cx);
+    let [list_beside, list_over] = if plan.list.is_over() {
+      [None, list]
+    } else {
+      [list, None]
+    };
+    let panel = self.panel(plan.panel, window, cx);
+    let [panel_beside, panel_over] = if plan.panel.is_over() {
+      [None, panel]
+    } else {
+      [panel, None]
+    };
     let mut place = |at| (dock == at).then(|| self.dock.show(self.dock_state(width), window));
     let (top, left, right) = (place(Dock::Top), place(Dock::Left), place(Dock::Right));
     div()
@@ -5133,6 +5083,16 @@ impl Render for Viewer {
         this.gestures.clear();
         this.keep_touch_strokes();
         this.settings_closing = false;
+        let list = [&this.list_bounds, &this.nav_button];
+        if !this.card.is_open()
+          && this.around.plan.list.is_over()
+          && !list.iter().any(|b| b.borrow().is_some_and(|b| b.contains(&e.position)))
+        {
+          this.press_closes_drawer(cx);
+          if this.canvas_bounds.contains(&e.position) {
+            return cx.stop_propagation();
+          }
+        }
         // the last two close it themselves
         let own = [&this.settings_panel, &this.settings_button, &this.nav_button];
         if this.settings_open && !own.iter().any(|b| b.borrow().is_some_and(|b| b.contains(&e.position))) {
@@ -5247,7 +5207,9 @@ impl Render for Viewer {
           KeyPlace::Panel
         };
         match (k.key.as_str(), ctrl) {
-          ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
+          ("escape", false)
+            if this.sync_open || this.more || this.around.plan.list.is_over() || !this.layout_commands.is_empty() =>
+          {
             return this.close_panel(window, cx);
           }
           ("escape", false) => return this.ignore_pending_text_touch(),
@@ -5303,115 +5265,122 @@ impl Render for Viewer {
       .when(compact && self.more, |d| {
         d.child(self.commands(window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT), cx))
       })
-      .children(top)
       .child(
         div()
+          .relative()
           .flex()
+          .flex_col()
           .flex_1()
           .min_h_0()
-          .children(tree_pane)
-          .children(left)
+          .children(top)
           .child(
             div()
-              .id("canvas")
-              .min_w_0()
-              .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.insert_files(paths.paths().to_vec(), this.place(), cx)
-              }))
+              .flex()
               .flex_1()
-              .h_full()
-              .relative()
-              .on_hover(cx.listener(|this, over: &bool, window, cx| {
-                if !over {
-                  this.hover(None, window, cx);
-                }
-              }))
-              .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
-                let at = this.to_canvas(e.position, window);
-                this.wheel(e.delta, Some(e.touch_phase), at, e.modifiers, window, cx);
-              }))
-              .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
-                this.gestures.event(Pad::Pinch, e.phase, true, Instant::now());
-                this.dismiss_tooltip(cx);
-                this.drain_pen(cx);
-                if this.inking {
-                  return;
-                }
-                this.mark_input("pinch");
-                let at = this.to_canvas(e.position, window);
-                this
-                  .nav
-                  .zoom_by(&mut this.view, 1.0 + e.delta, oxnote_core::Point::new(at.0, at.1));
-                this.redraw = true;
-                cx.notify();
-              }))
-              .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| this.mouse_down(e, window, cx)))
-              .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.mouse_move(e, window, cx)))
-              .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)))
-              .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
-              )
-              .on_mouse_up_out(
-                MouseButton::Middle,
-                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
-              )
-              .on_mouse_up_out(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
-              )
-              .child(
-                canvas(
-                  |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                  move |bounds, hitbox, window, cx| {
-                    paint_entity.update(cx, |this, cx| {
-                      this.paint_canvas(bounds, window, cx);
-                      // GPUI cannot hide the cursor: a crosshair on the tip instead
-                      if !this.host.sees_pointer() && this.host.hover().preview().is_some() {
-                        window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
-                      }
-                    });
-                  },
-                )
-                .size_full(),
-              )
-              .when(awaits_page, |d| {
-                d.child(
-                  div()
-                    .absolute()
-                    .top(px(12.0))
-                    .left(px(12.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(p.rail))
-                    .child(overlay_probe(entity.clone()))
-                    .child(msg::loading(self.lang)),
-                )
-              })
+              .min_h_0()
+              .children(list_beside)
+              .children(left)
               .child(
                 div()
-                  .absolute()
-                  .bottom(px(12.0))
-                  .right(px(12.0))
-                  .px_2()
-                  .py_1()
-                  .rounded_md()
-                  .bg(rgb(p.rail))
-                  .child(overlay_probe(entity))
-                  .child(msg::zoom_level(self.lang, (self.view.zoom * 100.0).round() as u64)),
-              ),
+                  .id("canvas")
+                  .min_w_0()
+                  .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.insert_files(paths.paths().to_vec(), this.place(), cx)
+                  }))
+                  .flex_1()
+                  .h_full()
+                  .relative()
+                  .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                    if !over {
+                      this.hover(None, window, cx);
+                    }
+                  }))
+                  .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
+                    let at = this.to_canvas(e.position, window);
+                    this.wheel(e.delta, Some(e.touch_phase), at, e.modifiers, window, cx);
+                  }))
+                  .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                    this.gestures.event(Pad::Pinch, e.phase, true, Instant::now());
+                    this.dismiss_tooltip(cx);
+                    this.drain_pen(cx);
+                    if this.inking {
+                      return;
+                    }
+                    this.mark_input("pinch");
+                    let at = this.to_canvas(e.position, window);
+                    this
+                      .nav
+                      .zoom_by(&mut this.view, 1.0 + e.delta, oxnote_core::Point::new(at.0, at.1));
+                    this.redraw = true;
+                    cx.notify();
+                  }))
+                  .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| this.mouse_down(e, window, cx)))
+                  .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.mouse_move(e, window, cx)))
+                  .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)))
+                  .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
+                  )
+                  .on_mouse_up_out(
+                    MouseButton::Middle,
+                    cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
+                  )
+                  .on_mouse_up_out(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
+                  )
+                  .child(
+                    canvas(
+                      |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                      move |bounds, hitbox, window, cx| {
+                        paint_entity.update(cx, |this, cx| {
+                          this.paint_canvas(bounds, window, cx);
+                          // GPUI cannot hide the cursor: a crosshair on the tip instead
+                          if !this.host.sees_pointer() && this.host.hover().preview().is_some() {
+                            window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
+                          }
+                        });
+                      },
+                    )
+                    .size_full(),
+                  )
+                  .when(awaits_page, |d| {
+                    d.child(
+                      div()
+                        .absolute()
+                        .top(px(12.0))
+                        .left(px(12.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(p.rail))
+                        .child(over_probe(entity.clone(), Over::Lets))
+                        .child(msg::loading(self.lang)),
+                    )
+                  })
+                  .child(
+                    div()
+                      .absolute()
+                      .bottom(px(12.0))
+                      .right(px(12.0))
+                      .px_2()
+                      .py_1()
+                      .rounded_md()
+                      .bg(rgb(p.rail))
+                      .child(over_probe(entity, Over::Lets))
+                      .child(msg::zoom_level(self.lang, (self.view.zoom * 100.0).round() as u64)),
+                  )
+                  .children(self.messages(cx)),
+              )
+              .children(right)
+              .children(panel_beside),
           )
-          .children(right)
-          .when(self.around.sync && self.doc.is_some(), |d| {
-            d.child(self.sync_panel(window, cx))
-          })
-          .when(self.settings_open, |d| d.child(self.settings_panel(window, cx))),
+          .children(list_over)
+          .children(panel_over),
       )
-      // below the canvas, so that its origin stays
-      .children(self.messages(window, cx))
       .children(chrome::resize_edges(window))
       .map(|d| {
+        let d = d.children(self.list_edge.map(|edge| Self::dragging(edge, cx)));
         let d = d.child(self.card_layer(window, cx));
         let d = d.child(self.tooltip_layer(window, cx));
         #[cfg(gui_test)]
@@ -5476,8 +5445,10 @@ pub fn run(mut opts: Options) {
               tree_focus: cx.focus_handle().tab_stop(true).tab_index(20),
               nav_focus: cx.focus_handle().tab_stop(true).tab_index(10),
               tree_scroll: Default::default(),
-              hide_nav: false,
-              narrow: false,
+              list: List::default(),
+              list_edge: None,
+              list_bounds: Rc::default(),
+              messages_bounds: Rc::default(),
               sync_button: Rc::default(),
               nav_button: Rc::default(),
               choices: Default::default(),
@@ -5542,10 +5513,7 @@ pub fn run(mut opts: Options) {
               mouse: None,
               notices: Messages::new(lang),
               failures: Messages::new(lang),
-              around: Around {
-                nav: true,
-                ..Default::default()
-              },
+              around: Around::default(),
               settle_scheduled: false,
               layout_commands: Vec::new(),
               gestures: Gestures::default(),

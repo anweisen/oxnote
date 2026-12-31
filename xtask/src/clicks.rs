@@ -46,7 +46,7 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
     "app.rs",
     "capture_any_mouse_down",
     1,
-    "the window: a press beside the settings closes them",
+    "the window: a press beside the settings or the list over the page closes them",
   ),
   (
     "app.rs",
@@ -59,6 +59,18 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
     "on_mouse_up_out",
     5,
     "the finger button: the end of a long press; the window and the page: a drag ends outside too",
+  ),
+  (
+    "app/around.rs",
+    "on_mouse_down",
+    1,
+    "the edge of the page list: it is dragged",
+  ),
+  (
+    "app/around.rs",
+    "on_mouse_event",
+    2,
+    "the edge of the page list follows the mouse until it is let go",
   ),
   ("app/card.rs", "on_mouse_event", 1, "a press beside a menu closes it"),
   (

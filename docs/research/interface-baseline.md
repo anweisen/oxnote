@@ -112,7 +112,7 @@ in each run.
 
 - **Steps of the resizing:** 1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600 and back, twice. A step
   over a change of the layout has a row of its own in each direction, the others are put together. Today it changes at
-  1120, 960 and 672 on the web, at 1140, 1050, 820 and 610 on the desktop.
+  1120, 960 and 672 on the web, at 1140, 1050, 960, 672 and 610 on the desktop (820 instead of 960 and 672 before M25-3).
 - **Cold** is a start with nothing kept from before (web: a new browser; desktop: empty folders for settings and caches,
   though the system may still have the program in memory). **Warm** is the start after it, with the notebook as it was
   then.

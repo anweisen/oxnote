@@ -3935,15 +3935,23 @@ fn keyboard_disclosure_leaves_the_current_page_open() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
-fn narrow_settings_leave_room_for_the_zoom_badge_beside_a_side_dock() {
+fn narrow_settings_lie_over_the_page_and_a_side_dock() {
   let (_dir, _, _, app, mut c) = open_fixture("side-settings");
   click_settings_button(&mut c);
   click_settings_item(&mut c, "right");
   c.ok(json!({"cmd":"resize","width":440.0,"height":500.0}));
   c.ok(json!({"cmd":"wait_idle"}));
   let narrow = state(&mut c);
-  assert!(narrow["canvas"][2].as_f64().unwrap() >= 100.0, "{}", narrow["canvas"]);
-  assert!(narrow["settings_panel"][2].as_f64().unwrap() >= 220.0);
+  assert_eq!(
+    side(&narrow["canvas"], 2),
+    440.0 - 96.0,
+    "nothing takes the page its width"
+  );
+  assert_eq!(
+    narrow["settings_panel"],
+    json!([0.0, 36.0, 440.0, 500.0 - 36.0]),
+    "all but the title bar"
+  );
   stop(app, c);
 }
 
@@ -3954,7 +3962,7 @@ fn shell_controls_preserve_the_page_and_reserve_the_dock() {
   let initial = state(&mut c);
   let canvas = &initial["canvas"];
   eprintln!("Initial canvas {canvas}");
-  assert_eq!(initial["appearance"], json!({"dock":"top","light":false}));
+  assert_eq!(initial["appearance"], json!({"dock":"top","light":false,"list":null}));
   let (x, y) = centre(&initial["nav_button"]);
   c.ok(json!({"cmd":"click","x":x,"y":y}));
   c.ok(json!({"cmd":"wait_idle"}));
@@ -5308,15 +5316,16 @@ fn side(rect: &Value, i: usize) -> f32 {
 }
 
 /// Without `wait_idle`, which asks for frames of its own.
-fn until_canvas_height(c: &mut Client, fits: impl Fn(f32) -> bool) {
+/// Until a message lies over the page, or none does any more.
+fn until_messages(c: &mut Client, shown: bool) {
   let start = Instant::now();
-  while !fits(side(&state(c)["canvas"], 3)) {
-    assert!(start.elapsed() < Duration::from_secs(2), "the notice never came");
+  while state(c)["messages"].is_null() == shown {
+    assert!(start.elapsed() < Duration::from_secs(2), "never shown: {shown}");
     std::thread::sleep(Duration::from_millis(20));
   }
 }
 
-/// Feedback arrives while a stroke is drawn along the bottom edge of the canvas, where a shorter canvas would end.
+/// Feedback arrives while a stroke is drawn along the bottom edge of the canvas, where it will lie.
 fn stroke_along_the_bottom(name: &str, kind: &str, feedback: &[Value]) {
   let dir = TempDir::new(name);
   let notebook = fixture_notebook(&dir);
@@ -5347,7 +5356,7 @@ fn stroke_along_the_bottom(name: &str, kind: &str, feedback: &[Value]) {
   for message in feedback {
     c.ok(message.clone());
     c.ok(json!({"cmd": "wait_idle"}));
-    assert_eq!(state(&mut c)["canvas"], canvas, "{message}");
+    assert_eq!(state(&mut c)["messages"], Value::Null, "{message}");
     for _ in 0..4 {
       x += 10.0;
       send(&mut c, "move", x);
@@ -5360,9 +5369,9 @@ fn stroke_along_the_bottom(name: &str, kind: &str, feedback: &[Value]) {
     "the page was drawn again"
   );
   send(&mut c, "up", x);
-  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  until_messages(&mut c, true);
   let shown = state(&mut c);
-  assert_eq!(side(&shown["canvas"], 1), side(&canvas, 1), "the origin moved");
+  assert_eq!(shown["canvas"], canvas, "the page moved");
   quit(app, c, &notebook);
   let drawn = new_strokes(&notebook, &before);
   assert_eq!(drawn.len(), 1);
@@ -5409,18 +5418,17 @@ fn a_save_error_leaves_the_origin_and_goes_after_the_stroke() {
   let canvas = state(&mut c)["canvas"].clone();
   c.ok(json!({"cmd": "notice", "close": true, "message": "Text not saved. Notebook kept open."}));
   c.ok(json!({"cmd": "wait_idle"}));
-  let short = state(&mut c)["canvas"].clone();
-  assert_eq!(side(&short, 1), side(&canvas, 1), "the origin moved");
-  assert!(side(&short, 3) < side(&canvas, 3));
-  let at = |x: f32| (side(&short, 0) + x, side(&short, 1) + 100.0);
+  until_messages(&mut c, true);
+  let at = |x: f32| (side(&canvas, 0) + x, side(&canvas, 1) + 100.0);
   c.ok(mouse("down", at(200.0)));
   c.ok(mouse("move", at(230.0)));
   c.ok(json!({"cmd": "wait_idle"}));
   let drawing = state(&mut c);
   assert_eq!(drawing["close_error"], Value::Null, "a write worked again");
-  assert_eq!(drawing["canvas"], short);
+  assert!(!drawing["messages"].is_null(), "it went away during the stroke");
+  assert_eq!(drawing["canvas"], canvas);
   c.ok(mouse("up", at(230.0)));
-  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  until_messages(&mut c, false);
   stop(app, c);
 }
 
@@ -5436,22 +5444,22 @@ fn a_notice_waits_for_a_pan_and_keeps_every_error() {
   c.ok(json!({"cmd": "wait_idle"}));
   c.ok(json!({"cmd": "notice", "message": "second error"}));
   c.ok(json!({"cmd": "wait_idle"}));
-  assert_eq!(state(&mut c)["canvas"], canvas);
+  assert_eq!(state(&mut c)["messages"], Value::Null);
   c.ok(mouse("up", at(20.0)));
-  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  until_messages(&mut c, true);
   let s = state(&mut c);
   assert_eq!(
     [&s["notice"], &s["notices"]],
     [&json!("second error"), &json!(["first error", "second error"])]
   );
   // one that goes away waits as well
-  let short = state(&mut c)["canvas"].clone();
-  c.ok(mouse("down", at(100.0)));
+  c.ok(mouse("down", at(150.0)));
   c.ok(json!({"cmd": "notice", "message": null}));
   c.ok(json!({"cmd": "wait_idle"}));
-  assert_eq!(state(&mut c)["canvas"], short);
-  c.ok(mouse("up", at(100.0)));
-  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  assert!(!state(&mut c)["messages"].is_null());
+  assert_eq!(state(&mut c)["canvas"], canvas);
+  c.ok(mouse("up", at(150.0)));
+  until_messages(&mut c, false);
   stop(app, c);
 }
 
@@ -5611,7 +5619,8 @@ fn shortcuts_survive_the_focused_tree_being_hidden() {
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn the_navigation_button_shows_the_tree_when_settings_hid_it() {
   let (_dir, _, _, app, mut c) = open_fixture("nav-settings");
-  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  drag_list_to(&mut c, 480.0);
+  c.ok(json!({"cmd": "resize", "width": 1000.0, "height": 700.0}));
   c.ok(json!({"cmd": "wait_idle"}));
   let shown = side(&state(&mut c)["canvas"], 0);
   assert!(shown > 100.0);
@@ -5628,6 +5637,155 @@ fn the_navigation_button_shows_the_tree_when_settings_hid_it() {
     0.0,
     "the button still hides the tree"
   );
+  stop(app, c);
+}
+
+/// Drags the edge of the page list to this place.
+fn drag_list_to(c: &mut Client, x: f32) {
+  let from = (side(&state(c)["canvas"], 0) - 3.0, 300.0);
+  c.ok(mouse("down", from));
+  c.ok(json!({"cmd": "wait_idle"}));
+  for x in [(from.0 + x) / 2.0, x] {
+    c.ok(mouse("move", (x - 3.0, 300.0)));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  c.ok(mouse("up", (x - 3.0, 300.0)));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_width_of_the_list_is_dragged_and_kept() {
+  let (dir, notebook, _, app, mut c) = open_fixture("list-width");
+  let list = |c: &mut Client| side(&state(c)["canvas"], 0);
+  assert_eq!(list(&mut c), 248.0);
+  for (to, is) in [(400.0, 400.0), (900.0, 560.0), (20.0, 180.0), (320.0, 320.0)] {
+    drag_list_to(&mut c, to);
+    assert_eq!(list(&mut c), is, "to {to}");
+  }
+  // over the page, where the canvas has the pointer
+  c.ok(mouse("move", (700.0, 300.0)));
+  assert_eq!(list(&mut c), 320.0, "let go");
+  quit(app, c, &notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  assert_eq!(list(&mut c), 320.0, "after a restart");
+  // a panel beside the page leaves it its width, and the list stays open however far it is dragged
+  c.ok(json!({"cmd": "resize", "width": 1000.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let sync = state(&mut c)["sync_button"].clone();
+  shell_click(&mut c, &sync);
+  let details = state(&mut c)["card_items"]["show_details"].clone();
+  shell_click(&mut c, &details);
+  drag_list_to(&mut c, 500.0);
+  let s = state(&mut c);
+  assert_eq!(s["places"], json!(["Beside(376.0)", "Beside(304.0)"]));
+  assert_eq!(side(&s["canvas"], 2), 320.0);
+  for phase in ["down", "up"] {
+    c.ok(json!({"cmd": "mouse", "phase": phase, "x": 373.0, "y": 300.0, "again": true}));
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(list(&mut c), 248.0, "a double click");
+  stop(app, c);
+}
+
+/// What lies over the page is told to the host, which on Windows cuts it out of the canvas, and leaves the page alone.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn nothing_squeezes_the_page_in_a_narrow_window() {
+  let (_dir, _, _, app, mut c) = open_fixture("narrow");
+  c.ok(json!({"cmd": "layout_again"}));
+  for (width, list, panel) in [
+    (440.0, json!([0.0, 36.0, 304.0]), json!([0.0, 36.0, 440.0])),
+    (800.0, Value::Null, json!([496.0, 36.0, 304.0])),
+  ] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 700.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let before = state(&mut c);
+    let told = |c: &mut Client, wanted: &Value| {
+      let s = state(c);
+      assert_eq!(s["canvas"], before["canvas"], "the page moved");
+      let overlays = s["overlays"].as_array().unwrap();
+      let is = |o: &Value| o.as_array().unwrap()[..3] == wanted.as_array().unwrap()[..3];
+      assert!(overlays.iter().any(is), "{wanted} is not told: {overlays:?}");
+    };
+    if !list.is_null() {
+      assert_eq!(side(&before["canvas"], 0), 0.0, "closed at the start");
+      shell_click(&mut c, &before["nav_button"]);
+      told(&mut c, &list);
+      shell_click(&mut c, &before["nav_button"]);
+      assert_eq!(state(&mut c)["list"], false);
+    }
+    click_settings_button(&mut c);
+    told(&mut c, &panel);
+    shell_key(&mut c, "escape");
+    shell_click(&mut c, &before["sync_button"]);
+    let details = state(&mut c)["card_items"]["show_details"].clone();
+    shell_click(&mut c, &details);
+    told(&mut c, &panel);
+    shell_key(&mut c, "escape");
+    c.ok(json!({"cmd": "notice", "message": "something happened"}));
+    until_messages(&mut c, true);
+    let messages = state(&mut c)["messages"].clone();
+    told(&mut c, &messages);
+    c.ok(json!({"cmd": "notice", "message": null}));
+    until_messages(&mut c, false);
+    assert_eq!(state(&mut c)["overlays"].as_array().unwrap().len(), 1, "the zoom alone");
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_press_beside_the_drawer_closes_it_and_draws_nothing() {
+  let (_dir, _, _, app, mut c) = open_fixture("drawer");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "resize", "width": 500.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let start = state(&mut c);
+  let nav = start["nav_button"].clone();
+  let open = |c: &mut Client| {
+    shell_click(c, &nav);
+    assert_eq!(state(c)["list"], true);
+  };
+  let closed = |c: &mut Client, how: &str| {
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(c);
+    assert_eq!(s["list"], false, "{how}");
+    assert_eq!(s["strokes"], start["strokes"], "{how} drew");
+    assert_eq!(s["focus"], "viewer", "{how}");
+  };
+  open(&mut c);
+  c.ok(mouse("down", (420.0, 300.0)));
+  closed(&mut c, "a press of the mouse");
+  c.ok(mouse("move", (440.0, 340.0)));
+  c.ok(mouse("up", (440.0, 340.0)));
+  closed(&mut c, "the mouse");
+  open(&mut c);
+  c.ok(pen("down", &[(400.0, 200.0)]));
+  closed(&mut c, "a press of the pen");
+  c.ok(pen("move", &[(420.0, 240.0)]));
+  c.ok(pen("up", &[]));
+  closed(&mut c, "the pen");
+  open(&mut c);
+  shell_key(&mut c, "escape");
+  closed(&mut c, "Escape");
+  open(&mut c);
+  // below the section
+  let (x, y) = centre(&state(&mut c)["controls"]["expand:0"]);
+  let page = (x + 60.0, y + 32.0);
+  slow_click(&mut c, page);
+  closed(&mut c, "a page");
+  // the next press draws
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_ne!(state(&mut c)["strokes"], start["strokes"]);
+  // beside the page it is as it was, and the drawer does not come back
+  open(&mut c);
+  for (width, list) in [(900.0, true), (500.0, false)] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 700.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert_eq!(state(&mut c)["list"], list, "{width}");
+  }
   stop(app, c);
 }
 
@@ -5947,12 +6105,12 @@ fn passing_feedback_leaves_a_failure_until_it_is_dismissed() {
   };
   let refresh = json!({"cmd": "refreshed", "error": "share gone"});
   assert_eq!(send(&mut c, refresh.clone()), [json!("share gone"), Value::Null]);
-  let one = side(&state(&mut c)["canvas"], 3);
+  let one = side(&state(&mut c)["messages"], 3);
   assert_eq!(
     send(&mut c, json!({"cmd": "notice", "message": "PDF replaced"})),
     [json!("share gone"), json!("PDF replaced")]
   );
-  assert!(side(&state(&mut c)["canvas"], 3) < one, "both are on screen");
+  assert!(side(&state(&mut c)["messages"], 3) > one, "both are on screen");
   assert_eq!(send(&mut c, refresh.clone())[0], "share gone", "the next look");
   dismiss_last(&mut c);
   assert_eq!(send(&mut c, refresh.clone()), [json!("share gone"), Value::Null]);
@@ -6023,9 +6181,9 @@ fn losing_the_window_ends_what_the_mouse_began() {
   zigzag(&mut c, 100.0);
   c.ok(json!({"cmd": "notice", "message": "something happened"}));
   c.ok(json!({"cmd": "wait_idle"}));
-  assert_eq!(state(&mut c)["canvas"], canvas);
+  assert_eq!(state(&mut c)["messages"], Value::Null);
   activation(&mut c, false);
-  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  until_messages(&mut c, true);
   c.ok(json!({"cmd": "wait_idle"}));
   assert!(drawn(1, "the stroke")[0].points.len() > 4);
   other.shown_after(&mut c);
@@ -6033,7 +6191,7 @@ fn losing_the_window_ends_what_the_mouse_began() {
   activation(&mut c, true);
   c.ok(mouse("up", at(450.0, 100.0)));
   c.ok(json!({"cmd": "notice", "message": null}));
-  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  until_messages(&mut c, false);
 
   // Space and the drag it began
   shell_key(&mut c, "space");
@@ -6041,9 +6199,9 @@ fn losing_the_window_ends_what_the_mouse_began() {
   c.ok(mouse("move", at(280.0, 180.0)));
   activation(&mut c, false);
   c.ok(json!({"cmd": "notice", "message": "something happened"}));
-  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  until_messages(&mut c, true);
   c.ok(json!({"cmd": "notice", "message": null}));
-  until_canvas_height(&mut c, |h| h == side(&canvas, 3));
+  until_messages(&mut c, false);
   activation(&mut c, true);
   let still = origin(&state(&mut c));
   zigzag(&mut c, 200.0);
@@ -6128,19 +6286,20 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
       c.ok(pen("move", &[(200.0 + 10.0 * i as f32, 200.0 + 20.0 * (i % 2) as f32)]));
       c.ok(json!({"cmd": "wait_idle"}));
       let during = state(&mut c);
-      for k in ["canvas", "origin", "settings_open", "more"] {
+      for k in ["canvas", "origin", "places", "settings_open", "more"] {
         assert_eq!(during[k], before[k], "{k} during the stroke: {name}");
       }
     }
     c.ok(pen("up", &[]));
     let start = Instant::now();
-    while state(&mut c)["canvas"] == before["canvas"] {
+    let around = |s: &Value| [&s["canvas"], &s["places"]].map(Value::clone);
+    while around(&state(&mut c)) == around(&before) {
       assert!(start.elapsed() < Duration::from_secs(2), "{name} never came");
       std::thread::sleep(Duration::from_millis(20));
     }
     c.ok(json!({"cmd": "wait_idle"}));
     undo(&mut c, &before);
-    assert_eq!(state(&mut c)["canvas"], before["canvas"], "{name} and back");
+    assert_eq!(around(&state(&mut c)), around(&before), "{name} and back");
   }
   // twice is there and back, Escape twice is one
   let before = state(&mut c);
@@ -6168,19 +6327,9 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
   c.ok(pen("up", &[]));
   std::thread::sleep(Duration::from_millis(200));
   assert_eq!(state(&mut c)["canvas"], before["canvas"], "sync and Escape");
-  // a window that becomes too narrow for the navigation beside a panel
-  c.ok(json!({"cmd": "resize", "width": 1000.0, "height": 700.0}));
-  c.ok(json!({"cmd": "wait_idle"}));
-  shell_click(&mut c, &before["nav_button"]);
-  let bounds = state(&mut c)["sync_button"].clone();
-  shell_click(&mut c, &bounds);
-  let details = state(&mut c)["card_items"]["show_details"].clone();
-  shell_click(&mut c, &details);
-  shell_click(&mut c, &before["nav_button"]);
-  let x = side(&state(&mut c)["canvas"], 0);
-  assert!(x > 100.0);
+  // a window that becomes too narrow for the navigation
   c.ok(pen("down", &[(180.0, 200.0)]));
-  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  c.ok(json!({"cmd": "resize", "width": 600.0, "height": 700.0}));
   std::thread::sleep(Duration::from_millis(200));
   c.ok(pen("move", &[(190.0, 220.0)]));
   c.ok(json!({"cmd": "wait_idle"}));
@@ -6212,7 +6361,7 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
   };
   let gone = |c: &mut Client| {
     notice(c, None);
-    until_canvas_height(c, |h| h == side(&canvas, 3));
+    until_messages(c, false);
   };
   for (name, end) in [
     ("scroll", "up"),
@@ -6229,13 +6378,13 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
     notice(&mut c, Some("something happened"));
     for d in [-5.0, 5.0, -5.0] {
       std::thread::sleep(Duration::from_millis(200));
-      assert_eq!(state(&mut c)["canvas"], canvas, "during {name}");
+      assert_eq!(state(&mut c)["messages"], Value::Null, "during {name}");
       pad(&mut c, name, "move", d);
     }
     if end == "deactivated" {
       let start = Instant::now();
       activation(&mut c, false);
-      until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+      until_messages(&mut c, true);
       assert!(
         start.elapsed() < Duration::from_secs(1),
         "only given up as lost: {name}"
@@ -6244,7 +6393,7 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
       pad(&mut c, name, "up", 0.0);
     } else {
       pad(&mut c, name, end, 0.0);
-      until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+      until_messages(&mut c, true);
     }
     gone(&mut c);
   }
@@ -6263,18 +6412,18 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
     }
     c.answers(27);
     // the last event is as old as the answers
-    state(c)["canvas"] == canvas
+    state(c)["messages"].is_null()
   };
   let held = (0..5).any(|_| {
     let held = pan(&mut c);
-    until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+    until_messages(&mut c, true);
     gone(&mut c);
     held
   });
   assert!(held, "during a pan on X11");
   let start = Instant::now();
   notice(&mut c, Some("something happened"));
-  while state(&mut c)["canvas"] == canvas {
+  while state(&mut c)["messages"].is_null() {
     c.ok(line(3.0));
     assert!(start.elapsed() < Duration::from_secs(2), "a wheel holds it back");
     std::thread::sleep(Duration::from_millis(20));
@@ -6294,8 +6443,8 @@ fn a_notice_waits_for_fingers_on_a_trackpad() {
     pad(&mut c, name, "down", 0.0);
     notice(&mut c, Some("something happened"));
     std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(state(&mut c)["canvas"], canvas, "resting fingers: {name}");
-    until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+    assert_eq!(state(&mut c)["messages"], Value::Null, "resting fingers: {name}");
+    until_messages(&mut c, true);
     pad(&mut c, name, "up", 0.0);
     gone(&mut c);
   }
@@ -6432,9 +6581,12 @@ fn a_text_that_cannot_be_saved_keeps_the_keys_when_a_page_is_clicked() {
 }
 
 /// The middle of the button that dismisses the lowest message.
-fn dismiss_button(c: &mut Client, window: (f32, f32)) -> (f32, f32) {
-  let canvas = state(c)["canvas"].clone();
-  (window.0 - 40.0, (side(&canvas, 1) + side(&canvas, 3) + window.1) / 2.0)
+fn dismiss_button(c: &mut Client) -> (f32, f32) {
+  let box_ = state(c)["messages"].clone();
+  (
+    side(&box_, 0) + side(&box_, 2) - 30.0,
+    side(&box_, 1) + side(&box_, 3) / 2.0,
+  )
 }
 
 /// The pen writes while the mouse dismisses: only what was on screen goes, the newer one still comes.
@@ -6462,9 +6614,9 @@ fn dismissing_during_a_stroke_keeps_what_was_not_on_screen() {
     ),
   ] {
     c.ok(first);
-    until_canvas_height(&mut c, |h| h < side(&full, 3) - 8.0);
-    let button = dismiss_button(&mut c, window);
-    let shown = state(&mut c)["canvas"].clone();
+    until_messages(&mut c, true);
+    let button = dismiss_button(&mut c);
+    let shown = state(&mut c)["messages"].clone();
     c.ok(pen("down", &[(180.0, 200.0)]));
     c.ok(pen("move", &[(190.0, 220.0)]));
     c.ok(second);
@@ -6472,7 +6624,8 @@ fn dismissing_during_a_stroke_keeps_what_was_not_on_screen() {
     slow_click(&mut c, button);
     c.ok(pen("move", &[(200.0, 200.0)]));
     let s = state(&mut c);
-    assert_eq!(s["canvas"], shown, "the canvas moved under the pen");
+    assert_eq!(s["messages"], shown, "it went away under the pen");
+    assert_eq!(s["canvas"], full, "the canvas moved under the pen");
     let left: Vec<&str> = s[list]
       .as_array()
       .unwrap()
@@ -6482,9 +6635,9 @@ fn dismissing_during_a_stroke_keeps_what_was_not_on_screen() {
     assert!(left.len() == 1 && left[0].ends_with('B'), "{list}: {left:?}");
     c.ok(pen("up", &[]));
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(state(&mut c)["canvas"], shown, "B is on screen");
+    assert_eq!(state(&mut c)["messages"], shown, "B is on screen");
     slow_click(&mut c, button);
-    until_canvas_height(&mut c, |h| h == side(&full, 3));
+    until_messages(&mut c, false);
     assert_eq!(state(&mut c)[list], json!([]));
   }
   stop(app, c);
@@ -6504,7 +6657,7 @@ fn failures_follow_one_another_and_leave_the_status_alone() {
     c.ok(json!({"cmd": "refreshed", "error": error}));
     c.ok(json!({"cmd": "wait_idle"}));
   }
-  let one = state(&mut c)["canvas"].clone();
+  let one = state(&mut c)["messages"].clone();
   for left in [
     vec!["disk full (code 28)", "share gone", "disk full"],
     vec!["disk full (code 28)", "share gone"],
@@ -6514,7 +6667,12 @@ fn failures_follow_one_another_and_leave_the_status_alone() {
     assert_eq!(s["failures"], json!(left));
     assert_eq!(s["failure"], json!(left.last()));
     assert_eq!(s["status"], status);
-    assert_eq!(s["canvas"], one, "one line, however many there are");
+    assert_eq!(s["canvas"], full);
+    assert_eq!(
+      side(&s["messages"], 3),
+      side(&one, 3),
+      "one line, however many there are"
+    );
     // the button keeps the focus for the next one
     if left.len() == 3 {
       shell_key(&mut c, "shift-tab");
@@ -6523,7 +6681,7 @@ fn failures_follow_one_another_and_leave_the_status_alone() {
     press_button(&mut c, "enter");
     c.ok(json!({"cmd": "wait_idle"}));
   }
-  assert_eq!(state(&mut c)["canvas"], full);
+  assert_eq!(state(&mut c)["messages"], Value::Null);
   for i in 0..50 {
     c.ok(json!({"cmd": "refreshed", "error": format!("error {i}")}));
   }
@@ -6597,17 +6755,18 @@ fn messages_leave_a_canvas_in_the_smallest_window() {
   c.ok(json!({"cmd": "notice", "message": long}));
   c.ok(json!({"cmd": "notice", "close": true, "message": long}));
   c.ok(json!({"cmd": "wait_idle"}));
-  let full = state(&mut c)["canvas"].clone();
-  assert_eq!(side(&full, 1), side(&bare["canvas"], 1));
-  assert!(side(&full, 1) + side(&full, 3) <= window.1 - 60.0, "{full}");
-  assert!(side(&full, 3) > side(&bare["canvas"], 3) / 2.0, "{full}");
+  let full = state(&mut c);
+  assert_eq!(full["canvas"], bare["canvas"]);
+  let (page, messages) = (&full["canvas"], &full["messages"]);
+  let height = side(messages, 3);
+  assert!(height > 40.0 && height < side(page, 3) / 2.0, "{messages} {page}");
   // the ones below are reached by scrolling
-  let top = side(&full, 1) + side(&full, 3);
-  let below = side(&state(&mut c)["banners"][1], 1) - top;
-  assert!(below > 64.0);
+  let top = side(messages, 1);
+  let below = side(&full["banners"][1], 1) - top;
+  assert!(below > height);
   c.ok(json!({"cmd": "scroll_window", "x": 60.0, "y": top + 20.0, "dy": -below}));
   std::thread::sleep(Duration::from_millis(100));
-  slow_click(&mut c, (window.0 - 40.0, top + 18.0));
+  slow_click(&mut c, (side(messages, 0) + side(messages, 2) - 30.0, top + 18.0));
   assert_eq!(state(&mut c)["notices"], json!([]));
   stop(app, c);
 }
@@ -6626,14 +6785,16 @@ fn a_long_failure_scrolls_together_with_the_message_below_it() {
     c.ok(json!({"cmd": "refreshed", "error": long}));
     c.ok(json!({"cmd": "notice", "message": "PDF replaced"}));
     c.ok(json!({"cmd": "wait_idle"}));
-    let canvas = state(&mut c)["canvas"].clone();
-    let top = side(&canvas, 1) + side(&canvas, 3);
+    let messages = state(&mut c)["messages"].clone();
+    let top = side(&messages, 1);
+    let bottom = top + side(&messages, 3);
+    let x = side(&messages, 0) + 60.0;
     let tops = |c: &mut Client| {
       let b = state(c)["banners"].clone();
       [side(&b[0], 1), side(&b[1], 1)]
     };
     let scroll = |c: &mut Client, dy: f32| {
-      c.ok(json!({"cmd": "scroll_window", "x": 60.0, "y": top + 20.0, "dy": dy}));
+      c.ok(json!({"cmd": "scroll_window", "x": x, "y": top + 20.0, "dy": dy}));
       std::thread::sleep(Duration::from_millis(100));
       tops(c)
     };
@@ -6644,10 +6805,10 @@ fn a_long_failure_scrolls_together_with_the_message_below_it() {
       let by = 20.0 * step as f32;
       assert_eq!(scroll(&mut c, -20.0), [failure - by, notice - by]);
     }
-    assert!(notice > height, "it began below what is in view");
+    assert!(notice > bottom, "it began below what is in view");
     let end = scroll(&mut c, -9000.0)[1];
-    assert!(end >= top && end < height - 20.0, "{end}");
-    slow_click(&mut c, (width - 40.0, end + 18.0));
+    assert!(end >= top && end < bottom - 20.0, "{end}");
+    slow_click(&mut c, (side(&messages, 0) + side(&messages, 2) - 30.0, end + 18.0));
     let s = state(&mut c);
     assert_eq!([&s["notice"], &s["failure"]], [&Value::Null, &json!(long)]);
   }
@@ -6699,7 +6860,7 @@ fn a_failed_write_is_not_pushed_out_by_other_errors() {
     }
   }
   let s = state(&mut c);
-  assert_eq!(s["canvas"], canvas, "nothing was shown yet");
+  assert_eq!(s["messages"], Value::Null, "nothing was shown yet");
   let failures = s["failures"].as_array().unwrap();
   assert_eq!(failures.len(), 6, "{failures:?}");
   assert_eq!(failures[0], *lost);
@@ -6715,10 +6876,11 @@ fn a_failed_write_is_not_pushed_out_by_other_errors() {
   // the stroke is stored now, which takes its message away and no other
   until_state(&mut c, "failures", json!(told));
   assert_eq!(strokes(&notebook), before + 1);
-  until_canvas_height(&mut c, |h| h < side(&canvas, 3) - 8.0);
+  until_messages(&mut c, true);
   c.ok(json!({"cmd": "wait_idle"}));
-  let at = side(&state(&mut c)["banners"][0], 1);
-  slow_click(&mut c, (side(&canvas, 0) + side(&canvas, 2) - 40.0, at + 18.0));
+  let s = state(&mut c);
+  let (messages, at) = (&s["messages"], side(&s["banners"][0], 1));
+  slow_click(&mut c, (side(messages, 0) + side(messages, 2) - 30.0, at + 18.0));
   told.pop();
   assert_eq!(state(&mut c)["failures"], json!(told), "dismissed");
   stop(app, c);

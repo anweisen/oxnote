@@ -25,9 +25,9 @@ const HEIGHT: u32 = 800;
 const FRAME: Duration = Duration::from_micros(16_667);
 /// With no new pixels for so long the app is done.
 const CALM: Duration = Duration::from_millis(120);
-/// The layout changes today between 1160 and 1120, 1080 and 1040, 840 and 800, 640 and 600.
+/// The layout changes today between 1160 and 1120, 1080 and 1040, 960 and 840, 680 and 640, 640 and 600.
 const WIDTHS: [u32; 12] = [1280, 1160, 1120, 1080, 1040, 1000, 960, 840, 800, 680, 640, 600];
-const CHANGES: [(u32, u32); 4] = [(1160, 1120), (1080, 1040), (840, 800), (640, 600)];
+const CHANGES: [(u32, u32); 5] = [(1160, 1120), (1080, 1040), (960, 840), (680, 640), (640, 600)];
 /// Where things are in a window of `WIDTH`: the settings, the menu of the touch switch, the details of the sync, the pen
 /// and the touch switch in the tool bar, and what only the pen has there.
 const SETTINGS: Area = (1040, 250, 200, 300);

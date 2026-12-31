@@ -265,10 +265,10 @@ canvas.
 | What | Rule |
 |---|---|
 | Page | at least 320 wide and 200 high beside whatever is open; what does not fit beside it lies over it |
-| Page list | beside the page from 672 on, width of the user (180 to 560, at most half the window, 248 if never changed); below that over the page, `min(304, 88 %)`, closed at the start, closes with a press outside or on a page |
-| Sync, settings of the desktop | beside the page from 960 on, 304 wide; below that over the page at the right; under 672 the whole window but the title bar |
+| Page list | beside the page above 672, width of the user (180 to 560, at most half the window, 248 if never changed); up to 672 over the page, `min(304, 88 %)`, closed at the start, closes with a press outside or on a page |
+| Sync, settings of the desktop | beside the page from 960 on, 304 wide; below that over the page at the right; up to 672 the whole window but the title bar |
 | List and panel together | if the page would get less than 320, the list gives way first: it closes and comes back when the panel closes |
-| Commands of the title bar | from 1120 on with text; from 672 on as icons with their hint; below that under "More", Undo and Redo stay in the bar as the last ones to go |
+| Commands of the title bar | from 1120 on with text; above 672 as icons with their hint; up to 672 under "More", Undo and Redo stay in the bar as the last ones to go |
 | Title | shortens before any button goes, and goes before the window buttons, which never give way |
 | Tools | one row on both hosts, names from 1050 on, else icons; what does not fit scrolls and an arrow at the edge says so |
 | Notices | over the page at the bottom, at most 480 wide, never higher than 40 % of the page, on both hosts |
@@ -287,16 +287,16 @@ with file and line is in the notes of the supervisor.
 
 ### Task 11: Nothing squeezes the page any more
 
-- [ ] `layout.rs` with the rules above and its tests; the desktop's `820`, `1454`, `tree` width and panel width come
+- [x] `layout.rs` with the rules above and its tests; the desktop's `820`, `1454`, `tree` width and panel width come
   from it.
-- [ ] Desktop: list, sync and settings lie over the page where the plan says so (reported by `lies_over`, so that
+- [x] Desktop: list, sync and settings lie over the page where the plan says so (reported by `lies_over`, so that
   Windows cuts them out), the list closes with a press outside. The list's width can be dragged and is kept in the
   settings, as on the web.
-- [ ] Desktop: notices lie over the page. The canvas keeps its origin and size when one comes.
-- [ ] Web: 60 rem, 42 rem and the widths of the list come from the same numbers.
-- [ ] Opening or closing the list during a stroke waits for its end, as today. Pen, scrolling and resizing are under the
+- [x] Desktop: notices lie over the page. The canvas keeps its origin and size when one comes.
+- [x] Web: 60 rem, 42 rem and the widths of the list come from the same numbers.
+- [x] Opening or closing the list during a stroke waits for its end, as today. Pen, scrolling and resizing are under the
   strict speed rule: `resize` and `pen` before and after.
-- [ ] Commit `feat(ui): panels and the page list lie over the page when it gets narrow (M25-3)`.
+- [x] Commit `feat(ui): panels and the page list lie over the page when it gets narrow (M25-3)`.
 
 ### Task 12: One set of bars
 
