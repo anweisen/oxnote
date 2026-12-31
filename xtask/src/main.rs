@@ -6,15 +6,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, clicks, commit_msg, files, i18n, layers, pins, private_names, spell, text};
+use xtask::{Finding, affected, clicks, commit_msg, files, i18n, layers, pins, private_names, spell, text};
 
-const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|i18n|clicks|layers|spell|pins|coverage|hooks\
+const USAGE: &str = "usage: cargo xtask <check|ci|pre-commit|fmt|text|private-names|i18n|clicks|layers|spell|pins|coverage|hooks\
   |web-texts <file> [--pseudo] |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let root = repo_root();
   let ok = match args.first().map(String::as_str) {
+    Some("check") => check(&root),
     Some("ci") => ci(&root),
     Some("fmt") => fmt(&root),
     Some("text") => text_check(&root),
@@ -61,6 +62,50 @@ fn ci(root: &Path) -> bool {
     ("spell", spell_check),
   ];
   run_all("ci", root, checks)
+}
+
+/// What a change needs before its commit: the checks of the whole text, and clippy and tests of the crates it touches.
+/// CI runs everything.
+fn check(root: &Path) -> bool {
+  let checks: &[(&str, Check)] = &[
+    ("fmt", fmt),
+    ("icons", |root| cargo(root, &["icons", "--check"])),
+    ("text", text_check),
+    ("i18n", i18n_check),
+    ("clicks", clicks_check),
+    ("private-names", private_names_check),
+    ("layers", layers_check),
+    ("spell", spell_check),
+    ("affected", affected_check),
+  ];
+  run_all("check", root, checks)
+}
+
+fn affected_check(root: &Path) -> bool {
+  let found = affected::files(root).and_then(|files| Ok(affected::crates(root, &layers::metadata(root)?, &files)));
+  let affected = match found {
+    Ok(a) => a,
+    Err(e) => {
+      println!("affected: error: {e}");
+      return false;
+    }
+  };
+  if affected.compiled.is_empty() {
+    println!("affected: no crate");
+    return true;
+  }
+  println!("affected: tests of [{}]", affected.changed.join(", "));
+  println!("affected: clippy of [{}]", affected.compiled.join(", "));
+  let only = |names: &[String]| -> Vec<String> { names.iter().flat_map(|n| ["-p".to_string(), n.clone()]).collect() };
+  let mut args = vec![
+    "clippy".to_string(),
+    "--all-targets".to_string(),
+    "--locked".to_string(),
+  ];
+  args.extend(only(&affected.compiled));
+  args.extend(["--", "-D", "warnings"].map(str::to_string));
+  let args: Vec<&str> = args.iter().map(String::as_str).collect();
+  cargo(root, &args) && (affected.changed.is_empty() || test_in_empty_temp(root, &only(&affected.changed)))
 }
 
 /// The fast checks for the pre-commit hook: nothing but xtask is compiled.
@@ -124,13 +169,19 @@ fn clippy(root: &Path) -> bool {
 
 /// All tests, with a temp folder of their own that must be empty afterwards: forgotten folders add up to gigabytes.
 fn test(root: &Path) -> bool {
+  test_in_empty_temp(root, &["--workspace".to_string()])
+}
+
+fn test_in_empty_temp(root: &Path, which: &[String]) -> bool {
   let temp = std::env::temp_dir().join(format!("oxnote-ci-{}", std::process::id()));
   if let Err(e) = std::fs::create_dir_all(&temp) {
     eprintln!("cannot create {}: {e}", temp.display());
     return false;
   }
   let env = ["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp.as_path()));
-  let passed = cargo_with(root, &["test", "--workspace", "--locked"], &env);
+  let mut args = vec!["test", "--locked"];
+  args.extend(which.iter().map(String::as_str));
+  let passed = cargo_with(root, &args, &env);
   let left = xtask::left_behind(&temp);
   let _ = std::fs::remove_dir_all(&temp);
   if passed && !left.is_empty() {
