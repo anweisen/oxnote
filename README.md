@@ -227,7 +227,8 @@ job overrides it with `cargo +1.95`, fuzzing with `cargo +nightly`. Bump the pin
 lints there. Every action is pinned to a commit SHA, every job has a `timeout-minutes`, and every cargo build, test,
 clippy, run and install passes `--locked`. A first `changes` job diffs the pushed range: when only `*.md`, `docs/` or
 `LICENSE*` changed, the Rust and web jobs are skipped, when only `web/` changed, the Rust jobs; an unknown range (new
-branch, force push, manual run) runs them all. Only runs on `main` save build caches (10 GB for all of them).
+branch, force push, manual run) runs them all. On Linux the canvas tests run in a job of their own, and
+the part `table` of the browser test in three. Only runs on `main` save build caches (10 GB for all of them).
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
 Dependabot alerts and security updates are on in the repository settings; the ignore rules for major versions do not
 hold back security updates.

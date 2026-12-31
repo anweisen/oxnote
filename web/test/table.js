@@ -1,6 +1,6 @@
-// Every fault at every step of a switch, there and back (`ONLY=table`; `CASE`: only the rows with this in their name, as
-// "direct, picture, an edit"): at the end there is one canvas of the size of the stage that shows what is drawn, and a
-// swap lacks nothing that comes later.
+// Every fault at every step of a switch, there and back (`ONLY=table`; `SHARD=2/3`: a third of the rows; `CASE`: only the
+// rows with this in their name, as "direct, picture, an edit"): at the end there is one canvas of the size of the stage
+// that shows what is drawn, and a swap lacks nothing that comes later.
 const { cpus } = require("node:os");
 const { GPU_ARGS } = require("./beat.js");
 const { COUNT_WORKERS_INIT } = require("./faults.js");
@@ -220,7 +220,10 @@ module.exports = async function tableChecks({ browser, start, check, pickFolder,
         if (WITH_WEBGPU.includes(what)) rows.push([to, when, what, "WebGPU"]);
       }
   const failed = [];
-  const table = rows.filter((row) => chosen(row.join(", ")));
+  // `SHARD=2/3`: every third row from the second on, for machines side by side
+  const [shard, shards] = (process.env.SHARD || "1/1").split("/").map(Number);
+  if (!(shard >= 1 && shard <= shards)) throw new Error(`SHARD=${process.env.SHARD} is no part of a whole`);
+  const table = rows.filter((row) => chosen(row.join(", "))).filter((_, i) => i % shards === shard - 1);
   let done = 0;
   // a browser each: its canvases share one software GPU
   const lane = async () => {
