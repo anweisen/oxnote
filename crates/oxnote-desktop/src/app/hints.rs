@@ -86,7 +86,12 @@ pub(super) fn hinted(
   let name = SharedString::from(sentence(&name.into()));
   let at = bounds.clone();
   #[cfg(gui_test)]
-  let control = super::automation::layout::button(control, format!("{}:{}", id.0, id.1), border, None);
+  let control = super::automation::layout::button(
+    control,
+    format!("{}:{}", id.0, id.1),
+    border,
+    super::automation::layout::Text::Told,
+  );
   #[cfg(gui_test)]
   let viewer = cx.entity();
   says_keys(control, keys)

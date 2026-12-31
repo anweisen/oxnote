@@ -20,8 +20,14 @@ use uuid::Uuid;
 
 #[path = "automation/counts.rs"]
 mod counts;
+#[cfg(target_os = "linux")]
 #[path = "automation/layout.rs"]
 mod layout;
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+#[ignore = "reads the pixels of an X11 window: only Linux runs it, the layout here is not checked"]
+fn layout_at_every_size() {}
 
 const FIXTURE: &str = "../../testdata/onenote-rs/New Section 1.one";
 const DEVICE: &str = "00000000-0000-4000-8000-000000000001";

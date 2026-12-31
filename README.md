@@ -147,14 +147,22 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 The desktop automation test `layout_at_every_size` and the browser part `ONLY=layout` read
 [`layout.json`](crates/oxnote-editor/contracts/layout.json). They resize a real window or tab, open the list, settings,
-sync menu and panel, and rename on the web. The desktop also opens More. The cases include both sides of each layout
-change, larger text, touch targets, German, the pseudo-language and difficult titles. The browser uses a pseudo build
-and creates the synthetic folders under `target/webtest/hard` if missing. CI includes them in the web build.
+sync menu and panel, and rename and search on the web. The desktop also opens More. The cases include both sides of each
+layout change, larger text, touch targets, German, the pseudo-language and difficult titles. The browser uses a pseudo
+build and creates the synthetic folders under `target/webtest/hard` if missing. CI includes them in the web build.
 
-`known` lists the layout mistakes of today with the cases (`profile/width/height`, `*` for any) they occur in, less those
-in `except`. A new mistake fails the test, and so does a case that no longer has its mistake: when a fix lands, take out
-what it fixes. A trailing colon or hyphen on a desktop key names a family of controls. A null selector or key needs a
-reason.
+The desktop test runs on Linux only, in the CI job `desktop-linux`: it reads the pixels of the X11 window to see what is
+covered. On Windows and macOS it is ignored, so their layout is not checked. A size the system does not give the window
+is printed as `NOT RUN`, and is a failure with `OXNOTE_REQUIRE_GUI=1`.
+
+The test fails for a control that is missing (`at` says in which widths it is there, `count` how many there are), not
+wholly in the window, covered, over another one, too small, wider than what it scrolls in, or with text cut off that no
+hint tells. `may_cover` names what a menu or panel may lie over. `known` lists the mistakes of today, each with its size
+in px, in the cases (`profile/width/height`, or the name of a list in `sets`) they occur in; `width#3` is one of several.
+A new mistake fails the test, and so does a case that no longer has its mistake: when a fix lands, take out what it
+fixes. With `OXNOTE_LAYOUT_ISSUES=<file>` all that was found is written there. A trailing colon or hyphen on a desktop
+key names a family of controls. A null selector or key needs a reason. Titles in other scripts are not checked for being
+cut, as the fonts for them come from the system.
 
 | What | Where | Runs |
 |---|---|---|

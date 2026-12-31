@@ -3451,14 +3451,6 @@ impl Viewer {
       options.push(
         div()
           .id(("settings-response", i))
-          .map(|d| {
-            #[cfg(gui_test)]
-            let d = {
-              let key = format!("response:{}", opt.name); // i18n-ok: control id
-              automation::layout::button(d, key, 2., None)
-            };
-            d
-          })
           .track_focus(&self.settings_option_focus[i])
           .role(gpui::Role::RadioButton)
           .aria_label(format::pressure(self.lang, opt.response))
@@ -3504,6 +3496,15 @@ impl Viewer {
               .text_color(rgb(if selected { p.text } else { p.muted }))
               .child(format::pressure_description(self.lang, opt.response)),
           )
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = {
+              let key = format!("response:{}", opt.name); // i18n-ok: control id
+              let name = format::pressure(self.lang, opt.response);
+              automation::layout::button(d, key, 2., automation::layout::Text::Wraps(name, 42.))
+            };
+            d
+          })
           .on_click(cx.listener(move |this, _, window, cx| {
             this.set_pressure_response(opt.response, cx);
             window.focus(&this.settings_option_focus[i], cx);
@@ -3517,7 +3518,10 @@ impl Viewer {
       p.toggle(tag, name, lang == selected)
         .map(|d| {
           #[cfg(gui_test)]
-          let d = automation::layout::button(d, format!("language:{tag}"), 2., Some(name)); // i18n-ok: control id
+          let d = {
+            let key = format!("language:{tag}"); // i18n-ok: control id
+            automation::layout::button(d, key, 2., automation::layout::Text::Line(name, 14.))
+          };
           d
         })
         .tab_index(7)
@@ -3572,7 +3576,10 @@ impl Viewer {
                       p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode)
                         .map(|d| {
                           #[cfg(gui_test)]
-                          let d = automation::layout::button(d, id, 2., None);
+                          let d = {
+                            let name = format::touch_mode_label(self.lang, mode);
+                            automation::layout::button(d, id, 2., automation::layout::Text::Line(name, 14.))
+                          };
                           d
                         })
                         .tab_index(7)
@@ -3667,7 +3674,7 @@ impl Viewer {
       .id("sync-panel")
       .map(|d| {
         #[cfg(gui_test)]
-        let d = automation::layout::button(d, "sync-panel", 0., None); // i18n-ok: control id
+        let d = automation::layout::region(d, "sync-panel"); // i18n-ok: control id
         d
       })
       .w(self.panel_width(window))
@@ -3701,7 +3708,8 @@ impl Viewer {
                     #[cfg(gui_test)]
                     let d = {
                       let key = "sync-panel-seen"; // i18n-ok: control id
-                      automation::layout::button(d, key, 2., Some(msg::sync_mark_seen(self.lang)))
+                      let name = msg::sync_mark_seen(self.lang);
+                      automation::layout::button(d, key, 1., automation::layout::Text::Line(name, 14.))
                     };
                     d
                   })
@@ -3717,7 +3725,8 @@ impl Viewer {
                     #[cfg(gui_test)]
                     let d = {
                       let key = "sync-panel-retry"; // i18n-ok: control id
-                      automation::layout::button(d, key, 2., Some(msg::sync_retry_now(self.lang)))
+                      let name = msg::sync_retry_now(self.lang);
+                      automation::layout::button(d, key, 1., automation::layout::Text::Line(name, 14.))
                     };
                     d
                   })
@@ -4371,14 +4380,17 @@ impl Viewer {
     let command =
       |button: gpui::Stateful<gpui::Div>, id: &'static str, label: &'static str, action, cx: &Context<Self>| {
         let keys = Option::and_then(action, hints::keys_of);
-        #[cfg(gui_test)]
-        let button = if show_keys {
-          automation::layout::button(button, format!("{id}:0"), 2., Some(label))
-        } else {
-          button
-        };
         match show_keys {
-          true => hints::says_keys(button, keys).children(keys.map(|keys| p.key_caps(lang, keys))),
+          true => hints::says_keys(button, keys)
+            .children(keys.map(|keys| p.key_caps(lang, keys)))
+            .map(|d| {
+              #[cfg(gui_test)]
+              let d = {
+                let key = format!("{id}:0"); // i18n-ok: control id
+                automation::layout::button(d, key, 2., automation::layout::Text::Line(label, 14.))
+              };
+              d
+            }),
           false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
         }
       };
@@ -4900,11 +4912,6 @@ impl Viewer {
       .child(
         div()
           .id(("label", i))
-          .map(|d| {
-            #[cfg(gui_test)]
-            let d = automation::layout::button(d, format!("row:{i}"), 2., Some(label)); // i18n-ok: control id
-            d
-          })
           .flex_1()
           .min_w_0()
           .truncate()
@@ -4915,6 +4922,14 @@ impl Viewer {
           .focus_visible(move |s| s.border_color(rgb(p.accent)))
           .aria_label(label.to_owned())
           .child(label.to_owned())
+          .map(|d| {
+            #[cfg(gui_test)]
+            let d = {
+              let key = format!("row:{i}"); // i18n-ok: control id
+              automation::layout::button(d, key, 2., automation::layout::Text::Line(label, 0.))
+            };
+            d
+          })
           .when(branch || matches!(kind, RowKind::Page(_)), |d| {
             d.role(gpui::Role::TreeItem)
               .aria_selected(selected)
@@ -5313,7 +5328,9 @@ impl Render for Viewer {
         let d = d.child(self.card_layer(window, cx));
         let d = d.child(self.tooltip_layer(window, cx));
         #[cfg(gui_test)]
-        let d = d.child(self.refreshes.clone().cached(chrome::Refreshes::size()));
+        let d = d
+          .child(self.refreshes.clone().cached(chrome::Refreshes::size()))
+          .when(automation::layout::active(), |d| d.child(automation::layout::corner()));
         d
       })
   }

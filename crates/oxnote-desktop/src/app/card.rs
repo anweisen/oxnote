@@ -120,11 +120,6 @@ fn card_row(
 ) -> gpui::Stateful<gpui::Div> {
   div()
     .id(id)
-    .map(|d| {
-      #[cfg(gui_test)]
-      let d = super::automation::layout::button(d, key, 0., None);
-      d
-    })
     .role(gpui::Role::Button)
     .aria_label(label)
     .flex()
@@ -173,6 +168,15 @@ fn card_row(
           .with_transformation(Transformation::scale(size(scale, scale)))
           .flex_none(),
       )
+    })
+    .map(|d| {
+      #[cfg(gui_test)]
+      let d = {
+        // the padding, the icon and the tick
+        let text = super::automation::layout::Text::Wraps(label, if ticked { 70. } else { 45. });
+        super::automation::layout::button(d, key, 0., text)
+      };
+      d
     })
 }
 
@@ -285,8 +289,11 @@ impl Viewer {
 
   pub(super) fn sync_actions(&self) -> Vec<SyncAction> {
     let state = self.shown_sync_state();
+    let can_mark_seen = self.sync_label.can_mark_seen;
+    #[cfg(gui_test)]
+    let can_mark_seen = can_mark_seen || super::automation::layout::lost();
     let caps = SyncMenuCaps {
-      can_mark_seen: self.sync_label.can_mark_seen,
+      can_mark_seen,
       can_retry: self.doc.as_ref().is_some_and(|d| d.editor.store().is_some())
         && (state != oxnote_store::SyncState::Waiting || self.sync_label.write == oxnote_store::WriteState::Failed),
       can_folder: false,

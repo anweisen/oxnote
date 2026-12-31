@@ -44,6 +44,10 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8
 oxnote-ink.workspace = true
 tempfile = "3.27.0"
 
+# reads the pixels of the app's window for the test of the layout; in the lock file already, GPUI uses it
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13.2", features = ["composite"] }
+
 [build-dependencies]
 embed-resource = "3"
 

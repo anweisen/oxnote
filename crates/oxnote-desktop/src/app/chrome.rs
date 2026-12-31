@@ -771,7 +771,7 @@ impl Viewer {
                   #[cfg(gui_test)]
                   let d = {
                     let key = if light { "light" } else { "dark" }; // i18n-ok: control id
-                    super::automation::layout::button(d, key, 2., Some(label))
+                    super::automation::layout::button(d, key, 2., super::automation::layout::Text::Line(label, 14.))
                   };
                   d
                 })
@@ -799,7 +799,10 @@ impl Viewer {
             p.toggle(label, label, prefs.dock == dock)
               .map(|d| {
                 #[cfg(gui_test)]
-                let d = super::automation::layout::button(d, format!("{dock:?}").to_lowercase(), 2., Some(label));
+                let d = {
+                  let text = super::automation::layout::Text::Line(label, 14.);
+                  super::automation::layout::button(d, format!("{dock:?}").to_lowercase(), 2., text)
+                };
                 d
               })
               .relative()
@@ -858,11 +861,6 @@ impl Viewer {
             .text_size(px(16.))
             .relative()
             .child(bounds_probe(self.caption[i].clone()))
-            .map(|d| {
-              #[cfg(gui_test)]
-              let d = super::automation::layout::button(d, id, 0., None);
-              d
-            })
             .hover(look(hover))
             .active(look(pressed))
             .when(!cfg!(windows), |d| {

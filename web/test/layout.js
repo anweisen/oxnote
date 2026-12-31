@@ -6,70 +6,221 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const contract = require("../../crates/oxnote-editor/contracts/layout.json");
 
+// what a state is opened on top of: what is wrong there already is told once
+const BEFORE = { list: "plain", settings: "plain", menu: "plain", "menu-seen": "plain", sync: "plain",
+  "sync-seen": "plain", filter: "list", rename: "list", search: "settings" };
+const STATES = ["plain", "list", "filter", "rename", "settings", "search", "menu", "sync", "menu-seen", "sync-seen"];
+
 // runs in the page: opens every state in turn and answers which controls were found and which rules they break
-async function read({ controls, states, profile, width, height }) {
+async function read({ controls, mayCover, hidden, states, before, profile, width, height, lang }) {
   const { currentItem, rename } = await import("./tree.js");
   const $ = (selector) => document.querySelector(selector);
   const touch = matchMedia("(pointer: coarse)").matches;
   const viewer = window.oxnote.viewer();
-  const lost = profile === "de";
   if (touch !== (profile === "touch") || innerWidth !== width || innerHeight !== height) throw Error("wrong viewport");
+  if (window.oxLang.lang() !== lang) throw Error("not in " + lang + ": built without PSEUDO=1?");
   const found = new Set();
+  const covered = new Set();
   const issues = new Set();
-  let state;
   // what is observed (sizes, rows in view) has been told by then
   const drawn = async () => {
     for (let i = 0; i < 2; i++) await new Promise((done) => requestAnimationFrame(done));
   };
-  function fail(rule, id) {
-    issues.add([profile, width, height, state, rule, id].join("/"));
-  }
-  function page() {
-    if (document.documentElement.scrollWidth > width) fail("sideways", "page");
-    const canvas = $("#canvas").getBoundingClientRect();
-    for (const id of ["pane", "sync"]) {
-      const panel = $("#" + id);
-      const beside = !panel.hidden && getComputedStyle(panel).position !== "absolute";
-      if (beside && Math.min(canvas.width, canvas.height) < 200) fail("canvas", id);
+  const scale = profile === "double" ? 2 : 1;
+  const named = (lists, state, id) => lists.some((v) =>
+    v.states.includes(state) && v.ids.includes(id) && width / scale <= (v.up_to ?? Infinity));
+  const box = (r) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+  const meet = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
+    right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+  const beyond = (r, b, by) =>
+    r.left < b.left - by || r.top < b.top - by || r.right > b.right + by || r.bottom > b.bottom + by;
+  const view = { left: 0, top: 0, right: width, bottom: height };
+  const scroller = (el) => el.closest("#strip,#options,#menu,#tree,#sync");
+  const inner = (el) => {
+    const r = el.getBoundingClientRect();
+    const [left, top] = [r.left + el.clientLeft, r.top + el.clientTop];
+    return { left, top, right: left + el.clientWidth, bottom: top + el.clientHeight };
+  };
+
+  // whether text of the control does not fit and no hint of its own tells the rest
+  function cut(el) {
+    const told = (node) => {
+      for (let n = node; ; n = n.parentElement) {
+        if (n.dataset.hint || n.dataset.hintCut || n.title) return true;
+        if (n === el) return false;
+      }
+    };
+    if (el.matches("input") && !el.value && el.placeholder && !told(el)) {
+      const style = getComputedStyle(el);
+      const pen = new OffscreenCanvas(1, 1).getContext("2d");
+      pen.font = style.font;
+      // the clientWidth of a field is without its padding
+      const room = el.offsetWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return pen.measureText(el.placeholder).width > room + 1;
     }
-  }
-  function scan() {
-    const boxes = [];
-    for (const { id, web, state: inState, always, region, sync } of controls) {
-      if (!web || inState !== state) continue;
-      if (sync && (sync === "seen") !== lost) continue;
-      const elements = [...document.querySelectorAll(web)].filter((el) => el.getClientRects().length);
-      if (always && !elements.length) throw Error([profile, width, height, state].join("/") + ": missing " + id);
-      for (const el of elements) {
-        found.add(id);
-        const row = id === "row" || id === "expand" || id === "add";
-        const scroll = el.closest("#strip,#options,#menu,#tree,#sync");
-        if (scroll) el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-        // a link that wraps has a box per line
-        const [r] = el.getClientRects();
-        const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-        if (r.left < -0.5 || r.top < -0.5 || r.right > width + 0.5 || r.bottom > height + 0.5) fail("outside", id);
-        if (region) continue;
-        if (!hit || !el.contains(hit)) fail("covered", id);
-        if (row ? r.height < (touch ? 34 : 26) : Math.min(r.width, r.height) < (touch ? 44 : 32)) fail("small", id);
-        for (const node of [el, ...el.querySelectorAll("*")]) {
-          if (!node.clientWidth || node.closest("[data-hint],[data-hint-cut],[title]")) continue;
-          if (node.textContent.trim() && (node.scrollWidth > node.clientWidth + 1 ||
-            node.scrollHeight > node.clientHeight + 1)) fail("cut", id);
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      const text = texts.currentNode;
+      if (!text.data.trim() || !text.parentElement.getClientRects().length || told(text.parentElement)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      for (let n = text.parentElement; ; n = n.parentElement) {
+        const inline = getComputedStyle(n).display === "inline";
+        if (!inline) {
+          // the letters may be higher than their line
+          const room = inner(n);
+          for (const r of range.getClientRects()) {
+            const middle = (r.top + r.bottom) / 2;
+            if (r.left < room.left - 1 || r.right > room.right + 1 || middle < room.top || middle > room.bottom) return true;
+          }
+          if (n.scrollWidth > n.clientWidth + 1 || n.scrollHeight > n.clientHeight + 1) return true;
         }
-        // where it lies in what scrolls, as each may have been read at another scroll position
-        const x = r.x + (scroll?.scrollLeft ?? 0);
-        const y = r.y + (scroll?.scrollTop ?? 0);
-        for (const b of boxes) {
-          if (scroll !== b.scroll || el.contains(b.el) || b.el.contains(el)) continue;
-          if (Math.min(x + r.width, b.right) - Math.max(x, b.x) > 0.5 &&
-              Math.min(y + r.height, b.bottom) - Math.max(y, b.y) > 0.5) fail("overlap", [b.id, id].sort().join("+"));
-        }
-        boxes.push({ el, scroll, id, x, y, right: x + r.width, bottom: y + r.height });
+        if (n === el) break;
       }
     }
-    page();
+    return false;
   }
+
+  // one reading of what is there now
+  let shots = 0;
+  function look(state) {
+    const shot = ++shots;
+    const areas = [];
+    for (const { id, web, region, sync } of controls) {
+      if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
+      const elements = [...document.querySelectorAll(web)];
+      elements.forEach((el, i) => {
+        const rects = [...el.getClientRects()].map(box);
+        if (!rects.length || getComputedStyle(el).visibility === "hidden") return;
+        const scroll = scroller(el);
+        const clip = scroll && scroll !== el ? inner(scroll) : view;
+        const row = el.closest("#tree .entry");
+        const place = row && row.getBoundingClientRect().top - $("#tree .rows").getBoundingClientRect().top;
+        const part = row ? Math.round(place / row.offsetHeight) : i;
+        const clipped = meet(clip, view);
+        const seen = rects.map((r) => meet(r, clipped)).filter((r) => r.right - r.left >= 2 && r.bottom - r.top >= 2);
+        const hit = seen.every((r) => {
+          const at = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+          return at && el.contains(at);
+        });
+        areas.push({ shot, id, part, region, el, scroll, clip, rects, seen, covered: !region && !hit,
+          whole: rects.every((r) => !beyond(r, clipped, 0.5)), cut: !region && cut(el) });
+      });
+    }
+    return areas;
+  }
+
+  // reads what scrolls from its start to its end
+  async function readings(state) {
+    const inside = { list: "#tree", settings: "#options", sync: "#sync", menu: "#menu" }[state.replace("-seen", "")];
+    // without the arrows nobody can scroll the row of tools
+    const arrows = !$("#previous").hidden || !$("#next").hidden;
+    const scroll = state === "plain" ? arrows && $("#strip") : inside && $(inside);
+    if (!scroll) return look(state);
+    const side = state === "plain" ? ["scrollLeft", "clientWidth"] : ["scrollTop", "clientHeight"];
+    const areas = [];
+    scroll[side[0]] = 0;
+    for (;;) {
+      await drawn();
+      areas.push(...look(state));
+      const at = scroll[side[0]];
+      scroll[side[0]] = at + Math.max(1, scroll[side[1]] / 2);
+      if (Math.abs(scroll[side[0]] - at) < 0.5) break;
+    }
+    scroll[side[0]] = 0;
+    await drawn();
+    return areas;
+  }
+
+  async function scan(state, look = readings) {
+    const own = new Map();
+    const fail = (rule, id, part = "") => {
+      const key = rule + "/" + id;
+      if (!own.has(key)) own.set(key, new Set());
+      own.get(key).add(part);
+    };
+    const areas = await look(state);
+    const parts = {};
+    const best = new Map();
+    areas.forEach((a, i) => {
+      (parts[a.id] ??= new Set()).add(a.part);
+      const key = a.id + "#" + a.part;
+      const old = best.get(key);
+      if (!old || !old.whole || old.covered) best.set(key, a);
+      if (a.clip !== view && a.rects.some((r) => r.left < a.clip.left - 0.5 || r.right > a.clip.right + 0.5) &&
+        a.scroll.id !== "strip") fail("sideways", a.id, a.part);
+      if (a.region) return;
+      for (const b of areas.slice(0, i)) {
+        // of one reading, in which each is there once
+        if (b.region || b.shot !== a.shot) continue;
+        if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+        for (const r of a.seen) for (const s of b.seen) {
+          const m = meet(r, s);
+          const over = Math.min(m.right - m.left, m.bottom - m.top);
+          if (over <= 0.5) continue;
+          const may = [a.id, b.id].filter((id) => named(mayCover, state, id));
+          may.forEach((id) => covered.add(state + "/" + id));
+          if (!may.length) fail("overlap=" + Math.round(over), [a.id, b.id].sort().join("+"));
+        }
+      }
+    });
+    const strip = $("#strip");
+    for (const { id, web, state: inState, at, count, sync } of controls) {
+      if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
+      const when = at?.web ?? {};
+      if (width / scale <= (when.above ?? 0)) continue;
+      if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
+      if (inState !== "plain" && inState !== state.replace("-seen", "")) continue;
+      if (inState === "plain" && named(hidden, state, id)) continue;
+      const rows = $("#tree .rows");
+      const wanted = id === "row" ? Math.round(rows.getBoundingClientRect().height / $("#row-size").offsetHeight)
+        : count?.web ?? 1;
+      const there = parts[id]?.size ?? 0;
+      if (there < wanted) fail("missing=" + (wanted - there), id);
+      if (there && inState === state.replace("-seen", "")) found.add(id);
+    }
+    for (const a of best.values()) {
+      // scrolled away, and read in the state that scrolls it
+      const here = { plain: "strip", list: "tree", settings: "options", sync: "sync", menu: "menu" };
+      const away = a.scroll && a.scroll.id !== here[state.replace("-seen", "")];
+      if (!a.whole && !away) fail("outside", a.id, a.part);
+      if (a.region) continue;
+      if (a.covered) {
+        if (named(mayCover, state, a.id)) covered.add(state + "/" + a.id);
+        else fail("covered", a.id, a.part);
+      }
+      // which fonts the system has for other scripts is not known
+      if (a.cut && !(profile === "scripts" && a.id === "row")) fail("cut", a.id, a.part);
+      const high = Math.min(...a.rects.map((r) => r.bottom - r.top));
+      const wide = Math.max(...a.rects.map((r) => r.right - r.left));
+      const row = ["row", "expand", "add"].includes(a.id);
+      const side = row ? high : Math.min(high, wide);
+      if (side < (row ? (touch ? 34 : 26) : touch ? 44 : 32) - 0.01) fail("small=" + Math.round(side), a.id, a.part);
+    }
+    if (document.documentElement.scrollWidth > width) fail("sideways", "page");
+    for (const name of ["tree", "options", "menu", "sync"]) {
+      const el = $("#" + name);
+      if (el?.getClientRects().length && el.scrollWidth > el.clientWidth + 1) fail("sideways", name);
+    }
+    const canvas = $("#canvas").getBoundingClientRect();
+    for (const [id, name] of [["pane", "list"], ["sync", "sync"]]) {
+      const panel = $("#" + id);
+      const beside = !panel.hidden && getComputedStyle(panel).position !== "absolute";
+      if (beside && Math.min(canvas.width, canvas.height) < 200) fail("canvas", name);
+    }
+    const place = [profile, width, height];
+    for (const [key, bad] of own) {
+      // a part is named if not all of them have the mistake
+      const all = parts[key.split("/")[1]];
+      const ids = all && all.size > 1 && all.size !== bad.size && !bad.has("") ? [...bad].map((p) => key + "#" + p) : [key];
+      for (const id of ids) {
+        let known = false;
+        for (let s = before[state]; s; s = before[s]) known ||= issues.has([...place, s, id].join("/"));
+        if (!known) issues.add([...place, state, id].join("/"));
+      }
+    }
+  }
+
   function pane(open) {
     if ($("#pane").hidden === open) $("#navigation").click();
     if ($("#pane").hidden === open) throw Error("pane did not toggle");
@@ -81,67 +232,101 @@ async function read({ controls, states, profile, width, height }) {
     el.dispatchEvent(new Event("input", { bubbles: true }));
     return drawn();
   }
-  for (state of states) {
-    const before = found.size;
+  // the list opens and closes with the width
+  await drawn();
+  for (const state of states) {
     switch (state) {
       case "plain":
         await pane(false);
-        scan();
+        await scan(state);
         break;
       case "list":
         await pane(true);
         if (!$(".entry.page")) throw Error("no page row");
-        scan();
-        if ($("#tree").scrollWidth > $("#tree").clientWidth + 1) fail("sideways", "tree");
+        await scan(state);
+        break;
+      case "filter":
         await search("#filter", "a");
-        scan();
+        await scan(state);
         $("#clear-filter").click();
+        await drawn();
+        break;
+      case "rename":
+        rename(currentItem().id);
+        await drawn();
+        await scan(state);
+        $(".entry.editing input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
         await pane(false);
         break;
       case "settings":
         $("#settings-button").click();
-        await drawn();
-        for (const category of document.querySelectorAll("#categories button")) {
-          category.click();
-          await drawn();
-          scan();
-        }
+        await scan(state, async () => {
+          const areas = [];
+          for (const category of document.querySelectorAll("#categories button")) {
+            category.click();
+            await drawn();
+            areas.push(...(await readings(state)));
+          }
+          return areas;
+        });
+        break;
+      case "search":
         await search("#setting-search", "a");
-        scan();
+        await scan(state);
         $("#clear-search").click();
         $("#close-settings").click();
         break;
-      case "menu": {
+      case "menu":
+      case "menu-seen": {
         const { t } = window.oxLang;
-        const sample = JSON.parse(viewer.sync_status(window.oxLang.lang(), false));
-        sample.actions.unshift(lost ? { id: "mark_seen", icon: "tick", label: t.sync_mark_seen }
-          : { id: "retry", icon: "sync", label: t.sync_retry_now });
-        viewer.sync_status = () => JSON.stringify(sample);
+        const action = state === "menu" ? { id: "retry", icon: "sync", label: t.sync_retry_now }
+          : { id: "mark_seen", icon: "tick", label: t.sync_mark_seen };
+        const { sync_status } = Object.getPrototypeOf(viewer);
+        viewer.sync_status = (...args) => {
+          const status = JSON.parse(sync_status.apply(viewer, args));
+          // a short answer has none
+          if (!status.actions) return JSON.stringify(status);
+          status.actions = [action, ...status.actions.filter((a) => a.id !== action.id)];
+          return JSON.stringify(status);
+        };
         $("#sync-button").click();
         await drawn();
-        scan();
+        await scan(state);
         break;
       }
       case "sync":
+      case "sync-seen":
         $("#menu button:last-child").click();
         await drawn();
         if ($("#sync").hidden) throw Error("no sync panel");
-        scan();
+        await scan(state);
         $("#close-sync").click();
         delete viewer.sync_status;
-        break;
-      case "rename":
-        await pane(true);
-        rename(currentItem().id);
         await drawn();
-        scan();
-        $(".entry.editing input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await pane(false);
         break;
     }
-    if (found.size === before) throw Error("no reading for " + state);
   }
-  return { found: [...found], issues: [...issues] };
+  return { found: [...found], covered: [...covered], issues: [...issues] };
+}
+
+// the mistakes that are known, each case by its name; `sets` has names for lists of them
+function knownOf(cases) {
+  const all = [];
+  for (const k of contract.known) {
+    const text = JSON.stringify(k);
+    assert(["desktop", "web"].includes(k.host), "no such host: " + text);
+    assert(k.why && k.ids.length && k.cases.length, "no reason: " + text);
+    if (k.host !== "web") continue;
+    assert(STATES.includes(k.state), "no such state: " + text);
+    assert(!k.rule.startsWith("missing"), "a control that is not there is no known mistake: " + text);
+    for (const name of k.cases.flatMap((c) => contract.sets.web[c] ?? [c])) {
+      assert(cases.has(name), `no case ${name}: ${text}`);
+      all.push(...k.ids.map((id) => [name, k.state, k.rule, id].join("/")));
+    }
+  }
+  const twice = all.filter((key, i) => all.indexOf(key) !== i);
+  assert(!twice.length, "named twice: " + twice);
+  return all;
 }
 
 module.exports = async ({ start, pickFolder, check }) => {
@@ -151,60 +336,62 @@ module.exports = async ({ start, pickFolder, check }) => {
     execFileSync("cargo", ["run", "--locked", "-q", "-p", "oxnote-store", "--example", "hard_notebooks", "--", dir],
       { cwd: root });
   }
-  const { sizes, breakpoints, controls, states } = contract;
+  const { sizes, breakpoints, controls } = contract;
+  const web = (lists) => lists.filter((v) => v.host === "web");
+  const [mayCover, hidden] = [web(contract.may_cover), web(contract.hidden)];
+  assert([...mayCover, ...hidden].every((v) => v.why && v.ids.length && v.states.every((s) => STATES.includes(s))));
   const few = [[320, 568], [768, 1024], [1280, 800]];
   assert(few.every((size) => sizes.some((s) => String(s) === String(size))));
   const edges = breakpoints.web.flatMap((w) => [-1, 0, 1].map((d) => [w + d, 800]));
   const found = new Set();
+  const covered = new Set();
   const issues = new Set();
   const cases = new Set();
-  for (const touch of [false, true]) {
+  // a page each: the first has half of the work
+  await Promise.all([["mouse"], ["de", "pseudo", "double", "long-titles", "scripts", "deep"], ["touch"]].map(async (profiles) => {
+    const touch = profiles[0] === "touch";
     const page = await start(touch);
     const cdp = await page.context().newCDPSession(page);
     try {
       await page.emulateMedia({ reducedMotion: "reduce" });
-      for (const profile of touch ? ["touch"] : ["mouse", "de", "pseudo", "double", "long-titles", "scripts", "deep"]) {
+      for (const profile of profiles) {
         const hard = ["long-titles", "scripts", "deep"].includes(profile);
-        if (hard || profile === "mouse" || touch) {
+        const lang = ["de", "pseudo"].includes(profile) ? profile : "en";
+        if (hard || profile === profiles[0]) {
           await page.setViewportSize({ width: 1280, height: 800 });
           await pickFolder(page, dir + "/" + (hard ? profile : "one-page") + ".oxnote", { layout: true });
         }
         // the text size of the browser, which the widths in rem of the style sheet follow too
         await cdp.send("Page.setFontSizes", { fontSizes: { standard: profile === "double" ? 32 : 16 } });
-        await page.evaluate((profile) => {
-          window.oxLang.change(["de", "pseudo"].includes(profile) ? profile : "en");
+        await page.evaluate((lang) => {
+          window.oxLang.change(lang);
           document.querySelector("#t-pen").click();
           return document.fonts.ready.then(() => true);
-        }, profile);
+        }, lang);
         const wanted = profile === "mouse" ? [...sizes, ...edges] : hard ? [few[0], few[2]] : few;
         for (const [width, height] of wanted) {
           cases.add([profile, width, height].join("/"));
           await page.setViewportSize({ width, height });
           await page.waitForFunction(([w, h]) => innerWidth === w && innerHeight === h &&
             document.querySelector("#pen-row .color") && window.oxnote.quiet(), [width, height]);
-          const result = await page.evaluate(read, { controls, states, profile, width, height });
+          const result = await page.evaluate(read,
+            { controls, mayCover, hidden, states: STATES, before: BEFORE, profile, width, height, lang });
           result.found.forEach((id) => found.add(id));
+          result.covered.forEach((key) => covered.add(key));
           result.issues.forEach((key) => issues.add(key));
         }
       }
     } finally {
       await page.close();
     }
+  }));
+  if (process.env.OXNOTE_LAYOUT_ISSUES) {
+    fs.writeFileSync(process.env.OXNOTE_LAYOUT_ISSUES, [...issues].sort().map((v) => v + "\n").join(""));
   }
-  for (const { id, web, missing } of controls) assert(web ? found.has(id) : missing, "missing " + id);
-  // `profile/width/height` with `*` for any: every case it names must have the problem
-  const named = (pattern) => {
-    const parts = pattern.split("/");
-    const some = [...cases].filter((c) => c.split("/").every((part, i) => parts[i] === "*" || parts[i] === part));
-    assert(some.length, "no case " + pattern);
-    return some;
-  };
-  const known = contract.known.filter((k) => k.host === "web").flatMap((k) => {
-    assert(k.why && k.ids.length, "no reason: " + JSON.stringify(k));
-    const except = (k.except ?? []).flatMap(named);
-    const all = k.cases.flatMap(named).filter((c) => !except.includes(c));
-    return k.ids.flatMap((id) => all.map((c) => [c, k.state, k.rule, id].join("/")));
-  });
+  for (const { id, web, missing } of controls) assert(web ? found.has(id) : missing, "never there: " + id);
+  const idle = mayCover.flatMap((v) => v.ids.filter((id) => !v.states.some((s) => covered.has(s + "/" + id))));
+  assert(!idle.length, "never covered: " + idle);
+  const known = knownOf(cases);
   const lines = (keys) => keys.sort().map((key) => "\n  " + key).join("");
   const fresh = lines([...issues].filter((key) => !known.includes(key)));
   const gone = lines(known.filter((key) => !issues.has(key)));

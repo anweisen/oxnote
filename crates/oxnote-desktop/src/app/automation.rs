@@ -33,7 +33,7 @@ use oxnote_editor::pen::PenFlags;
 pub(super) mod layout {
   use std::cell::RefCell;
 
-  use gpui::{Bounds, Hitbox, HitboxBehavior, Pixels, Window, canvas, prelude::*, px};
+  use gpui::{Bounds, Pixels, Window, canvas, fill, point, prelude::*, px, rgb, size};
   use serde_json::json;
 
   use super::{Response, Viewer, rect};
@@ -41,8 +41,12 @@ pub(super) mod layout {
   // One viewer per process of a test. Nothing is collected before the first request.
   #[derive(Default)]
   struct Frame {
+    /// Of the request, painted into the corner of the window, by which a test knows its picture.
+    seq: usize,
     size: Option<[f32; 2]>,
     double: bool,
+    /// As if other devices had overwritten something.
+    lost: bool,
     /// Drawn since the request in this size: a card is placed by where its button was in the frame before.
     frames: u32,
     hits: Vec<Hit>,
@@ -50,25 +54,43 @@ pub(super) mod layout {
 
   struct Hit {
     key: String,
-    area: Hitbox,
+    area: Bounds<Pixels>,
     /// What the scrolled parts around it let through.
     clip: Bounds<Pixels>,
     cut: bool,
   }
 
+  /// The text a control shows, with the width that is taken beside it.
+  #[derive(Clone, Copy)]
+  pub enum Text<'a> {
+    /// None, or its tooltip tells it.
+    Told,
+    Line(&'a str, f32),
+    Wraps(&'a str, f32),
+  }
+
   const SETTLED: u32 = 2;
+  /// The side of the mark in the corner of the window.
+  const CORNER: f32 = 3.;
 
   thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
   }
 
-  /// Collects anew. `double`: with text at 200 %, else as before.
-  pub fn start(double: Option<bool>) {
-    let double = double.unwrap_or_else(|| FRAME.with_borrow(|f| f.as_ref().is_some_and(|f| f.double)));
+  /// Collects anew. `as_if`: with text at 200 %, and with lost edits, else as before.
+  pub fn start(as_if: Option<[bool; 2]>) {
+    let (seq, old) = FRAME.with_borrow(|f| f.as_ref().map_or((0, [false; 2]), |f| (f.seq, [f.double, f.lost])));
+    let [double, lost] = as_if.unwrap_or(old);
     FRAME.set(Some(Frame {
+      seq: seq + 1,
       double,
+      lost,
       ..Frame::default()
     }));
+  }
+
+  pub fn lost() -> bool {
+    FRAME.with_borrow(|f| f.as_ref().is_some_and(|f| f.lost))
   }
 
   pub fn active() -> bool {
@@ -91,39 +113,118 @@ pub(super) mod layout {
     })
   }
 
-  pub fn probe(key: String, border: f32, text: Option<String>) -> impl IntoElement {
-    canvas(
-      move |b, window, _| {
-        let cut = text.is_some_and(|text| {
-          let style = window.text_style();
-          let size = style.font_size.to_pixels(window.rem_size());
-          let run = style.to_run(text.len());
-          window.text_system().layout_line(text, size, &[run], None).width > b.size.width - px(2. * border)
-        });
-        let area = window.insert_hitbox(b, HitboxBehavior::Normal);
-        // a control that cuts off its own text is clipped inside its border
-        let clip = window.content_mask().bounds.dilate(px(border));
-        let hit = Hit { key, area, clip, cut };
-        FRAME.with_borrow_mut(|f| f.as_mut().unwrap().hits.push(hit));
-      },
-      |_, _, _, _| {},
-    )
-    .absolute()
-    .inset(px(-border))
+  /// The colour that stands for a number up to 511: no panel or text has one of them.
+  fn mark(n: usize) -> gpui::Rgba {
+    let level = |shift: usize| (16 + 32 * (n >> shift & 7)) as u32;
+    rgb(level(6) << 16 | level(3) << 8 | level(0))
   }
 
+  fn cuts(text: Text, inner: gpui::Size<Pixels>, window: &Window) -> bool {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let line = |text: &str| {
+      let run = style.to_run(text.len());
+      window
+        .text_system()
+        .layout_line(gpui::SharedString::from(text.to_owned()), size, &[run], None)
+    };
+    match text {
+      Text::Told => false,
+      Text::Line(text, beside) => {
+        let line = line(text);
+        line.width > inner.width - px(beside) || line.ascent + line.descent > inner.height
+      }
+      Text::Wraps(text, beside) => {
+        let words = text.split_whitespace();
+        words
+          .into_iter()
+          .any(|word| line(word).width > inner.width - px(beside))
+      }
+    }
+  }
+
+  /// Fills the control with its colour: what lies over it is seen in a picture of the window.
   pub fn button(
     d: gpui::Stateful<gpui::Div>,
     key: impl Into<String>,
     border: f32,
-    text: Option<&str>,
+    text: Text,
   ) -> gpui::Stateful<gpui::Div> {
-    d.when(active(), |d| {
-      d.child(probe(key.into(), border, text.map(str::to_owned)))
-    })
+    probe(d, key.into(), border, text, true)
+  }
+
+  /// A part around controls.
+  pub fn region(d: gpui::Stateful<gpui::Div>, key: impl Into<String>) -> gpui::Stateful<gpui::Div> {
+    probe(d, key.into(), 0., Text::Told, false)
+  }
+
+  fn probe(
+    d: gpui::Stateful<gpui::Div>,
+    key: String,
+    border: f32,
+    text: Text,
+    fills: bool,
+  ) -> gpui::Stateful<gpui::Div> {
+    if !active() {
+      return d;
+    }
+    let (words, beside, wraps) = match text {
+      Text::Told => (None, 0., false),
+      Text::Line(text, beside) => (Some(text.to_owned()), beside, false),
+      Text::Wraps(text, beside) => (Some(text.to_owned()), beside, true),
+    };
+    let probe = canvas(
+      move |b, window, _| {
+        let text = match &words {
+          None => Text::Told,
+          Some(text) if wraps => Text::Wraps(text, beside),
+          Some(text) => Text::Line(text, beside),
+        };
+        let inner = size(b.size.width - px(2. * border), b.size.height - px(2. * border));
+        // a control that cuts off its own text is clipped inside its border
+        let clip = window.content_mask().bounds.dilate(px(border));
+        let hit = Hit {
+          key,
+          area: b,
+          clip,
+          cut: cuts(text, inner, window),
+        };
+        FRAME.with_borrow_mut(|f| {
+          let hits = &mut f.as_mut().unwrap().hits;
+          hits.push(hit);
+          hits.len()
+        })
+      },
+      move |b, n, window, _| {
+        if fills {
+          window.paint_quad(fill(b, mark(n)));
+        }
+      },
+    );
+    d.child(probe.absolute().inset(px(-border)))
+  }
+
+  /// Over all the rest, once the frame is the one to read.
+  pub fn corner() -> impl IntoElement {
+    canvas(
+      |_, _, _| {},
+      |_, (), window, _| {
+        let seq = FRAME.with_borrow(|f| f.as_ref().filter(|f| f.frames >= SETTLED).map(|f| f.seq));
+        if let Some(seq) = seq {
+          let corner = Bounds::new(point(px(0.), px(0.)), size(px(CORNER), px(CORNER)));
+          window.paint_quad(fill(corner, mark(seq % 512)));
+        }
+      },
+    )
+    .absolute()
+    .size_0()
   }
 
   pub(super) fn read(viewer: &Viewer, window: &Window) -> Response {
+    let code = |n| {
+      let c = mark(n);
+      [c.r, c.g, c.b].map(|c| (c * 255.).round() as u8)
+    };
     FRAME.with_borrow(|f| {
       let Some(frame) = f else {
         return Response::err("no layout request");
@@ -131,18 +232,14 @@ pub(super) mod layout {
       if frame.frames < SETTLED {
         return Response::ok_with(json!({"size":null}));
       }
-      let mut controls = serde_json::Map::new();
-      for Hit { key, area, clip, cut } in &frame.hits {
-        let covered = !area.is_hovered_at(area.bounds.center(), window);
-        controls.insert(
-          key.clone(),
-          json!({"rect":rect(area.bounds), "clip":rect(*clip), "covered":covered, "cut":cut}),
+      let hits =
+        frame.hits.iter().enumerate().map(
+          |(i, h)| json!({"key":h.key, "rect":rect(h.area), "clip":rect(h.clip), "cut":h.cut, "mark":code(i + 1)}),
         );
-      }
-      let tree = viewer.tree_scroll.0.borrow();
       Response::ok_with(json!({
-        "size":frame.size, "controls":controls, "canvas":rect(viewer.canvas_bounds),
-        "sideways":tree.base_handle.max_offset().x > px(0.5),
+        "size":frame.size, "controls":hits.collect::<Vec<_>>(), "canvas":rect(viewer.canvas_bounds),
+        "corner":code(frame.seq % 512), "scale":window.scale_factor(),
+        "lang":format!("{:?}", viewer.lang), "rows":viewer.doc.as_ref().map(|d| d.tree.visible.len()),
       }))
     })
   }
@@ -662,9 +759,10 @@ impl Viewer {
       }
       #[cfg(gui_test)]
       Request::Layout { state, double, lost } => {
-        layout::start(Some(double));
+        layout::start(Some([double, lost]));
         self.close_card(cx);
         self.dismiss_settings();
+        self.tree_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.more = state == "more";
         self.hide_nav = state != "list";
         self.sync_open = state == "sync";
@@ -684,7 +782,6 @@ impl Viewer {
             return;
           }
         }
-        self.sync_label.can_mark_seen = lost;
         window.refresh();
         cx.notify();
         Response::ok()
