@@ -5872,15 +5872,16 @@ fn controls_kept_between_frames_show_every_change() {
   )
   .unwrap();
   let start = Instant::now();
-  while state(&mut c)["sync_state"] != "waiting" {
-    assert!(
-      start.elapsed() < QUICK,
-      "no waiting state: {}",
-      state(&mut c)["sync_state"]
-    );
+  // the title bar shows it a frame after the app knows it
+  loop {
+    let s = state(&mut c);
+    let bar = s["title_bar"].as_str().unwrap();
+    if bar.contains("state: Waiting") {
+      break;
+    }
+    assert!(start.elapsed() < QUICK, "sync is {}, shown is {bar}", s["sync_state"]);
     std::thread::sleep(Duration::from_millis(50));
   }
-  drawn(&mut c, "title_bar", "state: Waiting");
   stop(app, c);
 }
 
