@@ -29,9 +29,15 @@ impl Row {
   }
 }
 
+/// Rows made from the notebook so far, on screen or not.
+#[cfg(gui_test)]
+pub static WALKED: AtomicU64 = AtomicU64::new(0);
+
 pub fn rows(index: &NotebookIndex) -> Vec<Row> {
   let mut out = Vec::new();
   walk(&index.entries, 0, &mut out);
+  #[cfg(gui_test)]
+  WALKED.fetch_add(out.len() as u64, Ordering::Relaxed);
   out
 }
 

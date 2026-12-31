@@ -18,6 +18,9 @@ use oxnote_store::{FsStorage, Op, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "automation/counts.rs"]
+mod counts;
+
 const FIXTURE: &str = "../../testdata/onenote-rs/New Section 1.one";
 const DEVICE: &str = "00000000-0000-4000-8000-000000000001";
 const START: Duration = Duration::from_secs(60);

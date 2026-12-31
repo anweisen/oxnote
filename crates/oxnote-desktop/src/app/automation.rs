@@ -1132,6 +1132,9 @@ impl Viewer {
     {
       stats["built"] = json!([self.title_bar.built, self.tree_pane.built, self.dock.built]);
       stats["refreshes"] = json!(self.refreshes.read(_cx).0);
+      stats["canvas_draws"] = json!(a.frame_ms.len());
+      stats["tree_rows"] = json!(self.tree_rows_built);
+      stats["tree_walked"] = json!(tree::WALKED.load(std::sync::atomic::Ordering::Relaxed));
     }
     if reset {
       a.frame_ms.clear();

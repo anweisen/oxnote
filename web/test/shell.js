@@ -636,7 +636,9 @@ async function runCases(cases, tools) {
   await Promise.all(Array.from({ length: 6 }, next));
 }
 
-module.exports = (tools) => runCases({ "themes, dock positions, access and keyboard": workspaceChecks, ...cases }, tools);
+module.exports = (tools) => runCases({
+  "themes, dock positions, access and keyboard": workspaceChecks, ...cases, ...require("./counts.js"),
+}, tools);
 Object.assign(module.exports, { focused, list, painted, runCases, treeTexts, ops });
 
 async function workspaceChecks(page, { open, pickFolder, notebook, penStroke }) {
