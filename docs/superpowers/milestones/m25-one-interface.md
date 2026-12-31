@@ -33,18 +33,20 @@ Pressing every control found five mistakes that are repaired (2026-12-31):
   as the key does not reach the button, but it acts when the key goes down and a held Enter or Space chooses the same
   again; that goes with the shared choice (M25-4).
 
-The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-2, M26-3 and M18-17.
+The other mistakes are in `known` of `crates/oxnote-editor/contracts/controls.json` and in M25-3, M25-4, M26-3 and M18-17.
 
 ### M25-2 Values
 
 Status: open. Crate `oxnote-ui`; colours, sizes, motion and icon paths once, CSS and icons of the web generated, a guard
 against new values in the shells. The desktop's new dark theme is a commit of its own.
 
+### M25-3 Layout plan
+
+Status: open. Which regions, commands and overlays there are at which size is decided in Rust.
+
 Also decided once here, in the shared crate, not repaired per host before (found 2026-12-31 by pressing every control on
 both hosts; "keys" means Enter or Space on the control):
 
-- **Undo and Redo with nothing to undo or redo.** Desktop and web: both buttons look, press and take Tab as always and do
-  nothing. The menu of the page on the web does show them as off.
 - **Focus after the page list opens** (its button in the title bar). Desktop: stays on the button after keys, goes to the
   page after a click. Web: goes to the open page in the list.
 - **Focus after the sync panel opens** by "Show details". Desktop: goes back to the sync button after keys. Web: goes to
@@ -66,13 +68,14 @@ both hosts; "keys" means Enter or Space on the control):
 - **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of
   the ninth. Web: the row keeps room for its title.
 
-### M25-3 Layout plan
-
-Status: open. Which regions, commands and overlays there are at which size is decided in Rust.
-
 ### M25-4 Simple components and gallery
 
 Status: open. Button, toggle, choice, tooltip, menu, card, notice; tool bar and title bar are built from them.
+
+Decided once here as well:
+
+- **Undo and Redo with nothing to undo or redo.** Desktop and web: both buttons look, press and take Tab as always and do
+  nothing. The menu of the page on the web does show them as off.
 
 ### M25-5 Field, list row, dialog
 

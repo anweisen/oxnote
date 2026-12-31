@@ -151,3 +151,94 @@ with what the spec lists under "Settled before the code of a step".
 
 - [ ] Review by another provider over the whole range, `land.sh`-equivalent checks green, CI green.
 - [ ] M25-1 `done`, with the number of known errors found per host in one line. The tasks of step 2 are added to this plan.
+
+# Step 2: values (M25-2)
+
+**Goal:** colours, sizes, motion and icons have one definition in the shared crate `oxnote-ui`; the web's CSS and icons are generated from it, the desktop reads it.
+
+Settled for this step, where it differs from the spec or fills a gap:
+
+- **Generated at the build, not checked in.** `scripts/build-web.sh` writes `web/pkg/values.css` and `web/pkg/values.js` (ignored by git like the rest of `web/pkg`) with `cargo run -p oxnote-ui --example web -- web/pkg`. Nothing can be stale, so no check for it is needed, and `xtask` keeps compiling nothing but itself.
+- **No visible change in tasks 7 to 9.** Where the hosts differ today, both values stand in the crate with the host in their name. Task 10 removes the desktop's.
+- **The web's values win** where the hosts differ: its dark theme and icons are those the user has looked at last. The revision of the look (after step 5) can change every one of them in one place.
+- Focus rules and "off" states that M25-2 collected are behaviour, not values: they move to M25-3 (focus after opening and closing, Tab inside Settings, keys for every control, deep rows) and M25-4 (Undo and Redo with nothing to do).
+
+Constraints as above, but: product code changes. In addition:
+
+- Compared with `c632afea` by `scripts/measure.sh` before each merge that touches a running host: groups `start`, `panels`, `resize`. Web download, brotli: at most 1 kB more.
+- `oxnote-ui` depends on `oxnote-editor`, `oxnote-store` and `oxnote-i18n` at most; none of them on it; no platform crate (`CORE` in `xtask/src/layers.rs`).
+- Every UI task: look first at `~/.local/share/oxnote-ui-tools/.agents/skills` where it exists, and at `specs/2026-12-30-m20-motion-and-hints-design.md`.
+
+Review focus of this step:
+
+- The first picture before the generated CSS has arrived, or if it never does: no white flash in the dark theme, the start's error message stays readable. (Task 8)
+- `meta theme-color` and the page's colour in both themes, also after switching while the page is open. (Task 8)
+- A release archive or a cached build without the new files, or with those of another build. (Task 8)
+- Reduced motion, and a glyph that changes while it moves: same end picture as before. (Task 8, Task 9)
+- Selected, hovered, focused and disabled controls in the new dark theme: contrast at least 4.5 for text, 3 for icons and focus ring. (Task 10)
+
+### Task 7: The crate `oxnote-ui`
+
+**Files:**
+- Create: `crates/oxnote-ui/Cargo.toml`, `crates/oxnote-ui/src/lib.rs`
+- Move with their tests: `crates/oxnote-editor/src/{hint,motion,icons,menus}.rs` to `crates/oxnote-ui/src/`; `format::sync_action` with its tests from `crates/oxnote-i18n/src/format.rs` to `menus.rs`
+- Modify: `Cargo.toml`, `xtask/src/layers.rs` (`CORE`), `xtask/src/i18n.rs` (sources it reads), users in `oxnote-desktop` and `oxnote-web`, `README.md` (crate layout), `AGENTS.md`
+
+**Interfaces:**
+- Produces: `oxnote_ui::{hint, motion, icons, menus}` with the names of today; `oxnote_ui::menus::sync_action(lang: Lang, action: SyncAction) -> &'static str`.
+- `hint::By`, `Side` and `route::TouchMode` keep their meaning; `TouchMode` stays in the editor.
+
+- [ ] **Step 1:** Test in `layers.rs`: a made-up workspace in which `oxnote-editor` or `oxnote-i18n` depends on `oxnote-ui` is reported. See it fail, add the rule, see it pass.
+- [ ] **Step 2:** Move the files with `git mv`, no re-export in the editor left behind. `oxnote-i18n` loses its dependency on `oxnote-editor` if nothing else uses it.
+- [ ] **Step 3:** `cargo xtask ci`, web build. The wasm may not grow by more than 1 kB.
+- [ ] **Step 4:** Commit `refactor(ui): hints, motion, icons and menus have a crate of their own (M25-2)`.
+
+### Task 8: Values once, the web's are generated
+
+**Files:**
+- Create: `crates/oxnote-ui/src/values.rs`, `crates/oxnote-ui/src/web.rs`, `crates/oxnote-ui/examples/web.rs`
+- Modify: `crates/oxnote-ui/src/icons.rs`, `scripts/build-web.sh`, `web/shell.css`, `web/icons.js`, `web/menu.js`, `web/index.html`, `web/test/types.js`, `crates/oxnote-web/src/hint.rs` (its two tests that read `web/` go), `.github/workflows/release.yml` (both files must be there)
+
+**Interfaces:**
+- Produces in `values.rs`: `pub struct Rgba(pub u32)` (`0xrrggbbaa`); `pub struct Colors { rail, panel, raised, fg, dim, hover, sel, on, line, edge, accent, warn, bad, bad_fill, shade: Rgba, lift: Shadow }`; `pub const LIGHT: Colors`, `pub const DARK: Colors` with today's values of `web/shell.css`; `pub mod size` with `TARGET_MOUSE = 32.0`, `TARGET_TOUCH = 44.0`, `ROW = 26.0`, `ROW_TOUCH = 34.0`, `ICON = 18.0`, `RADIUS = 6.0`, `TEXT = 13.0` and what else is used in more than one place on either host; `pub fn contrast(a: Rgba, b: Rgba) -> f32` (WCAG).
+- Produces in `icons.rs`: `pub enum Icon` with one variant for each entry of `paths` in `web/icons.js`, `Icon::ALL`, `Icon::name(self) -> &'static str`, `Icon::path(self) -> &'static str`; the constants `TICK` to `GEAR` go.
+- Produces in `web.rs`: `pub fn css() -> String` (the custom properties of `:root` and `:root[data-theme="light"]`, colours, sizes, motion, hints and key caps, under the names of today), `pub fn js() -> String` (`export const PATHS`, `export const MOTION`, `export const LONG_PRESS_MS`).
+
+- [ ] **Step 1:** Save the computed values of today: a script in the scratch folder reads every custom property and each icon's `d` in both themes from the running page.
+- [ ] **Step 2:** Tests: names in `Icon::ALL` are unique and each path starts with `M`; `css()` has every property once per theme; `contrast` is 21 for black on white and 1 for equal colours; text on its grounds (`fg`, `dim`, `warn`, `bad`, `accent` on `panel`, `rail`, `raised`; `on` on `sel`) reaches 4.5, `edge` on `panel` 3. A pair of today that misses it is listed with its value in the test as known, not repaired here.
+- [ ] **Step 3:** Implement; `shell.css` and `icons.js` lose the definitions and keep the use. `values.css` is a `<link>` before `shell.css`, `values.js` a `modulepreload` like the other modules: nothing loads one after the other that loaded together before.
+- [ ] **Step 4:** The colours `index.html` needs before any file (`theme-color`) are written into it from nowhere else: a test in `web/test/shell.js` compares them with `--rail` of both themes.
+- [ ] **Step 5:** Step 1 again: no difference. Browser parts `shell`, `overlays`, `layout`, `language`, types; `scripts/measure.sh web` against `c632afea`, group `start`, both speeds. If the start is slower for the extra file, the build puts `values.css` in front of `shell.css` in one file instead.
+- [ ] **Step 6:** Commit `refactor(web): colours, sizes, motion and icons come from the shared crate (M25-2)`.
+
+### Task 9: The desktop reads the values, and nobody adds new ones
+
+**Files:**
+- Modify: `crates/oxnote-desktop/src/app/chrome.rs` (`Palette`, `icon`, `control`), `glyph.rs`, `card.rs`, `hints.rs`, `messages.rs`, `crates/oxnote-desktop/src/app.rs`
+- Create: `xtask/src/values.rs`; Modify: `xtask/src/{lib,main}.rs` (`ci`, `pre-commit`), `README.md`
+
+**Interfaces:**
+- Consumes: `values::{Colors, LIGHT, DARK, size}`, `Icon`.
+- Produces: `values::DESKTOP_DARK: Colors` and `icons::desktop_path(Icon) -> Option<&'static str>`, both only until Task 10; `Palette` is made from `Colors`; `cargo xtask values`.
+
+- [ ] **Step 1:** Save pictures of the window (both themes; plain, settings, sync menu, touch menu, narrow) from the GUI test image.
+- [ ] **Step 2:** `Palette::new(light)` takes its ten colours from `Colors`; `icon(id, ...)` takes an `Icon` instead of a string; the SVG documents are built once per icon and kept, not in each frame.
+- [ ] **Step 3:** The pictures are the same, byte for byte.
+- [ ] **Step 4:** `cargo xtask values` fails for a colour (`#rgb`, `rgb(`, `rgba(`, `hsl(`, `0xrrggbb` in a colour call) or icon path outside `oxnote-ui` in `web/*.{js,ts,css,html}` and `crates/oxnote-{desktop,web}/src`. Exceptions stand in a list with the reason (ink colours, the caption buttons of Windows, tests), and an unused exception fails. Tests: one made-up file for each kind, one comment that does not count.
+- [ ] **Step 5:** The job that runs for changes in `web/` alone runs it too (`gate` in `ci.yml`, beside `xtask i18n`).
+- [ ] **Step 6:** `scripts/measure.sh desktop` against `c632afea`, groups `start`, `panels`, `resize`.
+- [ ] **Step 7:** Commit `refactor(desktop): colours and icons come from the shared crate (M25-2)` and `test: no new colours or icons in the shells (M25-2)`.
+
+### Task 10: One dark theme and one set of icons
+
+**Files:**
+- Modify: `crates/oxnote-ui/src/{values,icons}.rs`, `crates/oxnote-desktop/src/app/chrome.rs`
+
+- [ ] **Step 1:** `DESKTOP_DARK` and `desktop_path` go; the desktop has `DARK`, the shared icons, their line of 1.7 and their size of 18 px. Selected controls use `on` on `sel` as on the web.
+- [ ] **Step 2:** The contrast test of Task 8 covers the pairs only the desktop uses. Pairs listed there as known are repaired here in `values.rs` for both hosts, as little as is needed.
+- [ ] **Step 3:** Layout and control tests of both hosts are green without a new `known` entry. Pictures of before and after, both themes, side by side for the user; they are not in the way of the merge.
+- [ ] **Step 4:** Commit `feat(desktop): the dark theme and icons of the web (M25-2)`.
+
+## Closing step 2
+
+- [ ] Review by another provider over the range; CI green; M25-2 `done`; the rows 6, 7 and 8 of the decision list go as far as they are decided once; the tasks of step 3 are added, with what the spec wants settled before.

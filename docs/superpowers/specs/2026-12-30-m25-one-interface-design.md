@@ -77,7 +77,7 @@ New crate `oxnote-ui`, free of platform code (in `CORE` of `xtask layers`), abov
 `SyncAction` moves with `menus` out of `oxnote-i18n`, or the two crates would need each other. `xtask layers` checks the direction, `xtask i18n` reads the new crate and `.ts`.
 
 1. **Values**: colours by role for both themes, spacing, radii, type, sizes for mouse and touch, shadows, motion, icon paths.
-   `cargo xtask ui` generates the CSS and icons of the web; `cargo xtask ci` fails if they are stale. Swift and Kotlin only when needed.
+   The build of the web generates its CSS and icons (not checked in, so never stale; changed 2026-12-31, was `cargo xtask ui`). Swift and Kotlin only when needed.
 2. **Layout plan** (decision 3).
 3. **State and rules of each surface**: page list, menus and cards, settings with search, sync panel, dialogs, notices, stack of overlays.
 4. **Components**: small typed states, not a general toolkit: identity, role, name, value, state, command. Sizes and motion come from the values.
