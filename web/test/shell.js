@@ -339,10 +339,14 @@ const cases = {
   },
 
   async "without its colours the page still says in both themes that it did not load"(page) {
-    for (const [theme, text] of [["dark", "rgb(255, 255, 255)"], ["light", "rgb(0, 0, 0)"]]) {
+    const gone = { status: 503, body: "" };
+    const startPage = { contentType: "text/html", body: "<!doctype html><title>Start</title>" };
+    for (const [theme, text, answer] of [
+      ["dark", "rgb(255, 255, 255)", gone], ["light", "rgb(0, 0, 0)", gone], ["dark", "rgb(255, 255, 255)", startPage],
+    ]) {
       const context = await page.context().browser().newContext({ colorScheme: theme });
       const tab = await context.newPage();
-      await tab.route("**/pkg/values.css", (route) => route.fulfill({ status: 503, body: "" }));
+      await tab.route("**/pkg/values.css", (route) => route.fulfill(answer));
       await tab.goto(page.url());
       await tab.locator("#failed").waitFor({ state: "visible" });
       // the browser paints the ground that goes with the scheme

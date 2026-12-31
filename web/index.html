@@ -68,7 +68,11 @@
   const styles = ["pkg/values.css", "shell.css"];
   const fetches = Promise.allSettled(
     [...styles, ...scripts].map((s) =>
-      fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))),
+      fetch(s, { cache: "no-cache" }).then((r) => {
+        // some servers answer a missing file with a page, which the browser refuses as a stylesheet too
+        const page = s.endsWith(".css") && !/^text\/css\b/i.test(r.headers.get("content-type") ?? "");
+        return r.ok && !page ? r.text() : Promise.reject(r.status);
+      }),
     ),
   );
   // the page cannot start: said by this document, with the two texts of pkg/failed.js, which needs nothing else
