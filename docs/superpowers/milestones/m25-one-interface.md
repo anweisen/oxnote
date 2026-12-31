@@ -79,7 +79,6 @@ both hosts; "keys" means Enter or Space on the control):
 ### M25-4 Simple components and gallery
 
 Status: open. Button, toggle, choice, tooltip, menu, card, notice; tool bar and title bar are built from them.
-The icons of the desktop are looked up by a hash of their path each time a control is built (`glyph.rs`): by `Icon` instead.
 
 Decided once here as well:
 

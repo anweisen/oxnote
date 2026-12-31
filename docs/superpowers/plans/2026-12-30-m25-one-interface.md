@@ -246,3 +246,97 @@ Done together with task 10 (2026-12-31): the desktop went to the shared values a
 ## Closing step 2
 
 - [ ] Review by another provider over the range; CI green; M25-2 `done`; the rows 6, 7 and 8 of the decision list go as far as they are decided once; the tasks of step 3 are added, with what the spec wants settled before.
+
+---
+
+# Step 3: layout plan (M25-3)
+
+**Goal:** what is shown at which window size is decided once in `oxnote_ui::layout`, and both hosts do the same with it.
+Each task ends in something a user sees, lands alone and is under half a day. Order: 11 and 14 can run side by side,
+then 12, 13, 15. One review at the end of the step.
+
+Of the constraints at the top, "no visible change" and "seen red once" were for step 1. Here the rules of `AGENTS.md`
+hold: only the test of a repaired mistake is seen red first.
+
+**The rules** (the numbers are the first version; the revision of the look can change each in one place). Lengths are
+logical px divided by the text scale, so that 200 % text acts like half the window. `page` is what is left for the
+canvas.
+
+| What | Rule |
+|---|---|
+| Page | at least 320 wide and 200 high beside whatever is open; what does not fit beside it lies over it |
+| Page list | beside the page from 672 on, width of the user (180 to 560, at most half the window, 248 if never changed); below that over the page, `min(304, 88 %)`, closed at the start, closes with a press outside or on a page |
+| Sync, settings of the desktop | beside the page from 960 on, 304 wide; below that over the page at the right; under 672 the whole window but the title bar |
+| List and panel together | if the page would get less than 320, the list gives way first: it closes and comes back when the panel closes |
+| Commands of the title bar | from 1120 on with text; from 672 on as icons with their hint; below that under "More", Undo and Redo stay in the bar as the last ones to go |
+| Title | shortens before any button goes, and goes before the window buttons, which never give way |
+| Tools | one row on both hosts, names from 1050 on, else icons; what does not fit scrolls and an arrow at the edge says so |
+| Notices | over the page at the bottom, at most 480 wide, never higher than 40 % of the page, on both hosts |
+| Emergency (page under 200 high with all this) | the open panel takes the whole window but the title bar and scrolls |
+
+`pub fn plan(input: Input) -> Plan` is plain data in and out, no state: `Input { width, height, text, touch, dock, list:
+List, panel: Option<Panel> }`, `Plan { list, panel, commands, tools, notices }` with small enums (`Beside(f32)`,
+`Over(f32)`, `Whole`, `Closed`; `Named`, `Icons`, `More`). It is asked in every frame: no allocation. The web gets the
+same numbers generated (`oxnote-ui/src/web.rs`): the first picture already has the right form, without waiting for wasm
+and without another request that holds it up.
+
+Checks of the step: unit tests of `plan` over all widths 240 to 3840 and the heights 320, 420, 568, 800, 1440, text 1,
+1.5, 2, both list states and panels: the page keeps its minimum or everything over it can be closed. The layout and
+control tests of both hosts: an entry of `known` that is repaired goes, none is added. A list of causes for every entry
+with file and line is in the notes of the supervisor.
+
+### Task 11: Nothing squeezes the page any more
+
+- [ ] `layout.rs` with the rules above and its tests; the desktop's `820`, `1454`, `tree` width and panel width come
+  from it.
+- [ ] Desktop: list, sync and settings lie over the page where the plan says so (reported by `lies_over`, so that
+  Windows cuts them out), the list closes with a press outside. The list's width can be dragged and is kept in the
+  settings, as on the web.
+- [ ] Desktop: notices lie over the page. The canvas keeps its origin and size when one comes.
+- [ ] Web: 60 rem, 42 rem and the widths of the list come from the same numbers.
+- [ ] Opening or closing the list during a stroke waits for its end, as today. Pen, scrolling and resizing are under the
+  strict speed rule: `resize` and `pen` before and after.
+- [ ] Commit `feat(ui): panels and the page list lie over the page when it gets narrow (M25-3)`.
+
+### Task 12: One set of bars
+
+- [ ] The commands go from text to icons to "More" on both hosts by the same rule; the web gets the "More" menu instead
+  of a second row, the desktop gets the icons between.
+- [ ] The tools are one row on the desktop too, with the arrows of the web; names by the plan.
+- [ ] Title and window buttons: the window buttons stay in the window at 320 px and 200 % text.
+- [ ] Commit `feat(ui): the bars give way in the same order everywhere (M25-3)`.
+
+### Task 13: Fingers hit what they aim at
+
+- [ ] With touch every control has an area of 44 px (glyphs keep their size), rows 34 px as today, with a mouse 32 px;
+  clear, notice and licence controls included; the web's `TARGET_TOUCH_WEB` goes. The desktop knows touch from the last
+  pointer that was used, and changes size only while nothing is pressed.
+- [ ] The areas that overlap today (list edge and section on top, clear button and field, arrow and name field) no
+  longer do.
+- [ ] Commit `feat(ui): controls are big enough for a finger (M25-3)`.
+
+### Task 14: The focus goes where one goes on
+
+One rule on both hosts: what opens by keys takes the focus (list: the open page's row; panel: its first control; menu:
+its first entry), what opens by a click leaves it on the page; what closes gives it back to the control that opened it
+after keys and to the page after a click. A press in the list leaves the focus in the list. A control that turns off
+gives the focus to the page.
+
+- [ ] The rule as a function in `oxnote-ui` with its cases in `contracts/`, used by both hosts; the nine known entries
+  of `controls.json` go.
+- [ ] Undo and Redo are off when there is nothing to undo or redo, on both hosts.
+- [ ] Desktop: Tab stays inside Settings while it covers the whole window, else it goes on.
+- [ ] Commit `feat(ui): the focus follows one rule everywhere (M25-3)`.
+
+### Task 15: Long titles and large text
+
+- [ ] A shortened title shows the whole one as a hint, on touch by a long press. Rows indent by 14 px up to the fourth
+  level and by 4 px after it, and a title keeps at least 96 px, on both hosts.
+- [ ] Desktop: text of 100, 125, 150 and 200 % in the settings (the web has the browser's), controls grow with it,
+  nothing is cut off.
+- [ ] Commit `feat(ui): long titles can be read and large text fits (M25-3)`.
+
+## Closing step 3
+
+- [ ] One review by another provider over the step; CI green; pictures of both hosts at 390, 768 and 1280 px side by
+  side for the user; M25-3 `done`; decisions 9 and following of the list that are decided once now are ticked.
