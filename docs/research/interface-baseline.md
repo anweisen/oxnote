@@ -238,12 +238,20 @@ hosts only roughly.
 | its missed frames | `many-30000` | 43 % | 49 % | 0 % |
 | opening the settings | `many-30000` | 155 / 206 | 196 / 283 | 21 / 35 |
 
-- **A running stroke is equal on both hosts** and hardly suffers from the slower processor: 0 to 0.7 % missed frames.
-- **Scrolling the list on the web is the worst row.** Its work is only about 4 ms a turn, and six times less processor
-  changes the times by nothing, so most of the wait is outside the page's own thread. Whether it is the drawing without a
-  graphics chip or something real is open: M26-1 has to measure it on a real one before and after.
-- **The first stroke on the web** waits 85 to 170 ms, most of it again not our work at full speed. Desktop: 16 to 19.
-- **The start on the web** is work of the page itself (about 0.9 of 1.0 s, cold), so that is ours to shorten.
+- **A running stroke is about as fast on both hosts**: medians of 23 ms on an empty page, 95 % 34 ms on the web and
+  30 ms on the desktop, 0 to 0.7 % missed frames. On the page with 20,000 strokes the desktop can show only 2,070 of
+  3,600 samples as ink of their own, so its times there are of those. A slower processor was tried on the web only and
+  hardly changes the stroke.
+- **Scrolling the list on the web misses the most frames**: 43 %, with a slowed processor 49 %. Its work is 4.2 ms for
+  each turn of the wheel that was sent, slowed 5.8 ms, which is half of the 8.3 ms between two turns. The browser joins
+  turns, so about 900 of 1,200 have a time, and several are on their way at once: the work cannot be taken off the
+  90 ms to find the rest. What the wait consists of is open (drawing without a graphics chip, or the page): M26-1 has
+  to measure it on a real one before and after.
+- **The first stroke on the web** waits 85 to 172 ms at full speed, with little work of the main thread in it (7 to
+  10 ms on the empty page). Desktop: 16 to 19.
+- **The first control that answers on the web**, cold, takes about 1.0 s, and the main thread is busy for 0.9 of it.
+  That includes what the browser itself does there, so it is the place to look, not yet proof that it is all ours. The
+  first picture is there after 0.35 s.
 - Numbers with a large ± (first strokes and first pictures on the web, 10 values each) are only an order of magnitude.
 
 ### Web, processor at full speed
