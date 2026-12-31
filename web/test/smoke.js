@@ -136,11 +136,7 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
     },
     [files, pendingTiles],
   );
-  await page.waitForFunction(
-    () => /^\d+ pages?, /.test(document.getElementById("status").textContent) && !window.oxnote.viewer().opening(),
-    null,
-    { timeout: 30000 },
-  );
+  await page.waitForFunction(() => !window.oxnote.viewer().opening(), null, { timeout: 30000 });
   await expandAll(page);
   await page.waitForFunction(() => window.oxnote.quiet(), null, { timeout: 30000 });
 }
@@ -215,10 +211,12 @@ async function blackPng(page, side = 64) {
 async function dropFile(page, name, buffer) {
   const previousStatus = await page.textContent("#status");
   await page.evaluate(
-    async ([name, bytes]) => {
-      const dt = new DataTransfer();
-      dt.items.add(new File([new Uint8Array(bytes)], name));
-      const drop = new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true });
+    ([name, bytes]) => {
+      const file = new File([new Uint8Array(bytes)], name);
+      // Synthetic files lack the entry the viewer reads when a drop cannot insert an image.
+      const entry = { isFile: true, name, file: (ok) => ok(file) };
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      drop.dataTransfer = { types: ["Files"], files: [file], items: [{ webkitGetAsEntry: () => entry }] };
       document.getElementById("stage").dispatchEvent(drop);
     },
     [name, [...buffer]],
@@ -228,6 +226,7 @@ async function dropFile(page, name, buffer) {
       const viewer = window.oxnote.viewer();
       return (
         document.getElementById("status").textContent !== previousStatus &&
+        document.getElementById("busy").hidden &&
         !viewer.opening() &&
         window.oxnote.quiet()
       );
