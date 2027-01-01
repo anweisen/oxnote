@@ -1472,6 +1472,20 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     await page.waitForFunction(() => window.oxnote.viewer().needs_tick());
   }
 
+  // `act` runs in the page as soon as text was typed that is not written yet. Half a second later it is in the log, and
+  // two steps of a test can be further apart than that on a busy machine
+  const onceTyped = (page, act) =>
+    page.evaluate(`{
+      const v = window.oxnote.viewer();
+      const waits = v.needs_tick;
+      v.needs_tick = function () {
+        if (!waits.call(this)) return false;
+        v.needs_tick = waits;
+        (${act})();
+        return true;
+      };
+    }`);
+
   const inFolder = async (page, s) => Object.values(await logs(page)).some((log) => log.includes(s));
 
   // another notebook, or the same one again, is opened with edits that were not saved
@@ -2361,8 +2375,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await loseId(page, 3);
       await page.evaluate(() => void window.oxnote.save(false));
       await page.waitForFunction(() => window.__held);
+      await onceTyped(page, () => window.__open());
       await type(page, "kept words");
-      await page.evaluate(() => window.__open());
       await page.waitForFunction(() => window.oxnote.viewer().paused());
       check(await page.evaluate(() => window.oxnote.viewer().needs_tick()), "text waits in the open box");
       await waitForWaitingNotice(page);
@@ -2742,9 +2756,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const box = await page.locator("#canvas").boundingBox();
       await page.mouse.dblclick(box.x + box.width * 0.6 + 6, box.y + box.height * 0.7 + 6);
       await page.waitForFunction(() => window.oxnote.viewer().editing_text());
-      await page.keyboard.type(" more");
-      await page.waitForFunction(() => window.oxnote.viewer().needs_tick());
-      await page.evaluate(() => window.oxnote.viewer().pause("away"));
+      await onceTyped(page, () => window.oxnote.viewer().pause("away"));
+      await page.keyboard.insertText(" more");
+      await page.waitForFunction(() => window.oxnote.viewer().paused());
       await theyWrite(page, [{ type: "delete_block", id: block.id }]);
       await loseId(page, 6);
       await saveNow(page);
@@ -2785,9 +2799,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const box = await page.locator("#canvas").boundingBox();
       await page.mouse.dblclick(box.x + box.width * 0.6 + 6, box.y + box.height * 0.7 + 6);
       await page.waitForFunction(() => window.oxnote.viewer().editing_text());
-      await page.keyboard.type(" and more");
-      await page.waitForFunction(() => window.oxnote.viewer().needs_tick());
-      await page.evaluate(() => window.oxnote.viewer().pause("the drive is away"));
+      await onceTyped(page, () => window.oxnote.viewer().pause("the drive is away"));
+      await page.keyboard.insertText(" and more");
+      await page.waitForFunction(() => window.oxnote.viewer().paused());
       check(await page.evaluate(() => window.oxnote.viewer().unsaved()), "text waits");
       await theyWrite(page, [{ type: "delete_block", id: block.id }]);
       await loseId(page, 6);

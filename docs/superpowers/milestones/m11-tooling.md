@@ -219,5 +219,21 @@ Also fixed: the desktop's work budgets counted the upload of the last drawn fram
 "The notebook still open was saved" (2026-12-31): the test read Save as soon as any message was there. It waits now until
 the folder is refused and Save is off. Opening, dropping a file, a stroke of the pen and the pages of a PDF are waited for
 by their state too, no longer by a fixed time.
+"The text went with its box" and "which stays until it is dismissed" (`tabs`, 2027-01-01): the test typed and paused the
+edits in a step of its own. Typed text is written to the log half a second after the last key, so a machine held up
+between the two had it stored before its box was deleted, and the notice is only for text that was not. Nothing was lost:
+the text is in the log in the folder, and the sync panel says "edit lost to a delete". The edits pause now in the same
+task that sees the text wait. With 900 ms between the steps the old test failed with the messages of CI, the new one
+passes; "dropped notice shown" and "text waits in the open box" had the same gap.
+"Resize inside" in `counts` (41 styles, at most 40, 2027-01-01): the pointer was still on the Sync button, which moves away
+with the width, and on a quick machine the scroll bars of an action before had not faded yet. Both are waited for now. It
+always is 30 styles and 110 calls since then, so its limits went down with it, from 40 to 37 and from 130 to 119: one more
+of either with each step is still too many.
+"New page" in `counts` (76 calls, at most 75, 2027-01-01): a page is laid out for 8 ms and then goes on in another call, and
+sometimes another frame, on a machine slowed down 8 times. No time passes inside a call into the viewer any more while the
+calls are counted. The limit is as before, and calls or frames more than that still fail.
+
+Not repaired: "stroke" and "stroke with a rest" in `counts` ask more often than the limit of 250 (up to 298) when four
+browsers run beside each other at low priority. The calls are made by timers while the test waits. Not seen on CI.
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
