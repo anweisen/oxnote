@@ -127,6 +127,24 @@ Entries of `known` in the layout that went: the close button outside of the wind
 (three entries), the gear of 28 px, the menu wider than the window at 200 % text. None is new; the entries of "More" and
 the two arrows are now named in those for menus and for buttons under a finger (28 and 40 px, 32 px, task 13).
 
+Speed (`90980686` against this task in turn, a page with few strokes and one with 20,000, drawn by the processor): nothing
+is slower beyond the distance of two equal builds. Median in ms, before / after; desktop 6 rounds, web 5:
+
+| What | desktop, few strokes | desktop, 20,000 | web, few strokes | web, 20,000 |
+| --- | ---: | ---: | ---: | ---: |
+| a sample of the pen | 23 / 23 | 23 / 23 | 23 / 22 | 22 / 23 |
+| the pen is lifted | 19 / 20 | 29 / 30 | 26 / 27 | 434 / 430 |
+| a wider window, no change of the layout | 10 / 10 | 16 / 17 | 34 / 36 | 216 / 217 |
+| 640 to 680 with the sync menu open | 8.3 / 8.8 | 8.2 / 8.4 | 48 / 26 | 110 / 24 |
+
+- On the web the step from 640 to 680 px was the expensive one, with 20,000 strokes 82 ms and now 25.
+- The first version cost the desktop 6 ms at 680 to 800 px, where the tools begin to scroll: that they do was seen in the
+  picture, and a second one had the arrows. It is now known before the first from the length of the row
+  (`Strip::scrolls`); the step takes what it took before (15 ms narrower, 9 wider). `counts.rs` has the case "resize to
+  arrows".
+- Left unclear on the desktop: 640 to 680 with few strokes and the menu open, 0.5 ms more (1.3 ms of work) in 6 rounds;
+  the version before the repair showed nothing there in 15. Also 640 to 680 with 20,000 strokes, 0.8 ms.
+
 Where the focus goes (done; the rule is `oxnote-ui/src/focus.rs`, its cases `contracts/focus.json`; web and desktop follow
 it, the same mistakes on both had been found by pressing every control):
 
