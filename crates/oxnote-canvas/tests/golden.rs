@@ -949,10 +949,10 @@ fn srgb_and_bgra_targets_match() {
   assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2), "{a:?} vs {b:?}");
 }
 
-/// For a host whose pictures are BGRA: the same pixels, without a pass over them, also with highlighter ink, which has a
-/// layer of its own, in a second frame from the page cache and after the view grew.
+/// A picture that is read back is the cached page itself while nothing lies above it: the same pixels as drawn onto a
+/// target, in both orders, also with highlighter ink, from the cache and after the view grew.
 #[test]
-fn a_bgra_canvas_gives_bgra_without_swapping() {
+fn a_bare_page_is_read_back_without_drawing_it_again() {
   let Some(gpu) = gpu() else { return };
   let (d, q) = (&gpu.device, &gpu.queue);
   let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
@@ -979,36 +979,36 @@ fn a_bgra_canvas_gives_bgra_without_swapping() {
       }),
     ),
   ]);
-  let draw = |format, bgra: bool| {
-    let options = CanvasOptions {
-      system_fonts: false,
-      ..Default::default()
-    };
-    let mut canvas = Canvas::with_options(d, q, format, options);
-    canvas.set_page(d, q, &p, &nb, &store);
-    let pictures = [(120, 80), (120, 80), (170, 90)].map(|size| {
-      let v = view(size, 1.0, Point::ZERO);
-      match bgra {
-        true => oxnote_canvas::render_step_to_bgra(d, q, &mut canvas, &v),
-        false => oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v),
-      }
-    });
-    (pictures, canvas.swapped_px())
+  let options = CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
   };
-  let (rgba, bgra) = (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm);
-  let (mut want, none) = draw(rgba, false);
-  let red = |px: &&[u8; 4]| px[0] > px[2];
-  assert!(want[0].as_chunks().0.iter().any(|px| red(&px)), "the order shows");
-  want
-    .iter_mut()
-    .flat_map(|p| p.as_chunks_mut::<4>().0)
-    .for_each(|px| px.swap(0, 2));
-  let (direct, swapped) = draw(bgra, true);
-  assert!(direct == want, "the same pixels");
-  assert_eq!([none, swapped], [0, 0]);
-  let (other, swapped) = draw(rgba, true);
-  assert!(other == want);
-  assert_eq!(swapped, 2 * 120 * 80 + 170 * 90);
+  let mut canvas = Canvas::with_options(d, q, FORMAT, options);
+  canvas.set_page(d, q, &p, &nb, &store);
+  // off the page, and yet above it
+  let far = oxnote_canvas::Preview {
+    tip: ink_tip(InkTool::Pen, Color::BLACK, 2.0),
+    at: Point::new(-500.0, -500.0),
+  };
+  for (size, sizes) in [((120, 80), 1), ((120, 80), 1), ((170, 90), 2), ((100, 90), 3)] {
+    let v = view(size, 1.0, Point::ZERO);
+    let before = canvas.composites();
+    let bare = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    let mut bgra = oxnote_canvas::render_step_to_bgra(d, q, &mut canvas, &v);
+    assert_eq!(canvas.composites(), before, "nothing above it at {size:?}");
+    assert_eq!(canvas.sampled_sizes(), sizes, "the pen does not wait at {size:?}");
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
+    assert!(bare == bgra, "the order at {size:?}");
+    assert!(
+      bare.as_chunks::<4>().0.iter().any(|px| px[0] != px[2]),
+      "the order shows"
+    );
+    canvas.set_preview(Some(far));
+    let drawn = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert_eq!(canvas.composites(), before + 1, "the preview is drawn");
+    assert!(drawn == bare, "the same picture at {size:?}");
+    canvas.set_preview(None);
+  }
 }
 
 #[test]

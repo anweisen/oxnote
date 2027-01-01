@@ -14,9 +14,6 @@ use crate::pen::PenInput;
 use crate::trace;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_step_to_bgra};
 
-/// That of GPUI's images: another order would have to be swapped in each picture, pixel by pixel.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
-
 pub struct ReadbackHost {
   gpu: Option<(Gpu, Canvas)>,
   image: Option<Arc<RenderImage>>,
@@ -52,7 +49,7 @@ impl ReadbackHost {
   fn ensure(&mut self) -> &mut (Gpu, Canvas) {
     self.gpu.get_or_insert_with(|| {
       let gpu = Gpu::new(&gpu::instance(wgpu::Backends::PRIMARY), None).expect("GPU for the canvas");
-      let canvas = new_canvas(&gpu.device, &gpu.queue, FORMAT);
+      let canvas = new_canvas(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
       (gpu, canvas)
     })
   }
@@ -114,6 +111,7 @@ impl Host for ReadbackHost {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
       canvas.time_gpu(&gpu.device, &gpu.queue, trace::on());
+      // GPUI images are BGRA
       let bytes = render_step_to_bgra(&gpu.device, &gpu.queue, canvas, view);
       if trace::on() {
         let frame = trace::Frame {

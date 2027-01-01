@@ -170,6 +170,14 @@ pub struct Renderer {
   page_patches: u64,
   /// Pixels those covered.
   patched_px: u64,
+  /// The picture is read back and not shown: with nothing above the page, its cache is as good as `target`.
+  pub read_back: bool,
+  /// The last frame left `target` as it was for that reason.
+  bare: bool,
+  composites: u64,
+  /// Sizes at which the page cache was read by a shader while pictures are read back. llvmpipe compiles for each size a
+  /// texture has at its first use, which takes 8 ms. A bare page would leave that to the first sample of a pen.
+  sampled: HashSet<(u32, u32)>,
   /// Draw only this much of the target for now, from its top left corner; `None` for all of it.
   pub part: Option<(u32, u32)>,
   /// The view scrolls: content ahead that is large is worth its memory.
@@ -2148,6 +2156,10 @@ impl RendererBuilder {
       page_renders: 0,
       page_patches: 0,
       patched_px: 0,
+      read_back: false,
+      bare: false,
+      composites: 0,
+      sampled: HashSet::new(),
       part: None,
       scrolling: false,
       dirty: None,
@@ -2221,6 +2233,19 @@ impl Renderer {
 
   pub fn patched_px(&self) -> u64 {
     self.patched_px
+  }
+
+  pub fn composites(&self) -> u64 {
+    self.composites
+  }
+
+  pub fn sampled_sizes(&self) -> usize {
+    self.sampled.len()
+  }
+
+  /// Where the last frame is instead of in its target. The alpha there means something else.
+  pub fn bare_page(&self) -> Option<&wgpu::Texture> {
+    self.cache.as_ref().filter(|_| self.bare).map(|c| &c.texture)
   }
 
   /// Whether only the part of the page that is on screen was drawn: the next frame at the same view draws the rest.
@@ -3596,7 +3621,19 @@ impl Renderer {
       }
       _ => None,
     };
-    {
+    let above = scene.is_some() && self.page.is_some() && {
+      let Overlay {
+        delta,
+        lifted: moved,
+        wet,
+        ..
+      } = &self.overlay;
+      lifted.is_some() || delta.len > self.places.ink_top || moved.len > 0 || wet.len > 0
+    };
+    self.bare = self.read_back && !above && self.mark.len == 0;
+    self.composites += u64::from(!self.bare);
+    let first = self.read_back && self.sampled.insert(size);
+    if !self.bare || first {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("oxnote overlays"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3615,6 +3652,9 @@ impl Renderer {
       });
       pass.set_pipeline(&self.blit);
       pass.set_bind_group(0, &self.cache.as_ref().expect("page cache").group, &[]);
+      if self.bare {
+        scissor(&mut pass, [0, 0, 1, 1]);
+      }
       pass.draw(0..3, 0..1);
       if scene.is_some() && self.page.is_some() {
         if let Some(lifted) = &lifted {

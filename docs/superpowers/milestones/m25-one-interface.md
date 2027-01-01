@@ -133,17 +133,27 @@ is slower beyond the distance of two equal builds. Median in ms, before / after;
 | What | desktop, few strokes | desktop, 20,000 | web, few strokes | web, 20,000 |
 | --- | ---: | ---: | ---: | ---: |
 | a sample of the pen | 23 / 23 | 23 / 23 | 23 / 22 | 22 / 23 |
-| the pen is lifted | 19 / 20 | 29 / 30 | 26 / 27 | 434 / 430 |
-| a wider window, no change of the layout | 10 / 10 | 16 / 17 | 34 / 36 | 216 / 217 |
-| 640 to 680 with the sync menu open | 8.3 / 8.8 | 8.2 / 8.4 | 48 / 26 | 110 / 24 |
+| the pen is lifted | 20 / 19 | 30 / 28 | 26 / 27 | 434 / 430 |
+| a wider window, no change of the layout | 9.9 / 9.0 | 16 / 15 | 34 / 36 | 216 / 217 |
+| 640 to 680 with the sync menu open | 8.4 / 7.3 | 8.2 / 8.2 | 48 / 26 | 110 / 24 |
 
 - On the web the step from 640 to 680 px was the expensive one, with 20,000 strokes 82 ms and now 25.
 - The first version cost the desktop 6 ms at 680 to 800 px, where the tools begin to scroll: that they do was seen in the
   picture, and a second one had the arrows. It is now known before the first from the length of the row
   (`Strip::scrolls`); the step takes what it took before (15 ms narrower, 9 wider). `counts.rs` has the case "resize to
   arrows".
-- Left unclear on the desktop: 640 to 680 with few strokes and the menu open, 0.5 ms more (1.3 ms of work) in 6 rounds;
-  the version before the repair showed nothing there in 15. Also 640 to 680 with 20,000 strokes, 0.8 ms.
+- Two steps from 640 to 680 px on the desktop were unclear (few strokes with the menu open, 20,000 strokes). The first had
+  no slowdown in 12 more rounds (8.3 / 8.3). The second had one of 0.3 ms: the tools in one row leave 38 px more of the page
+  to draw. It is now faster than before this task: 7.9 ms before, 7.1 after (8 rounds of 24 steps, 0.7 to 1.0 ms less, two
+  equal builds 0.1 apart).
+- What made room: a page with nothing above it is copied out of the cache of the canvas instead of being drawn once more,
+  and rows, colour order and alpha are done in one pass (`render_step_to_bgra`). Linux and macOS, where the window gets
+  the page as a picture; Windows and the web show the canvas itself and are not affected. 6 rounds of all steps and the pen
+  on both pages: nothing slower, a wider window 9.9 to 9.0 and 16 to 15 ms, a sample of the pen 23 / 23. One value is
+  unclear: few strokes, Settings open, 640 to 600, 0.4 ms more work on the main thread, the picture not later.
+- The software renderer compiles for 8 ms when a shader first reads a texture of a new size. The copy would have left that
+  to the first sample of the pen, so one pixel is drawn at each new size. Test: `a_bare_page_is_read_back_without_drawing_it_again`.
+  Not measured: a real GPU, macOS.
 
 Where the focus goes (done; the rule is `oxnote-ui/src/focus.rs`, its cases `contracts/focus.json`; web and desktop follow
 it, the same mistakes on both had been found by pressing every control):

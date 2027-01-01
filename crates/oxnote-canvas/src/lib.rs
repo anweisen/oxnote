@@ -156,7 +156,6 @@ pub struct Canvas {
   zoom_held: bool,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
-  swapped_px: u64,
   /// Decoded images `set_page` prepared lately.
   images: ImageCpuCache,
   /// On-demand images ([`CanvasOptions::async_images`]) the last frame was missing.
@@ -263,7 +262,6 @@ struct Added {
 }
 
 struct Readback {
-  #[cfg(target_os = "linux")]
   workers: usize,
   texture: wgpu::Texture,
   buffer: wgpu::Buffer,
@@ -346,7 +344,6 @@ impl Canvas {
       lifted_strokes: Vec::new(),
       lifted_current: HashMap::new(),
       readback: None,
-      swapped_px: 0,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       image_held: false,
       zoom_held: false,
@@ -1132,10 +1129,16 @@ impl Canvas {
     self.renderer.page_patches()
   }
 
-  /// Test hook: pixels read back in another order of the channels than asked for, which the processor had to change.
+  /// Test hook: how often the cached page was drawn onto a target, with what lies above it.
   #[doc(hidden)]
-  pub fn swapped_px(&self) -> u64 {
-    self.swapped_px
+  pub fn composites(&self) -> u64 {
+    self.renderer.composites()
+  }
+
+  /// Test hook: at how many sizes the cached page is ready to be drawn with something above it.
+  #[doc(hidden)]
+  pub fn sampled_sizes(&self) -> usize {
+    self.renderer.sampled_sizes()
   }
 
   /// Pixels drawn for those parts.
@@ -1947,7 +1950,7 @@ pub fn render_step_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &
   readback(device, queue, canvas, view, false)
 }
 
-/// As [`render_step_to_rgba`], with BGRA8 pixels. A canvas of a BGRA format has them so: nothing is left to swap.
+/// As [`render_step_to_rgba`], with BGRA8 pixels.
 pub fn render_step_to_bgra(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
   readback(device, queue, canvas, view, true)
 }
@@ -1968,11 +1971,41 @@ fn readback_workers(device: &wgpu::Device, bytes: usize) -> usize {
   1
 }
 
-#[cfg(target_os = "linux")]
-fn copy_rows(src: &[u8], stride: usize, dst: &mut [u8], width: usize, workers: usize) {
+#[cfg(not(target_os = "linux"))]
+fn readback_workers(_: &wgpu::Device, _: usize) -> usize {
+  1
+}
+
+/// What the pixels of a picture need on the way out of the buffer.
+#[derive(Clone, Copy, Default)]
+struct Change {
+  /// Red and blue change places.
+  swap: bool,
+  /// The page cache keeps something else in its alpha.
+  opaque: bool,
+}
+
+impl Change {
+  fn copy(self, from: &[u8], to: &mut [u8]) {
+    match (self.swap, self.opaque) {
+      (false, false) => to.copy_from_slice(from),
+      (true, false) => Self::each(from, to, |[r, g, b, a]| [b, g, r, a]),
+      (false, true) => Self::each(from, to, |[r, g, b, _]| [r, g, b, 255]),
+      (true, true) => Self::each(from, to, |[r, g, b, _]| [b, g, r, 255]),
+    }
+  }
+
+  fn each(from: &[u8], to: &mut [u8], f: impl Fn([u8; 4]) -> [u8; 4]) {
+    for (from, to) in from.as_chunks().0.iter().zip(to.as_chunks_mut().0) {
+      *to = f(*from);
+    }
+  }
+}
+
+fn copy_rows(src: &[u8], stride: usize, dst: &mut [u8], width: usize, workers: usize, change: Change) {
   let copy = |src: &[u8], dst: &mut [u8]| {
     for (from, to) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {
-      to.copy_from_slice(&from[..width]);
+      change.copy(&from[..width], to);
     }
   };
   if workers <= 1 || dst.is_empty() {
@@ -2000,40 +2033,41 @@ fn copy_rows(src: &[u8], stride: usize, dst: &mut [u8], width: usize, workers: u
   }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn readback_preserves_rows_across_worker_boundaries() {
   let src: Vec<_> = (0..13 * 16).map(|i| i as u8).collect();
-  for width in [12, 16] {
-    let expected: Vec<_> = src
+  for (width, swap, opaque) in [12, 16]
+    .into_iter()
+    .flat_map(|w| [(w, false, false), (w, true, false), (w, false, true), (w, true, true)])
+  {
+    let mut expected: Vec<_> = src
       .as_chunks::<16>()
       .0
       .iter()
       .flat_map(|row| &row[..width])
       .copied()
       .collect();
+    for px in expected.as_chunks_mut::<4>().0 {
+      if swap {
+        px.swap(0, 2);
+      }
+      if opaque {
+        px[3] = 255;
+      }
+    }
     for workers in [1, 2, 8, 16] {
       let mut dst = vec![0; expected.len()];
-      copy_rows(&src, 16, &mut dst, width, workers);
+      copy_rows(&src, 16, &mut dst, width, workers, Change { swap, opaque });
       assert_eq!(dst, expected);
     }
   }
 }
 
 impl Readback {
-  fn pixels(&self, data: &[u8]) -> Vec<u8> {
+  fn pixels(&self, data: &[u8], change: Change) -> Vec<u8> {
     let width = self.size.0 as usize * 4;
-    let len = width * self.size.1 as usize;
-    #[cfg(target_os = "linux")]
-    if self.workers > 1 {
-      let mut out = vec![0; len];
-      copy_rows(data, self.row as usize, &mut out, width, self.workers);
-      return out;
-    }
-    let mut out = Vec::with_capacity(len);
-    for row in data.chunks_exact(self.row as usize) {
-      out.extend_from_slice(&row[..width]);
-    }
+    let mut out = vec![0; width * self.size.1 as usize];
+    copy_rows(data, self.row as usize, &mut out, width, self.workers, change);
     out
   }
 }
@@ -2075,7 +2109,6 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
       mapped_at_creation: false,
     });
     canvas.readback = Some(Readback {
-      #[cfg(target_os = "linux")]
       workers: readback_workers(device, w as usize * h as usize * 4),
       texture,
       buffer,
@@ -2084,8 +2117,15 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
     });
   }
   let rb = canvas.readback.take().expect("readback resources");
+  canvas.renderer.read_back = true;
   canvas.render(device, queue, &rb.texture.create_view(&Default::default()), &view);
-  let (texture, buffer, row) = (&rb.texture, &rb.buffer, rb.row);
+  canvas.renderer.read_back = false;
+  let bare = canvas.renderer.bare_page();
+  let change = Change {
+    swap: bgra != to_bgra,
+    opaque: bare.is_some(),
+  };
+  let (texture, buffer, row) = (bare.unwrap_or(&rb.texture), &rb.buffer, rb.row);
   let mut encoder = device.create_command_encoder(&Default::default());
   encoder.copy_texture_to_buffer(
     texture.as_image_copy(),
@@ -2107,15 +2147,9 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
   let slice = buffer.slice(..);
   slice.map_async(wgpu::MapMode::Read, |_| {});
   let _ = device.poll(wgpu::PollType::wait_indefinitely());
-  let mut out = rb.pixels(&slice.get_mapped_range().expect("readback buffer mapped"));
+  let out = rb.pixels(&slice.get_mapped_range().expect("readback buffer mapped"), change);
   buffer.unmap();
   canvas.readback = Some(rb);
-  if bgra != to_bgra {
-    canvas.swapped_px += u64::from(w) * u64::from(h);
-    for px in out.as_chunks_mut::<4>().0 {
-      px.swap(0, 2);
-    }
-  }
   out
 }
 
