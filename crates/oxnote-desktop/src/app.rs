@@ -33,6 +33,7 @@ use oxnote_ui::bars::Command;
 use oxnote_ui::focus::{Event, Goes, goes};
 use oxnote_ui::hint::Side;
 use oxnote_ui::layout::{self, Labels, List, Place as Spot, Plan};
+use oxnote_ui::targets::Targets;
 use oxnote_ui::values::size;
 use press::OnPress;
 
@@ -283,6 +284,10 @@ struct Viewer {
   list_edge: Option<Pixels>,
   /// What the layout was asked with last.
   around_page: layout::Input,
+  /// Active control sizes (mouse/pen vs finger) and deferred switches while pressed.
+  targets: Targets,
+  /// Any mouse or touch button currently down in the GPUI window.
+  mouse_pressed: bool,
   sync_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   nav_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   /// The page list where it was drawn last.
@@ -1477,6 +1482,7 @@ impl Viewer {
   /// Lays out what came or went around the canvas, but not while the canvas is touched: it would shrink or move under
   /// the pointer, or something would lie down on what is drawn.
   fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.targets.settle(self.pointer_pressed());
     let now = self.around_page(window);
     self.list = layout::kept(now);
     self.around_page = now;
@@ -1538,6 +1544,7 @@ impl Viewer {
         let touched = this.update_in(cx, |this, window, cx| {
           this.settle_scheduled = this.touched();
           if !this.settle_scheduled {
+            this.targets.settle(this.pointer_pressed());
             for command in std::mem::take(&mut this.layout_commands) {
               command(this, window, cx);
             }
@@ -1959,6 +1966,23 @@ impl Viewer {
   fn touched(&self) -> bool {
     let pressed = self.pen_state().router.borrow().pressed();
     pressed || self.inking || self.drag.is_some() || self.gestures.active(Instant::now())
+  }
+
+  /// Whether any pointer is currently pressed anywhere in the window.
+  pub(super) fn pointer_pressed(&self) -> bool {
+    self.mouse_pressed || self.touched() || self.list_edge.is_some()
+  }
+
+  fn see_pointer(&mut self, by: oxnote_ui::hint::By, pressed: bool, cx: &mut Context<Self>) {
+    if self.targets.see(by, pressed) {
+      cx.notify();
+    }
+  }
+
+  fn settle_targets(&mut self, cx: &mut Context<Self>) {
+    if self.targets.settle(self.pointer_pressed()) {
+      cx.notify();
+    }
   }
 
   /// Whether nothing is being done to the page or the view, nor waits for the next paint.
@@ -2502,6 +2526,12 @@ impl Viewer {
     }
     match e {
       PenEvent::Down(kind, sample) => {
+        let by = match kind {
+          PointerKind::Touch => oxnote_ui::hint::By::Finger,
+          PointerKind::Pen | PointerKind::Eraser => oxnote_ui::hint::By::Pen,
+          PointerKind::Mouse => oxnote_ui::hint::By::Mouse,
+        };
+        self.see_pointer(by, true, cx);
         self.text_selecting = false;
         self.tool_keys.used();
         self.dismiss_tooltip(cx);
@@ -2567,6 +2597,7 @@ impl Viewer {
       }
       PenEvent::Up => {
         self.inking = false;
+        self.settle_targets(cx);
         if std::mem::take(&mut self.text_selecting) {
           return;
         }
@@ -2580,6 +2611,7 @@ impl Viewer {
       }
       PenEvent::UpAt(t_ms) => {
         self.inking = false;
+        self.settle_targets(cx);
         if std::mem::take(&mut self.text_selecting) {
           return;
         }
@@ -2593,6 +2625,7 @@ impl Viewer {
       }
       PenEvent::PalmCancel => {
         self.inking = false;
+        self.settle_targets(cx);
         if std::mem::take(&mut self.text_selecting) {
           return;
         }
@@ -2606,6 +2639,7 @@ impl Viewer {
       }
       PenEvent::Cancel => {
         self.inking = false;
+        self.settle_targets(cx);
         if std::mem::take(&mut self.text_selecting) {
           return;
         }
@@ -2621,6 +2655,7 @@ impl Viewer {
         at,
         t_ms,
       } => {
+        self.see_pointer(oxnote_ui::hint::By::Finger, true, cx);
         if self.settings_open {
           self.dismiss_for_canvas();
         }
@@ -2631,6 +2666,7 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Release { t_ms } => {
+        self.settle_targets(cx);
         self.nav.release(t_ms);
         if self.nav.animating() {
           self.mark_input("fling");
@@ -2670,13 +2706,16 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Erases(on) => {
+        self.see_pointer(oxnote_ui::hint::By::Pen, self.pointer_pressed(), cx);
         self.pen_erases = on;
         cx.notify();
       }
       PenEvent::Retract(since) => {
         self.command(cx, msg::hand_ink_not_removed, |ed| ed.retract_touch(since).map(drop));
       }
-      PenEvent::PenSeen => {}
+      PenEvent::PenSeen => {
+        self.see_pointer(oxnote_ui::hint::By::Pen, self.pointer_pressed(), cx);
+      }
     }
   }
 
@@ -3495,6 +3534,7 @@ impl Viewer {
           .aria_label(format::pressure(self.lang, opt.response))
           .aria_selected(selected)
           .w_full()
+          .min_h(px(p.target))
           .px(px(10.0))
           .py(px(8.0))
           .rounded_md()
@@ -3615,7 +3655,7 @@ impl Viewer {
                       (TouchMode::Pan, "settings-touch-pan"),
                     ]
                     .map(|(mode, id)| {
-                      Palette::wraps(p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode))
+                      p.wraps(p.toggle(id, format::touch_mode_label(self.lang, mode), current_touch == mode))
                         .map(|d| {
                           #[cfg(gui_test)]
                           let d = {
@@ -3741,11 +3781,10 @@ impl Viewer {
               .child(msg::sync(self.lang)),
           )
           .child(hints::hinted(
-            // big enough for a finger, in the corner
             p.button("close-sync", "")
               .aria_label(msg::close_sync(self.lang))
               .track_focus(&self.sync_close_focus)
-              .size(px(size::TARGET_TOUCH))
+              .size(px(p.target))
               .px_0()
               .mt(px(-8.))
               .mr(px(-8.))
@@ -4420,7 +4459,7 @@ impl Viewer {
     let label = format::tool(s.lang, tool);
     let compact = s.labels == Labels::Icons;
     let index = TOOLS.iter().position(|t| *t == tool).unwrap();
-    let button = Palette::new(s.light)
+    let button = Palette::new(s.light, s.finger)
       .toggle(
         id,
         if tool == Some(Tool::Eraser) && s.shown != s.tool {
@@ -4559,7 +4598,7 @@ impl Viewer {
   /// The tools and what the pen has to choose, in one row or column. What does not fit scrolls, by the wheel and by two
   /// buttons at its end.
   fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, focus) = (Palette::new(s.light), &self.strip.focus[TOOLS.len()..]);
+    let (p, focus) = (Palette::new(s.light, s.finger), &self.strip.focus[TOOLS.len()..]);
     let side = s.place != Dock::Top;
     let tips = chrome::hint_side(s.place);
     let mut names = Vec::new();
@@ -4580,19 +4619,30 @@ impl Viewer {
               .aria_label(format::color(s.lang, color))
               .aria_selected(chosen.color == color)
               .flex_none()
-              .focus_visible(move |s| s.bg(rgb(p.accent)))
-              .p(px(2.0))
+              .size(px(p.target))
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(px(size::RADIUS))
               .border_2()
-              .border_color(rgb(ring))
-              .rounded_full()
+              .border_color(rgba(0))
+              .focus_visible(move |s| s.border_color(rgb(p.accent)))
+              .hover(move |s| s.bg(rgb(p.hover)))
               .cursor_pointer()
               .child(
                 div()
-                  .size(px(18.0))
+                  .p(px(2.0))
+                  .border_2()
+                  .border_color(rgb(ring))
                   .rounded_full()
-                  .border_1()
-                  .border_color(rgb(p.edge))
-                  .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
+                  .child(
+                    div()
+                      .size(px(18.0))
+                      .rounded_full()
+                      .border_1()
+                      .border_color(rgb(p.edge))
+                      .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
+                  ),
               )
               .on_press(
                 format_args!("color:{i}"),
@@ -4624,7 +4674,7 @@ impl Viewer {
               .border_2()
               .border_color(rgba(0))
               .focus_visible(move |s| s.border_color(rgb(p.accent)))
-              .size(px(26.0))
+              .size(px(p.target))
               .flex()
               .items_center()
               .justify_center()
@@ -4719,7 +4769,7 @@ impl Viewer {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
+        .size(px(p.target))
         .rounded(px(size::RADIUS))
         .cursor_pointer()
         .border_2()
@@ -4782,7 +4832,7 @@ impl Viewer {
       })
       .child(strip)
       .child(told.absolute().size_0())
-      .child(self.strip.probe(side, s.labels, cx))
+      .child(self.strip.probe(side, s.labels, s.finger, cx))
       .when(s.scrolls, |d| {
         d.child(self.strip_arrow("previous", s, cx))
           .child(self.strip_arrow("next", s, cx))
@@ -5005,10 +5055,11 @@ impl Viewer {
         cx.notify();
       }
     };
+    let row_h = size::TARGET_MOUSE.max(self.targets.row());
     div()
       .id(("row", i))
       .w_full()
-      .h(px(32.))
+      .h(px(row_h))
       .flex()
       .items_center()
       .pl(px(4. + 14. * row.depth.min(8) as f32))
@@ -5056,7 +5107,7 @@ impl Viewer {
           .flex_1()
           .min_w_0()
           .truncate()
-          .line_height(px(28.))
+          .line_height(px(row_h - 4.))
           .border_2()
           .border_color(if focused { rgb(p.accent) } else { rgba(0) })
           .rounded(px(4.))
@@ -5202,6 +5253,8 @@ impl Render for Viewer {
       // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+        this.mouse_pressed = true;
+        this.see_pointer(pointed_by(window), true, cx);
         this.title_drag.set(false);
         this.dismiss_tooltip(cx);
         // fingers that press do not pan
@@ -5233,22 +5286,32 @@ impl Render for Viewer {
           }
         }
       }))
-      .capture_any_mouse_up(cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)))
+      .capture_any_mouse_up(cx.listener(|this, _, window, cx| {
+        this.mouse_pressed = false;
+        this.settle_targets(cx);
+        this.released_beside_canvas(window, cx);
+      }))
       .on_mouse_up_out(
         MouseButton::Left,
-        cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)),
+        cx.listener(|this, _, window, cx| {
+          this.mouse_pressed = false;
+          this.settle_targets(cx);
+          this.released_beside_canvas(window, cx);
+        }),
       )
-      .when(self.card.long_press.is_some(), |d| {
-        d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
-          if this
+      .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+        let down = e.pressed_button.is_some();
+        this.mouse_pressed = down;
+        this.see_pointer(pointed_by(window), down || this.pointer_pressed(), cx);
+        if this.card.long_press.is_some()
+          && this
             .card
             .origin
             .is_some_and(|p| (p.x - e.position.x).abs().max((p.y - e.position.y).abs()) > px(8.))
-          {
-            this.cancel_card_long_press();
-          }
-        }))
-      })
+        {
+          this.cancel_card_long_press();
+        }
+      }))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
         this.keep_touch_strokes();
         this.dismiss_tooltip(cx);
@@ -5562,6 +5625,8 @@ pub fn run(mut opts: Options) {
               list: List::default(),
               list_edge: None,
               around_page: layout::Input::default(),
+              targets: Targets::new(false),
+              mouse_pressed: false,
               list_bounds: Rc::default(),
               messages_bounds: Rc::default(),
               sync_button: Rc::default(),
@@ -5769,6 +5834,8 @@ pub fn run(mut opts: Options) {
               let active = window.is_window_active() || this.automation.is_some();
               if !window.is_window_active() {
                 this.commands.cancel_all_repeats();
+                this.mouse_pressed = false;
+                this.settle_targets(cx);
               }
               this.activation_changed(active, window, cx);
               if this.automation.is_none() {

@@ -309,12 +309,12 @@ with file and line is in the notes of the supervisor.
 
 ### Task 13: Fingers hit what they aim at
 
-- [ ] With touch every control has an area of 44 px (glyphs keep their size), rows 34 px as today, with a mouse 32 px;
+- [x] With touch every control has an area of 44 px (glyphs keep their size), rows 34 px as today, with a mouse 32 px;
   clear, notice and licence controls included; the web's `TARGET_TOUCH_WEB` goes. The desktop knows touch from the last
   pointer that was used, and changes size only while nothing is pressed.
-- [ ] The areas that overlap today (list edge and section on top, clear button and field, arrow and name field) no
+- [x] The areas that overlap today (list edge and section on top, clear button and field, arrow and name field) no
   longer do.
-- [ ] Commit `feat(ui): controls are big enough for a finger (M25-3)`.
+- [x] Commit `feat(ui): controls are big enough for a finger (M25-3)`.
 
 ### Task 14: The focus goes where one goes on
 

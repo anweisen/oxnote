@@ -859,7 +859,7 @@ mod tests {
 
   #[test]
   fn glyphs_skip_when_reduced_motion_or_inking_and_settle_at_deadline() {
-    let p = Palette::new(true);
+    let p = Palette::new(true, false);
     let t0 = Instant::now();
     let mut g = Glyphs::default();
     // No animation during a stroke

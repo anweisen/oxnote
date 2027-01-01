@@ -698,7 +698,7 @@ async function press(page, how, control, el, { touches, value }) {
   } else {
     const at = await point();
     // where the menu would be hidden by its own hint or a row by the pointer
-    await page.mouse.move(at[0], at[1]);
+    if (!TOUCH.includes(how)) await page.mouse.move(at[0], at[1]);
     await watch();
     if (how === "click") await page.mouse.click(...at);
     else if (how === "right") await page.mouse.click(...at, { button: "right" });

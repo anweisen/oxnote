@@ -66,11 +66,12 @@ mod tests {
   use super::*;
   use crate::layout::{Input, plan};
 
-  fn at(width: f32, text: f32) -> [Labels; 8] {
+  fn at(width: f32, text: f32, touch: bool) -> [Labels; 8] {
     let plan = plan(Input {
       width,
       height: 800.,
       text,
+      touch,
       ..Input::default()
     });
     Command::ALL.map(|c| plan.command(c))
@@ -80,14 +81,22 @@ mod tests {
   fn commands_give_way_from_names_to_icons_to_more() {
     use Labels::*;
     for text in [1., 1.5, 2.] {
-      let at = |width: f32| at(width * text, text);
+      let at = |width: f32| at(width * text, text, false);
       assert_eq!(at(1121.), [Named, Named, Named, Named, Named, Icons, Icons, Icons]);
       assert_eq!(at(1120.), [Icons; 8]);
       assert_eq!(at(673.), [Icons; 8]);
       assert_eq!(at(672.), [More, More, More, More, More, Icons, Icons, More]);
       assert_eq!(at(360.), at(672.));
       assert_eq!(at(359.), [More; 8]);
+      let touch = |width: f32| at_touch(width * text, text);
+      assert_eq!(touch(448.), [More, More, More, More, More, Icons, Icons, More]);
+      assert_eq!(touch(447.), [More; 8]);
+      assert_eq!(touch(390.), [More; 8]);
     }
+  }
+
+  fn at_touch(width: f32, text: f32) -> [Labels; 8] {
+    at(width, text, true)
   }
 
   #[test]
@@ -97,13 +106,15 @@ mod tests {
       Labels::Icons => 1,
       Labels::Named => 2,
     };
-    for text in [1., 1.5, 2.] {
-      for width in 240..3840 {
-        let [narrow, wide] = [0., 1.].map(|more| at(width as f32 + more, text));
-        assert!(
-          narrow.iter().zip(&wide).all(|(a, b)| room(a) <= room(b)),
-          "{width} at {text}"
-        );
+    for touch in [false, true] {
+      for text in [1., 1.5, 2.] {
+        for width in 240..3840 {
+          let [narrow, wide] = [0., 1.].map(|more| at(width as f32 + more, text, touch));
+          assert!(
+            narrow.iter().zip(&wide).all(|(a, b)| room(a) <= room(b)),
+            "{width} at {text} (touch={touch})"
+          );
+        }
       }
     }
   }

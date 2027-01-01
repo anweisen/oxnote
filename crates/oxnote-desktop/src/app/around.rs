@@ -13,15 +13,17 @@ impl Viewer {
     let size = window.viewport_size();
     let (width, height) = (f32::from(size.width), f32::from(size.height));
     let appearance = &self.settings_file.appearance;
-    let tools = chrome::dock_thickness(appearance.dock);
+    let touch = self.targets.touch();
+    let tools = chrome::dock_thickness(appearance.dock, touch);
     let top = appearance.dock == Dock::Top;
     let more = self.more && layout::commands(width, 1.) == Labels::More;
     layout::Input {
       width,
       height,
       text: 1.,
+      touch,
       beside: if top { 0. } else { tools },
-      above: chrome::TITLE_HEIGHT + if top { tools } else { 0. } + if more { chrome::MORE_HEIGHT } else { 0. },
+      above: self.targets.title_height() + if top { tools } else { 0. } + if more { self.targets.target() } else { 0. },
       list: List {
         width: appearance.list,
         ..self.list
@@ -152,6 +154,7 @@ impl Viewer {
   pub(super) fn let_list_go(&mut self, cx: &mut Context<Self>) {
     if self.list_edge.take().is_some() {
       self.settings_file.save(&self.settings);
+      self.targets.settle(self.pointer_pressed());
       cx.notify();
     }
   }
@@ -200,7 +203,9 @@ impl Viewer {
       })
       .when_some(a.close_error.clone(), |d, message| {
         let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
-        let button = Palette::wraps(p.button("give-up", msg::close_lose(self.lang))).on_press("give-up", give_up);
+        let button = p
+          .wraps(p.button("give-up", msg::close_lose(self.lang)))
+          .on_press("give-up", give_up);
         #[cfg(gui_test)]
         let button = automation::layout::button(button, "give-up", 2., automation::layout::Text::Told); // i18n-ok: control id
         d.child(

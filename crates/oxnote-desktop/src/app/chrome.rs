@@ -2,6 +2,7 @@ use super::hints::hinted;
 use super::*;
 use gpui::{ScrollHandle, Transformation, WindowControlArea, radians};
 use oxnote_ui::icons::{self, Icon};
+use oxnote_ui::targets::Targets;
 use oxnote_ui::values::{DARK, LIGHT, size};
 
 /// Room for the thickest stroke sample and its outline: the dock keeps its size whatever the pen is.
@@ -28,6 +29,8 @@ pub(super) struct Palette {
   pub on: u32,
   pub warning: u32,
   pub bad: u32,
+  /// Smallest side of a control in logical pixels (mouse or finger).
+  pub target: f32,
 }
 
 /// A piece of the window that is built again only when its state changes, else shown as it was. What it draws comes
@@ -158,6 +161,7 @@ impl SyncButton {
 pub(super) struct TitleState {
   pub lang: Lang,
   light: bool,
+  touch: bool,
   nav: bool,
   /// Only what is said there of the commands.
   plan: Plan,
@@ -181,6 +185,7 @@ pub(super) struct TitleState {
 pub(super) struct TreeState {
   pub lang: Lang,
   light: bool,
+  touch: bool,
   width: f32,
   open: bool,
   /// Which tree, and what it was changed to last.
@@ -200,6 +205,7 @@ pub(super) struct TreeState {
 pub(super) struct DockState {
   pub lang: Lang,
   pub light: bool,
+  pub finger: bool,
   pub place: Dock,
   /// Of the tools.
   pub labels: Labels,
@@ -223,7 +229,7 @@ pub(super) struct Strip {
   /// The one that was scrolled into view.
   focused: Option<usize>,
   scrolls: Rc<Cell<bool>>,
-  measured: Rc<Cell<Option<Measured>>>,
+  measured: Rc<Cell<[Option<Measured>; 2]>>,
 }
 
 /// The row of the tools in the last frame, along its direction.
@@ -262,8 +268,8 @@ impl Strip {
 
   /// Whether the row has to scroll in a window of this size. Known before it is drawn while only the size is new: to
   /// find out from the picture costs a second one.
-  fn scrolls(&self, side: bool, labels: Labels, window: gpui::Size<Pixels>) -> bool {
-    let measured = self.measured.get();
+  fn scrolls(&self, side: bool, labels: Labels, touch: bool, window: gpui::Size<Pixels>) -> bool {
+    let measured = self.measured.get()[usize::from(touch)];
     if let Some(m) = measured.filter(|m| (m.side, m.labels) == (side, labels)) {
       let all = if side { window.height } else { window.width };
       self.scrolls.set(m.length > all - m.beside);
@@ -273,7 +279,7 @@ impl Strip {
 
   /// Measures the row in the dock, in which it is the first child. Another answer than the one drawn changes the next
   /// frame.
-  pub fn probe(&self, side: bool, labels: Labels, cx: &Context<Viewer>) -> impl IntoElement + use<> {
+  pub fn probe(&self, side: bool, labels: Labels, touch: bool, cx: &Context<Viewer>) -> impl IntoElement + use<> {
     let (scroll, scrolls, viewer) = (self.scroll.clone(), self.scrolls.clone(), cx.weak_entity());
     let measured = self.measured.clone();
     canvas(
@@ -288,12 +294,14 @@ impl Strip {
           true => (last.bottom() - first.top(), dock.size.height - px(8.), all.height),
           false => (last.right() - first.left(), dock.size.width - px(16.), all.width),
         };
-        measured.set(Some(Measured {
+        let mut slots = measured.get();
+        slots[usize::from(touch)] = Some(Measured {
           side,
           labels,
           length,
           beside: all - room,
-        }));
+        });
+        measured.set(slots);
         let more = length > room;
         if scrolls.replace(more) != more {
           window.on_next_frame(move |_, cx| {
@@ -309,10 +317,6 @@ impl Strip {
     .size_full()
   }
 }
-
-pub(super) const TITLE_HEIGHT: f32 = 36.;
-/// The row of the commands under "More" in a window that is wide enough for one.
-pub(super) const MORE_HEIGHT: f32 = 32.;
 
 /// Tooltips open towards the page.
 pub(super) fn hint_side(dock: Dock) -> Side {
@@ -332,9 +336,9 @@ const CAPTION: [WindowControlArea; 4] = [
 ];
 
 /// Of the tools: their width beside the canvas, their height above it.
-pub(super) fn dock_thickness(place: Dock) -> f32 {
+pub(super) fn dock_thickness(place: Dock, touch: bool) -> f32 {
   match place {
-    Dock::Top => 40.,
+    Dock::Top => Targets::new(touch).dock_height(),
     _ => 96.,
   }
 }
@@ -344,7 +348,7 @@ impl PartState for TitleState {
     gpui::StyleRefinement::default()
       .flex_none()
       .w_full()
-      .h(px(TITLE_HEIGHT))
+      .h(px(Targets::new(self.touch).title_height()))
   }
 }
 
@@ -356,7 +360,7 @@ impl PartState for TreeState {
 
 impl DockState {
   pub fn thickness(&self) -> f32 {
-    dock_thickness(self.place)
+    dock_thickness(self.place, self.finger)
   }
 }
 
@@ -405,7 +409,7 @@ fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
 }
 
 impl Palette {
-  pub const fn new(light: bool) -> Self {
+  pub const fn new(light: bool, touch: bool) -> Self {
     let c = if light { LIGHT } else { DARK };
     Self {
       panel: c.panel.rgb(),
@@ -421,6 +425,7 @@ impl Palette {
       on: c.on.rgb(),
       warning: c.warn.rgb(),
       bad: c.bad.rgb(),
+      target: Targets::new(touch).target(),
     }
   }
 
@@ -487,7 +492,8 @@ impl Palette {
       .flex()
       .items_center()
       .justify_center()
-      .h(px(32.))
+      .min_w(px(self.target))
+      .h(px(self.target))
       .px(px(if says { 7. } else { 6. }))
       .whitespace_nowrap()
       .rounded(px(size::RADIUS))
@@ -500,8 +506,12 @@ impl Palette {
       .when(says && shows < 1., |d| d.child(div().opacity(shows).child(label)))
   }
   /// A button whose label goes on in a second line where it is wider than its place.
-  pub fn wraps(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
-    d.whitespace_normal().h_auto().min_h(px(32.)).max_w_full()
+  pub fn wraps(self, d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    d.whitespace_normal()
+      .h_auto()
+      .min_w(px(self.target))
+      .min_h(px(self.target))
+      .max_w_full()
   }
 
   /// What happened, until it is dismissed.
@@ -571,6 +581,7 @@ impl Viewer {
     TitleState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
+      touch: self.targets.touch(),
       nav: self.around.plan.list.shown(),
       plan: Plan {
         commands: self.around.plan.commands,
@@ -607,6 +618,7 @@ impl Viewer {
     TreeState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
+      touch: self.targets.touch(),
       width,
       open: tree.is_some(),
       revision: tree.map_or(0, |t| t.revision()),
@@ -642,12 +654,16 @@ impl Viewer {
     });
     // at a side there is always room for the names
     let labels = if place == Dock::Top { labels } else { Labels::Named };
+    let finger = self.targets.touch();
     DockState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
+      finger,
       place,
       labels,
-      scrolls: self.strip.scrolls(place != Dock::Top, labels, window.viewport_size()),
+      scrolls: self
+        .strip
+        .scrolls(place != Dock::Top, labels, finger, window.viewport_size()),
       focused,
       tool: self.tool,
       shown: self.shown_tool(),
@@ -665,11 +681,11 @@ impl Viewer {
     let Some(s) = self.title_bar.state() else {
       return div().into_any_element();
     };
-    let p = Palette::new(s.light);
+    let p = Palette::new(s.light, s.touch);
     let s = &s;
     div()
       .w_full()
-      .h(px(TITLE_HEIGHT))
+      .h(px(Targets::new(s.touch).title_height()))
       .flex()
       .flex_none()
       .items_center()
@@ -752,7 +768,7 @@ impl Viewer {
           .flex()
           .items_center()
           .justify_center()
-          .size(px(32.))
+          .size(px(p.target))
           .rounded(px(size::RADIUS))
           .cursor_pointer()
           .border_2()
@@ -787,7 +803,7 @@ impl Viewer {
           .toggle("settings", "", s.settings_open)
           .relative()
           .track_focus(&self.settings_button_focus)
-          .size(px(32.))
+          .size(px(p.target))
           .px_0()
           .when(s.gear_focused, |d| d.border_color(rgb(p.accent)))
           .aria_label(msg::settings(s.lang))
@@ -815,7 +831,7 @@ impl Viewer {
     let Some(s) = self.tree_pane.state() else {
       return div().into_any_element();
     };
-    let p = Palette::new(s.light);
+    let p = Palette::new(s.light, s.touch);
     let status = &s.status;
     let host = self.host.name(s.lang);
     let zoom = s.zoom_percent as u64;
@@ -903,7 +919,7 @@ impl Viewer {
 
   /// A button that scrolls the tools by what is seen of them.
   pub(super) fn strip_arrow(&self, id: &'static str, s: &DockState, cx: &Context<Self>) -> impl IntoElement + use<> {
-    let (p, side, back) = (Palette::new(s.light), s.place != Dock::Top, id == "previous");
+    let (p, side, back) = (Palette::new(s.light, s.finger), s.place != Dock::Top, id == "previous");
     let name = if back {
       msg::previous_tools(s.lang)
     } else {
@@ -920,7 +936,7 @@ impl Viewer {
       .button(id, "")
       .aria_label(name)
       .tab_index(14)
-      .size(px(32.))
+      .size(px(p.target))
       .px_0()
       .child(arrow)
       .on_press(
@@ -942,7 +958,7 @@ impl Viewer {
   }
 
   pub(super) fn palette(&self) -> Palette {
-    Palette::new(self.settings_file.appearance.light)
+    Palette::new(self.settings_file.appearance.light, self.targets.touch())
   }
 
   pub(super) fn appearance_controls(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1040,7 +1056,8 @@ impl Viewer {
   }
 
   fn caption(&self, s: &TitleState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, maximized) = (Palette::new(s.light), s.maximized);
+    let (p, maximized) = (Palette::new(s.light, s.touch), s.maximized);
+    let caption_w = Targets::new(s.touch).caption_width();
     div().flex().items_center().flex_none().h_full().when(s.controls, |d| {
       d.children(
         [
@@ -1067,7 +1084,7 @@ impl Viewer {
             .items_center()
             .justify_center()
             .flex_none()
-            .w(px(38.))
+            .w(px(caption_w))
             .h_full()
             .text_size(px(16.))
             .relative()
@@ -1138,7 +1155,7 @@ impl Viewer {
     div()
       .id("drag")
       .flex_1()
-      .min_w(px(40.))
+      .min_w_0()
       .h_full()
       .flex()
       .items_center()
@@ -1249,7 +1266,7 @@ mod tests {
   #[test]
   fn window_buttons_look_pressed_and_the_cross_shows_on_red() {
     for light in [false, true] {
-      let p = Palette::new(light);
+      let p = Palette::new(light, false);
       for close in [false, true] {
         let [hover, pressed] = p.caption_fills(close);
         assert_ne!(hover, pressed);
@@ -1317,7 +1334,7 @@ mod tests {
 
   #[test]
   fn a_selected_control_looks_selected_under_the_pointer() {
-    for p in [true, false].map(Palette::new) {
+    for p in [true, false].map(|light| Palette::new(light, false)) {
       let ([_, hovered], [selected, selected_hovered]) = (p.fills(false), p.fills(true));
       assert_eq!(selected_hovered, selected);
       assert_ne!(selected_hovered, hovered);
@@ -1329,7 +1346,7 @@ mod tests {
 
   #[test]
   fn the_stroke_sample_shows_in_every_colour_and_keeps_its_place() {
-    for p in [true, false].map(Palette::new) {
+    for p in [true, false].map(|light| Palette::new(light, false)) {
       for tool in [InkTool::Pen, InkTool::Pencil, InkTool::Highlighter] {
         let presets = Presets::of(tool);
         for (color, width) in (presets.colors.iter()).flat_map(|c| presets.widths_mm.iter().map(move |w| (c, *w))) {

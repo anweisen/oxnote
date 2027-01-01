@@ -101,13 +101,15 @@ pub const LIGHT: Colors = Colors {
 pub mod size {
   /// The smallest side of a control for a mouse.
   pub const TARGET_MOUSE: f32 = 32.;
-  /// The smallest side of a control for a finger, as it should be.
+  /// The smallest side of a control for a finger.
   pub const TARGET_TOUCH: f32 = 44.;
-  /// The same on the web today.
-  pub const TARGET_TOUCH_WEB: f32 = 40.;
   /// A row of a list.
   pub const ROW: f32 = 26.;
   pub const ROW_TOUCH: f32 = 34.;
+  /// What the title bar is higher than its controls.
+  pub const TITLE_ROOM: f32 = 4.;
+  /// Width of a window button for a mouse; for a finger it takes [`TARGET_TOUCH`].
+  pub const CAPTION_MOUSE: f32 = 38.;
   /// What the tool bar is thicker than its controls.
   pub const DOCK_ROOM: f32 = 8.;
   pub const ICON: f32 = 18.;

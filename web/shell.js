@@ -1,6 +1,6 @@
 // Everything around the canvas: the bars, the page list, the menus and what they do. `main.js` has the notebook.
 import { LAYOUT } from "./pkg/values.js";
-import { Around } from "./pkg/oxnote_web.js";
+import { Around, PointerTargets } from "./pkg/oxnote_web.js";
 import { focusedByKey, focusOn, focusPage, keysOf, moveFocus } from "./keys.js";
 import { icon } from "./icons.js";
 import { closeMenu, insets, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
@@ -75,12 +75,61 @@ function leavePane(to = null) {
 
 const root = document.documentElement;
 let ready = false;
+/** @type {PointerTargets | null} */
+let targets = null;
+const touchTargets = () => targets?.touch() ?? matchMedia("(pointer: coarse)").matches;
+/** @type {Map<number, { x: number, y: number, moved: boolean }>} */
+const downPointers = new Map();
+let lastPointerBy = matchMedia("(pointer: coarse)").matches ? 2 : 0;
+let settleTimer = 0;
+let waitingClick = false;
+const pointerBy = (type) => (type === "touch" ? 2 : type === "pen" ? 1 : 0);
+const applyTouch = () => {
+  if (!targets) return;
+  root.dataset.touch = String(targets.touch());
+  if (!$("sync").hidden) arrange();
+};
+const cancelSettle = () => {
+  if (settleTimer) {
+    window.clearTimeout(settleTimer);
+    settleTimer = 0;
+  }
+  waitingClick = false;
+};
+const flushSettle = () => {
+  cancelSettle();
+  if (!targets || downPointers.size || !targets.pending()) return;
+  if (targets.settle(false)) applyTouch();
+};
+/** @param {PointerEvent} e
+ * @param {boolean} pressed */
+const seePointer = (e, pressed) => {
+  if (!e.pointerType) return;
+  const by = pointerBy(e.pointerType);
+  if (!targets) {
+    lastPointerBy = by;
+    return;
+  }
+  if (by === lastPointerBy && !targets.pending()) return;
+  lastPointerBy = by;
+  if (targets.see(by, pressed)) applyTouch();
+};
+/** @param {boolean} defer
+ * @param {number} waitMs */
+const settlePointer = (defer = false, waitMs = 0) => {
+  if (!targets || downPointers.size || !targets.pending()) return;
+  if (!defer) return flushSettle();
+  // wait for a tap's own click before moving controls out from under it
+  cancelSettle();
+  waitingClick = true;
+  settleTimer = window.setTimeout(flushSettle, waitMs);
+};
 const paneWidth = () => parseFloat(root.style.getPropertyValue("--pane")) || undefined;
 
 // asks the shared plan about the window as it is
 function around(ask) {
   const now = new Around(pane.parentElement.clientWidth, innerHeight, parseFloat(getComputedStyle(root).fontSize) / 16,
-    root.dataset.dock === "top" ? 0 : $("dock").offsetWidth, $("stage").getBoundingClientRect().top + insets().bottom,
+    touchTargets(), root.dataset.dock === "top" ? 0 : $("dock").offsetWidth, $("stage").getBoundingClientRect().top + insets().bottom,
     beside, paneWidth(), !$("sync").hidden);
   try {
     return ask(now);
@@ -104,6 +153,8 @@ export function arrange() {
 
 export function layoutReady() {
   ready = true;
+  targets = new PointerTargets(matchMedia("(pointer: coarse)").matches);
+  lastPointerBy = targets.touch() ? 2 : 0;
 }
 
 // whether the open notebook takes edits, and why it does not now
@@ -523,6 +574,33 @@ function resizePane() {
 /** @param {ShellApp} actions */
 export function shell(actions) {
   app = actions;
+  /** @param {PointerEvent} e */
+  const endPointer = (e) => {
+    const down = downPointers.get(e.pointerId);
+    downPointers.delete(e.pointerId);
+    const tap = e.type === "pointerup" && e.isTrusted && !down?.moved;
+    settlePointer(tap, e.pointerType === "touch" ? 500 : 0);
+  };
+  window.addEventListener("pointerdown", (e) => {
+    cancelSettle();
+    downPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, moved: false });
+    seePointer(e, true);
+  }, true);
+  window.addEventListener("pointermove", (e) => {
+    const down = downPointers.get(e.pointerId);
+    if (down && !down.moved && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) down.moved = true;
+  }, true);
+  window.addEventListener("pointerup", endPointer, true);
+  window.addEventListener("pointercancel", endPointer, true);
+  window.addEventListener("click", () => {
+    if (waitingClick) queueMicrotask(flushSettle);
+  }, true);
+  window.addEventListener("blur", () => {
+    if (downPointers.size || waitingClick) {
+      downPointers.clear();
+      flushSettle();
+    }
+  });
   for (const el of document.querySelectorAll("[data-icon]")) {
     el.prepend(icon(el.dataset.icon));
     if (el.dataset.hint && !el.textContent.trim()) el.setAttribute("aria-label", el.dataset.hint);

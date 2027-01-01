@@ -3,11 +3,14 @@
 
 #[cfg(target_arch = "wasm32")]
 mod page {
+  use oxnote_ui::hint::By;
   use oxnote_ui::layout::{Input, List, Place, dragged, plan, toggled};
+  use oxnote_ui::targets::Targets;
   use wasm_bindgen::prelude::*;
 
-  /// The window as it is now: its size, the text size (1 is the normal one), what the tools take of the width, what the
-  /// bars take of the height, the page list beside the page and whether Sync is open.
+  /// The window as it is now: its size, the text size (1 is the normal one), whether controls are sized for a finger,
+  /// what the tools take of the width, what the bars take of the height, the page list beside the page and whether Sync
+  /// is open.
   #[wasm_bindgen]
   pub struct Around(Input);
 
@@ -22,6 +25,7 @@ mod page {
       width: f32,
       height: f32,
       text: f32,
+      touch: bool,
       beside: f32,
       above: f32,
       open: bool,
@@ -32,6 +36,7 @@ mod page {
         width,
         height,
         text,
+        touch,
         beside,
         above,
         list: List {
@@ -67,6 +72,40 @@ mod page {
     /// The width of the list when its edge is dragged to `to`.
     pub fn dragged(&self, to: f32) -> f32 {
       dragged(self.0, to)
+    }
+  }
+
+  /// Whether controls are sized for a finger or a mouse/pen ([`Targets`]).
+  #[wasm_bindgen]
+  pub struct PointerTargets(Targets);
+
+  #[wasm_bindgen]
+  impl PointerTargets {
+    #[wasm_bindgen(constructor)]
+    pub fn new(touch: bool) -> Self {
+      Self(Targets::new(touch))
+    }
+
+    pub fn touch(&self) -> bool {
+      self.0.touch()
+    }
+
+    pub fn pending(&self) -> bool {
+      self.0.pending()
+    }
+
+    /// `by`: 0 mouse, 1 pen, 2 finger.
+    pub fn see(&mut self, by: u8, pressed: bool) -> bool {
+      let by = match by {
+        1 => By::Pen,
+        2 => By::Finger,
+        _ => By::Mouse,
+      };
+      self.0.see(by, pressed)
+    }
+
+    pub fn settle(&mut self, pressed: bool) -> bool {
+      self.0.settle(pressed)
     }
   }
 }

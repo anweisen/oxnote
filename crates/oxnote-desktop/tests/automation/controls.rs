@@ -523,9 +523,6 @@ fn focused(s: &Value, key: &str) -> Vec<String> {
 }
 
 fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Value>) -> Result<Outcome, &'static str> {
-  let (before, s) = t.read();
-  let strokes = |s: &Value| s["strokes"].as_i64().unwrap_or(0);
-  let had = strokes(&s);
   let by_key = KEYS.contains(&how);
   let at = if by_key {
     if !t.reach(control, key) {
@@ -535,6 +532,9 @@ fn press(t: &mut Test, control: &Control, key: &str, how: &str, one: Option<&Val
   } else {
     Some(t.place(key).ok_or("missing")?)
   };
+  let (before, s) = t.read();
+  let strokes = |s: &Value| s["strokes"].as_i64().unwrap_or(0);
+  let had = strokes(&s);
   let start = Instant::now();
   let button = if how == "right" { "right" } else { "left" };
   match at {

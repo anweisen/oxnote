@@ -128,7 +128,7 @@ fn card_row(
     .items_center()
     .gap(px(9.0))
     .w_full()
-    .min_h(px(32.0))
+    .min_h(px(p.target))
     .px(px(9.0))
     .py(px(if more.is_some() { 5.0 } else { 4.0 }))
     .rounded(px(size::RADIUS))

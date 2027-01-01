@@ -181,7 +181,9 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     for (const { id, web, state: inState, at, count, sync } of controls) {
       if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
       const when = at?.web ?? {};
-      if (width / scale <= (when.above ?? 0) || width / scale > (when.up_to ?? Infinity)) continue;
+      const above = (touch ? when.touch_above ?? when.above : when.above) ?? 0;
+      const upTo = (touch ? when.touch_up_to ?? when.up_to : when.up_to) ?? Infinity;
+      if (width / scale <= above || width / scale > upTo) continue;
       if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
       // the list stays in these
       const listed = ["rename", "hovered-page", "hovered-section", "here"].includes(state) && "list";
@@ -211,7 +213,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       if (a.cut && !(profile === "scripts" && a.id === "row")) fail("cut", a.id, a.part);
       const high = Math.min(...a.rects.map((r) => r.bottom - r.top));
       const wide = Math.max(...a.rects.map((r) => r.right - r.left));
-      const row = ["row", "expand", "add", "add-hovered", "add-section", "here", "here-add", "notebook"].includes(a.id);
+      const row = ["row", "expand", "add", "add-hovered", "add-section", "here", "here-add", "notebook", "rename"].includes(a.id);
       // the arrow is narrow on both hosts, its row counts
       const side = a.id === "expand" ? high : Math.min(high, wide);
       // what its arrow and its button leave of it
@@ -441,7 +443,8 @@ module.exports = async ({ start, pickFolder, check }) => {
   assert(mayCover.every((v) => v.by), "what lies over it?");
   assert([...mayCover, ...hidden].every((v) => v.why && v.ids.length && v.states.every((s) => STATES.includes(s))));
   const few = [[320, 568], [768, 1024], [1280, 800]];
-  assert(few.every((size) => sizes.some((s) => String(s) === String(size))));
+  const touchSizes = [[320, 568], [390, 844], [768, 1024], [1280, 800]];
+  assert(touchSizes.every((size) => sizes.some((s) => String(s) === String(size))));
   const edges = breakpoints.web.flatMap((w) => [-1, 0, 1].map((d) => [w + d, 800]));
   const found = new Set();
   const covered = new Set();
@@ -470,7 +473,7 @@ module.exports = async ({ start, pickFolder, check }) => {
           document.querySelector("#t-pen").click();
           return document.fonts.ready.then(() => true);
         }, lang);
-        const wanted = profile === "mouse" ? [...sizes, ...edges] : hard ? [few[0], few[2]] : few;
+        const wanted = profile === "mouse" ? [...sizes, ...edges] : profile === "touch" ? touchSizes : hard ? [few[0], few[2]] : few;
         for (const [width, height] of wanted) {
           cases.add([profile, width, height].join("/"));
           await page.setViewportSize({ width, height });

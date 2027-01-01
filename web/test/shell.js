@@ -1128,6 +1128,77 @@ const cases = {
     assert.ok((await treeTexts(page)).includes("a40"), "the rows in view follow the new height");
   },
 
+  async "controls switch between mouse and finger only after release and redraw the page once"(page, { open, notebook }) {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await open(page, notebook);
+    await show(page, [section("a"), ...pagesOf("a", 5)]);
+    await page.waitForFunction(() => window.oxnote.quiet());
+    const sizeOf = (selector) => page.locator(selector).first().boundingBox().then((b) => [Math.round(b.width), Math.round(b.height)]);
+    await page.evaluate(() => {
+      const viewer = window.oxnote.viewer();
+      const draw = viewer.frame.bind(viewer);
+      window.__targetFrames = 0;
+      viewer.frame = (...a) => {
+        window.__targetFrames++;
+        return draw(...a);
+      };
+    });
+    const renders = () => page.evaluate(() => window.oxnote.viewer().page_renders());
+    const frames = () => page.evaluate(() => window.__targetFrames);
+    assert.deepEqual(await sizeOf("#settings-button"), [32, 32]);
+    assert.equal((await sizeOf("#tree .page"))[1], 26);
+
+    const dispatch = (type, pointerType, pointerId, buttons = 0) => page.evaluate(([type, pointerType, pointerId, buttons]) => {
+      document.getElementById("title").dispatchEvent(
+        new PointerEvent(type, { pointerType, pointerId, buttons, bubbles: true }),
+      );
+    }, [type, pointerType, pointerId, buttons]);
+
+    // finger press waits for release before resizing controls
+    await dispatch("pointerdown", "touch", 11, 1);
+    await painted(page);
+    assert.deepEqual(await sizeOf("#settings-button"), [32, 32], "stays mouse-sized while pressed");
+
+    await page.waitForFunction(() => window.oxnote.quiet());
+    const [beforeTouchRenders, beforeTouchFrames] = [await renders(), await frames()];
+    await dispatch("pointerup", "touch", 11, 0);
+    await painted(page);
+    await page.waitForFunction(() => window.oxnote.quiet());
+    assert.deepEqual(await sizeOf("#settings-button"), [44, 44]);
+    assert.equal((await sizeOf("#tree .page"))[1], 34);
+    assert.equal((await renders()) - beforeTouchRenders, 0, "shrinking the canvas draws nothing of the page");
+    assert.ok((await frames()) - beforeTouchFrames <= 1, "at most one canvas frame when switching to touch");
+
+    // another touch tap redraws nothing
+    const beforeSame = await frames();
+    await dispatch("pointerdown", "touch", 12, 1);
+    await dispatch("pointerup", "touch", 12, 0);
+    await painted(page);
+    assert.equal((await frames()) - beforeSame, 0, "same pointer kind redraws nothing");
+
+    // at 390 px with touch, Undo and Redo move under More so every bar button stays 44 px
+    await page.setViewportSize({ width: 390, height: 844 });
+    await painted(page);
+    assert.equal(await page.locator("#undo").isVisible(), false, "undo under More at 390 px with touch");
+    assert.deepEqual(await sizeOf("#more"), [44, 44]);
+
+    // mouse press waits for release before shrinking back
+    await dispatch("pointerdown", "mouse", 1, 1);
+    await painted(page);
+    assert.deepEqual(await sizeOf("#settings-button"), [44, 44], "stays touch-sized while pressed");
+
+    await page.waitForFunction(() => window.oxnote.quiet());
+    const [beforeMouseRenders, beforeMouseFrames] = [await renders(), await frames()];
+    await dispatch("pointerup", "mouse", 1, 0);
+    await painted(page);
+    await page.waitForFunction(() => window.oxnote.quiet());
+    assert.deepEqual(await sizeOf("#settings-button"), [32, 32]);
+    assert.equal(await page.locator("#undo").isVisible(), true, "undo returns to bar at 390 px with mouse");
+    assert.ok((await renders()) - beforeMouseRenders <= 1, "at most one page render when switching to mouse");
+    assert.ok((await frames()) - beforeMouseFrames <= 1, "at most one canvas frame when switching to mouse");
+  },
+
   async "the tree leaves keys with Alt, Ctrl or Meta alone"(page) {
     await show(page, [section("a"), ...pagesOf("a", 5)]);
     await page.locator("#tree .heading").focus();

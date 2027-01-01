@@ -1427,6 +1427,8 @@ impl Viewer {
           .map(rect)
       );
       state["touched"] = json!(self.touched());
+      state["touch_targets"] = json!(self.targets.touch());
+      state["touch_targets_pending"] = json!(self.targets.pending());
       state["sync_open"] = json!(self.sync_open);
       state["asked"] = json!(self.asked);
       state["in_settings"] = json!(self.settings_focus.contains_focused(window, _cx));

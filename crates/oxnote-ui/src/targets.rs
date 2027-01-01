@@ -1,0 +1,140 @@
+//! Whether controls have their size for a finger or for a mouse and pen, and when they switch.
+//!
+//! The size follows the last pointer that was used, and changes only while nothing is pressed, so that a control does
+//! not move under the pointer before its release arrives and the canvas does not change size during a stroke.
+
+use crate::hint::By;
+use crate::values::size;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Targets {
+  touch: bool,
+  wanted: bool,
+}
+
+impl Targets {
+  pub const fn new(touch: bool) -> Self {
+    Self { touch, wanted: touch }
+  }
+
+  /// Whether controls are sized for a finger now.
+  pub const fn touch(self) -> bool {
+    self.touch
+  }
+
+  /// Whether a switch waits for all pointers to lift.
+  pub const fn pending(self) -> bool {
+    self.touch != self.wanted
+  }
+
+  /// Smallest side of a control in logical pixels.
+  pub const fn target(self) -> f32 {
+    if self.touch {
+      size::TARGET_TOUCH
+    } else {
+      size::TARGET_MOUSE
+    }
+  }
+
+  /// Height of a row in a list in logical pixels.
+  pub const fn row(self) -> f32 {
+    if self.touch { size::ROW_TOUCH } else { size::ROW }
+  }
+
+  /// Height of the title bar in logical pixels.
+  pub const fn title_height(self) -> f32 {
+    self.target() + size::TITLE_ROOM
+  }
+
+  /// Height of the top tool bar in logical pixels.
+  pub const fn dock_height(self) -> f32 {
+    self.target() + size::DOCK_ROOM
+  }
+
+  /// Width of a window caption button in logical pixels.
+  pub const fn caption_width(self) -> f32 {
+    if self.touch {
+      size::TARGET_TOUCH
+    } else {
+      size::CAPTION_MOUSE
+    }
+  }
+
+  /// A pointer event arrived. `pressed`: whether any pointer is down after this event.
+  /// Returns whether the active size changed.
+  pub fn see(&mut self, by: By, pressed: bool) -> bool {
+    self.wanted = by == By::Finger;
+    self.settle(pressed)
+  }
+
+  /// Applies a waiting switch once nothing is pressed. Returns whether the active size changed.
+  pub fn settle(&mut self, pressed: bool) -> bool {
+    if pressed || self.touch == self.wanted {
+      return false;
+    }
+    self.touch = self.wanted;
+    true
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn sizes_follow_mouse_and_finger() {
+    let mouse = Targets::new(false);
+    assert!(!mouse.touch());
+    assert_eq!(mouse.target(), 32.);
+    assert_eq!(mouse.row(), 26.);
+    assert_eq!(mouse.title_height(), 36.);
+    assert_eq!(mouse.dock_height(), 40.);
+    assert_eq!(mouse.caption_width(), 38.);
+
+    let touch = Targets::new(true);
+    assert!(touch.touch());
+    assert_eq!(touch.target(), 44.);
+    assert_eq!(touch.row(), 34.);
+    assert_eq!(touch.title_height(), 48.);
+    assert_eq!(touch.dock_height(), 52.);
+    assert_eq!(touch.caption_width(), 44.);
+  }
+
+  #[test]
+  fn switches_only_while_nothing_is_pressed() {
+    let mut t = Targets::new(false);
+    // finger down waits until lift
+    assert!(!t.see(By::Finger, true));
+    assert!(!t.touch());
+    assert!(t.pending());
+    assert!(!t.settle(true));
+    assert!(t.settle(false));
+    assert!(t.touch());
+    assert!(!t.pending());
+    // another finger tap changes nothing
+    assert!(!t.see(By::Finger, true));
+    assert!(!t.settle(false));
+    // mouse click waits until release
+    assert!(!t.see(By::Mouse, true));
+    assert!(t.touch());
+    assert!(t.pending());
+    assert!(t.settle(false));
+    assert!(!t.touch());
+    // hover switches right away
+    assert!(t.see(By::Finger, false));
+    assert!(t.touch());
+    assert!(t.see(By::Pen, false));
+    assert!(!t.touch());
+    // pen and mouse are the same fine size
+    assert!(!t.see(By::Mouse, false));
+  }
+
+  #[test]
+  fn last_pointer_wins_when_released() {
+    let mut t = Targets::new(false);
+    assert!(!t.see(By::Finger, true));
+    assert!(!t.see(By::Mouse, true));
+    assert!(!t.settle(false));
+    assert!(!t.touch());
+  }
+}

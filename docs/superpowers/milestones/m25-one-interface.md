@@ -221,6 +221,27 @@ it leaned to slower in 5 rounds on three notebooks, and not in 15 rounds on `one
 here before the change of the page cache; with that change alone its samples are the same (table of the layout), and
 lifting it was not measured again.
 
+**Fingers hit what they aim at** (task 13, 2027-01-02). `oxnote_ui::targets::Targets` holds the target sizes and when
+they change for both hosts (`PointerTargets` on the web); `TARGET_TOUCH_WEB` is gone.
+
+- With touch every control is at least 44 px (icons, colour swatches and stroke dots keep their size), rows are 34 px,
+  and with a mouse controls are 32 px (caption buttons 38 px wide with a mouse, 44 px with touch; clear, notice, licence
+  and menu controls included). Both hosts switch from the last pointer used and never while a pointer is pressed; on the
+  web a tap settles after its `click` so a menu does not grow out from under the finger before the command runs.
+- At 390 px with touch, 44 px header buttons plus window buttons need 402 px. Instead of shrinking silently, Undo and
+  Redo move under "More" below `HISTORY_SHOWN_TOUCH` (448 px / 28 rem) in `oxnote_ui::layout`, using the same order as
+  task 12; at 320 px with touch all remaining header buttons stay 44 px.
+- The three overlaps on the web are gone: `#here` clears `#resize` while continuing its divider, clear buttons sit beside
+  their fields inside `.field`, and `.entry input` sits beside the expand arrow at row height (`var(--row)`).
+- Canvas redraws on switching mouse <-> finger: switching to touch (bars grow by 12 px) draws 0 page renders (the page
+  cache carries over) and at most 1 canvas frame; switching back to mouse draws at most 1 strip render and 1 canvas
+  frame; repeated events of the same pointer kind draw 0 frames. The desktop tool strip caches measurements per mode so
+  switching does not trigger a second layout frame.
+- Layout contracts (`layout.json`): `touch/390/844` added on both hosts; all desktop `small=*` entries and all web
+  `small=*` and `overlap=*` entries are gone, leaving only the 7 px `#resize` edge on the web (5 px on desktop) and
+  desktop's `cut` entries (task 15).
+- Open: Windows, macOS and iOS real-device checks; touch target sizing for the list splitter edge (`#resize`).
+
 Still to decide once here:
 
 - **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of

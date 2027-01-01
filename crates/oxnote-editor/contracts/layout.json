@@ -12,8 +12,8 @@
     {"id": "insert", "state": "plain", "web": "#insert", "desktop": "insert:0", "at": {"web": {"above": 672}}, "via": "more"},
     {"id": "replace-pdf", "state": "plain", "web": null, "desktop": "replace-pdf:0", "via": "more", "missing": "Only desktop replaces PDFs."},
     {"id": "save", "state": "plain", "web": "#save", "desktop": null, "at": {"web": {"above": 672}}, "missing": "Desktop writes automatically."},
-    {"id": "undo", "state": "plain", "web": "#undo", "desktop": "undo:0", "at": {"web": {"above": 359}}, "via": "more", "via_below": 360},
-    {"id": "redo", "state": "plain", "web": "#redo", "desktop": "redo:0", "at": {"web": {"above": 359}}, "via": "more", "via_below": 360},
+    {"id": "undo", "state": "plain", "web": "#undo", "desktop": "undo:0", "at": {"web": {"above": 359, "touch_above": 447}}, "via": "more", "via_below": 360, "via_below_touch": 448},
+    {"id": "redo", "state": "plain", "web": "#redo", "desktop": "redo:0", "at": {"web": {"above": 359, "touch_above": 447}}, "via": "more", "via_below": 360, "via_below_touch": 448},
     {"id": "fit", "state": "plain", "web": "#fit", "desktop": "fit:0", "at": {"web": {"above": 672}}, "via": "more"},
     {"id": "sync", "state": "plain", "web": "#sync-button", "desktop": "sync:0"},
     {"id": "settings", "state": "plain", "web": "#settings-button", "desktop": "settings:0"},
@@ -60,8 +60,8 @@
     {"id": "more.open-file", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(2)", "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
     {"id": "more.insert", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(3)", "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
     {"id": "more.save", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(4)", "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
-    {"id": "more.undo", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(5):not(:last-child)", "at": {"web": {"up_to": 359}}, "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
-    {"id": "more.redo", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(6):not(:last-child)", "at": {"web": {"up_to": 359}}, "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
+    {"id": "more.undo", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(5):not(:last-child)", "at": {"web": {"up_to": 359, "touch_up_to": 447}}, "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
+    {"id": "more.redo", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:nth-child(6):not(:last-child)", "at": {"web": {"up_to": 359, "touch_up_to": 447}}, "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
     {"id": "more.fit", "state": "more", "web": "body:has(#more[aria-expanded=true]) #menu>button:last-child", "desktop": null, "missing": "Desktop shows the commands themselves in the row of More."},
     {"id": "details", "state": "menu", "web": "body:has(#sync-button[aria-expanded=true]) #menu>button:last-child", "desktop": "show_details"},
     {"id": "retry", "state": "menu", "web": "body:has(#sync-button[aria-expanded=true]) #menu>button:not(:last-child)", "desktop": "retry", "sync": "retry"},
@@ -110,7 +110,7 @@
     {"host": "web", "states": ["menu", "menu-seen"], "by": "#menu", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The menu opens below its button, over the tools."},
     {"host": "web", "states": ["more"], "by": "#menu", "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "previous", "next"], "why": "The menu opens below its button, over the tools."},
     {"host": "desktop", "states": ["menu", "menu-seen"], "ids": ["pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "The menu opens below its button, over the tools."},
-    {"host": "desktop", "states": ["list"], "up_to": 672, "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "previous"], "why": "In a narrow window the list lies over the page and the tools."},
+    {"host": "desktop", "states": ["list"], "up_to": 672, "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "previous", "next"], "why": "In a narrow window the list lies over the page and the tools."},
     {"host": "desktop", "states": ["settings", "sync", "sync-seen"], "up_to": 959, "ids": ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width", "previous", "next"], "why": "In a narrow window the panel lies over the page and the tools."},
     {"host": "desktop", "states": ["menu", "menu-seen"], "up_to": 320, "ids": ["hand"], "why": "In the narrowest window the menu lies over the first tool too."}
   ],
@@ -122,7 +122,7 @@
         "mouse/361/800", "mouse/671/800", "mouse/672/800", "mouse/673/800", "mouse/959/800", "mouse/960/800",
         "mouse/961/800", "mouse/1119/800", "mouse/1120/800", "mouse/1121/800", "mouse/1279/800", "mouse/1281/800"
       ],
-      "touch": ["touch/320/568", "touch/768/1024", "touch/1280/800"],
+      "touch": ["touch/320/568", "touch/390/844", "touch/768/1024", "touch/1280/800"],
       "double": ["double/320/568", "double/768/1024", "double/1280/800"],
       "de": ["de/320/568", "de/768/1024", "de/1280/800"],
       "pseudo": ["pseudo/320/568", "pseudo/768/1024", "pseudo/1280/800"],
@@ -137,7 +137,7 @@
         "mouse/361/800", "mouse/671/800", "mouse/672/800", "mouse/673/800", "mouse/959/800", "mouse/960/800",
         "mouse/961/800", "mouse/1119/800", "mouse/1120/800", "mouse/1121/800", "mouse/1279/800", "mouse/1281/800"
       ],
-      "touch": ["touch/320/568", "touch/768/1024", "touch/1280/800"],
+      "touch": ["touch/320/568", "touch/390/844", "touch/768/1024", "touch/1280/800"],
       "double": ["double/320/568", "double/768/1024", "double/1280/800"],
       "de": ["de/320/568", "de/768/1024", "de/1280/800"],
       "pseudo": ["pseudo/320/568", "pseudo/768/1024", "pseudo/1280/800"],
@@ -147,12 +147,6 @@
     }
   },
   "known": [
-    {"host": "desktop", "state": "notice", "rule": "small=32", "ids": ["dismiss", "dismiss-failure", "give-up"], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "plain", "rule": "small=26", "ids": ["color", "width"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "Colours and widths of the pen are 26 px with a mouse and a finger alike."},
     {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row#13"], "cases": ["deep/1280/800"],
       "why": "A long title ends in an ellipsis, and no tooltip tells the rest."},
     {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row"], "cases": ["double"],
@@ -171,69 +165,8 @@
       "why": "Rows and buttons keep their height when the text is twice as large: its line is higher than the room inside."},
     {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row#1", "row#2"], "cases": ["long-titles"],
       "why": "A long title ends in an ellipsis, and no tooltip tells the rest."},
-    {"host": "desktop", "state": "list", "rule": "small=32", "ids": ["expand", "row"], "cases": ["touch"],
-      "why": "Rows are 32 px high for a finger too, 2 px less than on the web."},
-    {"host": "desktop", "state": "menu-seen", "rule": "small=32", "ids": ["details", "seen"], "cases": ["touch"],
-      "why": "Entries keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "menu", "rule": "small=32", "ids": ["details", "retry"], "cases": ["touch"],
-      "why": "Entries keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "plain", "rule": "small=32", "ids": [
-        "eraser", "hand", "lasso", "marker", "navigation", "pen", "pencil", "settings", "sync", "text", "touch"
-      ], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "plain", "rule": "small=32", "ids": [
-        "fit", "insert", "open-file", "open-folder", "redo", "replace-pdf", "undo"
-      ], "cases": ["touch/768/1024", "touch/1280/800"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "plain", "rule": "small=35", "ids": ["close", "maximize", "minimize"], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "settings", "rule": "small=32", "ids": [
-        "dark", "language", "left", "light", "right", "top", "touch-mode"
-      ], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "sync-seen", "rule": "small=32", "ids": ["panel-seen"], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "sync", "rule": "small=32", "ids": ["panel-retry"], "cases": ["touch"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "more", "rule": "small=32", "ids": [
-        "fit", "insert", "open-file", "open-folder", "redo", "replace-pdf", "undo"
-      ], "cases": ["touch/320/568"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "desktop", "state": "plain", "rule": "small=32", "ids": ["more", "next", "previous"], "cases": ["touch/320/568"],
-      "why": "Buttons keep their size for a mouse when a finger is used."},
-    {"host": "web", "state": "list", "rule": "overlap=3x26", "ids": ["here+resize"], "cases": [
-        "de/768/1024", "de/1280/800", "deep/1280/800", "long-titles/1280/800", "mouse/673/800", "mouse/768/1024",
-        "mouse/844/390", "mouse/959/800", "mouse/960/800", "mouse/961/800", "mouse/1119/800", "mouse/1120/800",
-        "mouse/1121/800", "mouse/1279/800", "mouse/1280/800", "mouse/1281/800",
-        "mouse/1920/1080", "mouse/2560/1440", "pseudo/768/1024", "pseudo/1280/800",
-        "scripts/1280/800"
-      ],
-      "why": "The edge that sets the width of the list lies 3 px over the heading that stays, so a press there does not open the section."},
-    {"host": "web", "state": "list", "rule": "overlap=3x34", "ids": ["here+resize"], "cases": ["touch/768/1024", "touch/1280/800"],
-      "why": "The edge that sets the width of the list lies 3 px over the heading that stays, so a press there does not open the section."},
-    {"host": "web", "state": "notice", "rule": "small=24", "ids": ["dismiss"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "Buttons of a message are 24 px, with a finger too."},
-    {"host": "web", "state": "notice", "rule": "small=24", "ids": ["notice-action"], "cases": [
-        "mouse", "touch", "long-titles", "scripts", "deep", "de/768/1024", "de/1280/800", "pseudo/768/1024",
-        "pseudo/1280/800"
-      ],
-      "why": "Buttons of a message are 24 px, with a finger too."},
     {"host": "web", "state": "question", "rule": "outside", "ids": ["answer-yes"], "cases": ["double/320/568"],
       "why": "With text at 200 % the question is higher than the smallest window: the last answer comes into view only by scrolling."},
-    {"host": "web", "state": "question", "rule": "small=40", "ids": ["answer-no", "answer-other", "answer-yes"], "cases": ["touch"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "filter", "rule": "overlap=24x24", "ids": ["clear-filter+filter"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "The button to clear lies inside the field, so beside its 24 px a press lands in the text."},
-    {"host": "web", "state": "filter", "rule": "small=24", "ids": ["clear-filter"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "The button to clear is 24 px, with a finger too."},
-    {"host": "web", "state": "list", "rule": "small=28", "ids": ["filter", "new-page"], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
-      "why": "The field and the button above the list are 4 px lower than other controls."},
     {"host": "web", "state": "list", "rule": "small=7", "ids": ["resize"], "cases": [
         "de/768/1024", "de/1280/800", "deep/1280/800", "long-titles/1280/800", "mouse/673/800", "mouse/768/1024",
         "mouse/844/390", "mouse/959/800", "mouse/960/800", "mouse/961/800", "mouse/1119/800", "mouse/1120/800",
@@ -241,80 +174,6 @@
         "mouse/1920/1080", "mouse/2560/1440", "pseudo/768/1024", "pseudo/1280/800",
         "scripts/1280/800", "touch/768/1024", "touch/1280/800"
       ],
-      "why": "The edge that sets the width of the list can be taken on 7 px only."},
-    {"host": "web", "state": "menu-seen", "rule": "small=28", "ids": ["details", "seen"], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "menu", "rule": "small=28", "ids": ["details", "retry"], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "more", "rule": "small=28", "ids": [
-        "more.fit", "more.insert", "more.open-file", "more.open-folder", "more.save"
-      ], "cases": [
-        "mouse/320/568", "mouse/359/800", "de/320/568", "pseudo/320/568", "long-titles/320/568", "scripts/320/568",
-        "deep/320/568",
-        "mouse/360/800", "mouse/361/800", "mouse/390/420", "mouse/390/844", "mouse/507/1024", "mouse/640/360", "mouse/671/800", "mouse/672/800"
-      ],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "more", "rule": "small=28", "ids": ["more.redo", "more.undo"], "cases": [
-        "mouse/320/568", "mouse/359/800", "de/320/568", "pseudo/320/568", "long-titles/320/568", "scripts/320/568",
-        "deep/320/568"
-      ],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "more", "rule": "small=40", "ids": [
-        "more.fit", "more.insert", "more.open-file", "more.open-folder", "more.redo", "more.save", "more.undo"
-      ], "cases": ["touch/320/568"],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "rename", "rule": "small=24", "ids": ["rename"], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
-      "why": "The field for a new name is 2 px lower than its row."},
-    {"host": "web", "state": "search", "rule": "overlap=24x24", "ids": ["clear-search+search"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "The button to clear lies inside the field, so beside its 24 px a press lands in the text."},
-    {"host": "web", "state": "search", "rule": "small=24", "ids": ["clear-search"], "cases": [
-        "mouse", "touch", "double", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "The button to clear is 24 px, with a finger too."},
-    {"host": "web", "state": "settings", "rule": "small=17", "ids": ["license"], "cases": [
-        "mouse", "touch", "de", "pseudo", "long-titles", "scripts", "deep"
-      ],
-      "why": "The link to the licence is as high as its line of text."},
-    {"host": "web", "state": "settings", "rule": "small=26", "ids": [
-        "dark", "language", "left", "light", "right", "theme-auto", "top", "touch-mode"
-      ], "cases": ["mouse", "de", "pseudo", "long-titles", "scripts", "deep"],
-      "why": "Choices are 26 px, 34 px with a finger."},
-    {"host": "web", "state": "rename", "rule": "overlap=5x24", "ids": ["expand#13+rename"], "cases": ["deep"],
-      "why": "In a deep row the field for a new name begins under the arrow."},
-    {"host": "web", "state": "list", "rule": "small=36", "ids": ["filter", "new-page"], "cases": ["touch"],
-      "why": "The field and the button above the list are 4 px lower than other controls."},
-    {"host": "web", "state": "menu-seen", "rule": "small=40", "ids": ["details", "seen"], "cases": ["touch"],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "menu", "rule": "small=40", "ids": ["details", "retry"], "cases": ["touch"],
-      "why": "Entries of a menu are 28 px, 40 px with a finger."},
-    {"host": "web", "state": "plain", "rule": "small=40", "ids": [
-        "color", "eraser", "hand", "lasso", "marker", "navigation", "pen", "pencil", "settings", "sync", "text", "touch",
-        "width"
-      ], "cases": ["touch"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "plain", "rule": "small=40", "ids": [
-        "fit", "insert", "open-file", "open-folder", "redo", "save", "undo"
-      ], "cases": ["touch/768/1024", "touch/1280/800"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "plain", "rule": "small=40", "ids": ["more"], "cases": ["touch/320/568"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "rename", "rule": "small=32", "ids": ["rename"], "cases": ["touch"],
-      "why": "The field for a new name is 2 px lower than its row."},
-    {"host": "web", "state": "settings", "rule": "small=34", "ids": [
-        "dark", "language", "left", "light", "right", "theme-auto", "top", "touch-mode"
-      ], "cases": ["touch"],
-      "why": "Choices are 26 px, 34 px with a finger."},
-    {"host": "web", "state": "settings", "rule": "small=40", "ids": ["category", "close-settings", "copy", "search"], "cases": ["touch"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "settings", "rule": "small=40", "ids": ["pressure"], "cases": ["touch/768/1024", "touch/1280/800"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "sync-seen", "rule": "small=40", "ids": ["close-sync", "panel-seen"], "cases": ["touch"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "sync", "rule": "small=40", "ids": ["close-sync", "panel-retry"], "cases": ["touch"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."},
-    {"host": "web", "state": "plain", "rule": "small=40", "ids": ["next", "previous"], "cases": ["touch/320/568", "touch/768/1024"],
-      "why": "Buttons are 40 px with a finger, 4 px less than wanted."}
+      "why": "The edge that sets the width of the list can be taken on 7 px only."}
   ]
 }

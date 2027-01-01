@@ -426,7 +426,14 @@ impl Results<'_> {
         for b in areas[..i].iter().filter(|b| !a.region && !b.region) {
           let Some(shared) = overlap(a, b) else { continue };
           let may = |x: &Area, y: &Area| self.named("may_cover", state, &x.id, window[2]) && y.own && over(&shared);
-          if !may(a, b) && !may(b, a) {
+          let (ma, mb) = (may(a, b), may(b, a));
+          if ma {
+            self.covered.insert(format!("{state}/{}", a.id));
+          }
+          if mb {
+            self.covered.insert(format!("{state}/{}", b.id));
+          }
+          if !ma && !mb {
             let (a, b) = (a.name(), b.name());
             let rule = format!("overlap={:.0}x{:.0}", shared[2], shared[3]);
             issues.add(&rule, &format!("{}+{}", a.as_str().min(&b), a.as_str().max(&b)), "");
@@ -454,7 +461,14 @@ impl Results<'_> {
       .filter(|c| !c["desktop"].is_null() && Self::expected(c, window[2], scrolls))
     {
       let id = text(&control["id"]);
-      let under = control["via"].as_str().filter(|_| match control["via_below"].as_f64() {
+      let below = if touch {
+        control["via_below_touch"]
+          .as_f64()
+          .or_else(|| control["via_below"].as_f64())
+      } else {
+        control["via_below"].as_f64()
+      };
+      let under = control["via"].as_str().filter(|_| match below {
         Some(w) => window[2] < w,
         None => id_below(self.contract, window[2]),
       });
@@ -597,6 +611,12 @@ fn read_all<'a>(contract: &'a Value, profiles: &[Profile], next: &AtomicUsize) -
     let (app, mut c) = start_fixture_env(&dir, &path, &env);
     let picture = Picture::of(&app);
     c.ok(json!({"cmd": "tool", "name": "pen"}));
+    if profile == "touch" {
+      // enter touch mode through the real pointer path
+      c.ok(json!({"cmd": "mouse", "phase": "down", "x": 10.0, "y": 10.0, "by": "touch"}));
+      c.ok(json!({"cmd": "mouse", "phase": "up", "x": 10.0, "y": 10.0, "by": "touch"}));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
     for &[w, h] in sizes {
       c.ok(json!({"cmd": "resize", "width": w, "height": h}));
       for state in STATES {
@@ -628,7 +648,8 @@ fn layout_at_every_size() {
   let contract: Value = serde_json::from_str(include_str!("../../../oxnote-editor/contracts/layout.json")).unwrap();
   let sizes: Vec<[u32; 2]> = serde_json::from_value(contract["sizes"].clone()).unwrap();
   let few = [[320, 568], [768, 1024], [1280, 800]];
-  assert!(few.iter().all(|size| sizes.contains(size)));
+  let touch_sizes = [[320, 568], [390, 844], [768, 1024], [1280, 800]];
+  assert!(touch_sizes.iter().all(|size| sizes.contains(size)));
   let edges: Vec<u32> = serde_json::from_value(contract["breakpoints"]["desktop"].clone()).unwrap();
   let edges = edges.iter().flat_map(|w| [w - 1, *w, w + 1].map(|w| [w, 800]));
   let all: Vec<_> = sizes.iter().copied().chain(edges).collect();
@@ -636,7 +657,7 @@ fn layout_at_every_size() {
   let profiles = [
     ("mouse", Hard::OnePage, small),
     ("mouse", Hard::OnePage, large),
-    ("touch", Hard::OnePage, &few),
+    ("touch", Hard::OnePage, &touch_sizes),
     ("double", Hard::OnePage, &few),
     ("de", Hard::OnePage, &few),
     ("pseudo", Hard::OnePage, &few),

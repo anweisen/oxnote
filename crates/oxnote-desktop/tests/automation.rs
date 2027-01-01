@@ -9357,3 +9357,119 @@ fn sync_icon_motion_reduced_motion_and_german_tooltips() {
   tooltip(&mut c_de, "Finger bewegt die Seite (Auto)");
   stop(app_de, c_de);
 }
+
+/// Switching between mouse and finger changes control sizes only after all pointers release, keeps 44 px at 390 px by
+/// moving Undo and Redo under More, and redraws the canvas at most once per switch.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn controls_switch_between_mouse_and_finger_only_after_release() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("touch-targets");
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 800.0}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  let box_of = |c: &mut Client, key: &str| {
+    let s = state(c);
+    let r = &s["controls"][key];
+    assert!(!r.is_null(), "missing {key} in {s}");
+    [side(r, 2).round() as i32, side(r, 3).round() as i32]
+  };
+  assert_eq!(state(&mut c)["touch_targets"], false);
+  assert_eq!(box_of(&mut c, "settings:0"), [32, 32]);
+  assert_eq!(box_of(&mut c, "color:0"), [32, 32]);
+  assert_eq!(box_of(&mut c, "width:0"), [32, 32]);
+
+  // finger down on the canvas does not resize controls while held
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": 600.0, "y": 400.0, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["touch_targets"], false);
+  assert_eq!(state(&mut c)["touch_targets_pending"], true);
+  assert_eq!(box_of(&mut c, "settings:0"), [32, 32]);
+
+  // releasing switches to 44 px and draws the canvas at most once
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": 600.0, "y": 400.0, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let touch_draws = c.ok(json!({"cmd": "stats"}))["canvas_draws"].as_u64().unwrap();
+  assert!(
+    touch_draws <= 1,
+    "switching to touch drew the canvas {touch_draws} times"
+  );
+  assert_eq!(state(&mut c)["touch_targets"], true);
+  assert_eq!(state(&mut c)["touch_targets_pending"], false);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(box_of(&mut c, "settings:0"), [44, 44]);
+  assert_eq!(box_of(&mut c, "color:0"), [44, 44]);
+  assert_eq!(box_of(&mut c, "width:0"), [44, 44]);
+
+  // a second finger tap redraws nothing
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": 600.0, "y": 400.0, "by": "touch"}));
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": 600.0, "y": 400.0, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(c.ok(json!({"cmd": "stats"}))["canvas_draws"].as_u64().unwrap(), 0);
+
+  let live_layout = |c: &mut Client| {
+    c.ok(json!({"cmd": "layout_again"}));
+    let start = Instant::now();
+    loop {
+      let v = c.ok(json!({"cmd": "read_layout"}));
+      if !v["size"].is_null() {
+        return v;
+      }
+      assert!(start.elapsed() < QUICK, "layout did not settle: {v}");
+    }
+  };
+  let has_live = |frame: &Value, key: &str| frame["controls"].as_array().unwrap().iter().any(|v| v["key"] == key);
+  let live_box = |frame: &Value, key: &str| {
+    let r = &frame["controls"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|v| v["key"] == key)
+      .unwrap_or_else(|| panic!("missing {key} in {frame}"))["rect"];
+    [side(r, 2).round() as i32, side(r, 3).round() as i32]
+  };
+
+  // at 390 px with touch, Undo and Redo move under More and every bar button keeps 44 px
+  c.ok(json!({"cmd": "resize", "width": 390.0, "height": 844.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let narrow = live_layout(&mut c);
+  assert!(
+    !has_live(&narrow, "undo:0"),
+    "undo moves under More at 390 px with touch"
+  );
+  assert_eq!(live_box(&narrow, "more:0"), [44, 44]);
+  assert_eq!(live_box(&narrow, "settings:0"), [44, 44]);
+
+  // mouse press waits for release, then switches back with at most one canvas redraw
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": 200.0, "y": 400.0, "by": "mouse"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["touch_targets"], true);
+  assert_eq!(state(&mut c)["touch_targets_pending"], true);
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": 200.0, "y": 400.0, "by": "mouse"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mouse_draws = c.ok(json!({"cmd": "stats"}))["canvas_draws"].as_u64().unwrap();
+  assert!(
+    mouse_draws <= 1,
+    "switching to mouse drew the canvas {mouse_draws} times"
+  );
+  assert_eq!(state(&mut c)["touch_targets"], false);
+  let narrow_mouse = live_layout(&mut c);
+  assert_eq!(live_box(&narrow_mouse, "settings:0"), [32, 32]);
+  assert!(has_live(&narrow_mouse, "undo:0"), "undo returns at 390 px with mouse");
+
+  // pen hover switches from touch back to 32 px right away when nothing is pressed
+  c.ok(json!({"cmd": "hover", "x": 200.0, "y": 400.0, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["touch_targets"], true);
+  c.ok(json!({"cmd": "hover", "x": 200.0, "y": 400.0, "by": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["touch_targets"], false);
+  stop(app, c);
+}

@@ -23,8 +23,11 @@ pub const PANEL_WIDTH: f32 = 304.;
 pub const COMMANDS_NAMED: f32 = 1120.;
 /// Up to this they are under "More".
 pub const COMMANDS_SHOWN: f32 = 672.;
-/// Undo and Redo stay in the bar down to this. Below it the title and the buttons of the window need their room.
+/// Undo and Redo stay in the bar down to this with a mouse. Below it the title and the buttons of the window need
+/// their room.
 pub const HISTORY_SHOWN: f32 = 360.;
+/// With a finger (44 px controls), Undo and Redo go under "More" below this so 390 px keeps every button at 44 px.
+pub const HISTORY_SHOWN_TOUCH: f32 = 448.;
 /// From this width on the tools have their names. With the colours of a pen the row takes 1181 in German, 1268 with the
 /// larger buttons for fingers in English.
 pub const TOOLS_NAMED: f32 = 1280.;
@@ -63,6 +66,8 @@ pub struct Input {
   pub height: f32,
   /// The text size, 1 for the normal one.
   pub text: f32,
+  /// Controls are sized for a finger (44 px).
+  pub touch: bool,
   /// What the tools take of the width when they are at a side.
   pub beside: f32,
   /// What the bars above the page take of the height.
@@ -178,7 +183,7 @@ pub fn plan(i: Input) -> Plan {
     list,
     panel,
     commands: commands(i.width, i.text),
-    history: from(HISTORY_SHOWN),
+    history: from(if i.touch { HISTORY_SHOWN_TOUCH } else { HISTORY_SHOWN }),
     tools: if from(TOOLS_NAMED) {
       Labels::Named
     } else {
@@ -234,6 +239,7 @@ mod tests {
       width,
       height,
       text: 1.,
+      touch: false,
       beside: 0.,
       above: 76.,
       list: List::default(),
@@ -353,6 +359,17 @@ mod tests {
     assert_eq!(labels(1121.), (Labels::Named, Labels::Icons));
     assert_eq!(labels(1279.), (Labels::Named, Labels::Icons));
     assert_eq!(labels(1280.), (Labels::Named, Labels::Named));
+    let touch_history = |w| {
+      plan(Input {
+        touch: true,
+        ..window(w, 800.)
+      })
+      .history
+    };
+    assert!(!touch_history(320.));
+    assert!(!touch_history(390.));
+    assert!(!touch_history(447.));
+    assert!(touch_history(448.));
   }
 
   #[test]

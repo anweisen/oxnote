@@ -8,5 +8,6 @@ pub mod icons;
 pub mod layout;
 pub mod menus;
 pub mod motion;
+pub mod targets;
 pub mod values;
 pub mod web;

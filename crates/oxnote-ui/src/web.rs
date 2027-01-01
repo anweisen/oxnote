@@ -118,16 +118,18 @@ pub fn css() -> String {
   };
   block(":root", &[&colors(&DARK)[..], &measures()].concat());
   block(":root[data-theme=\"light\"]", &colors(&LIGHT));
-  for (pointer, name, px) in [
-    ("any-pointer", "target", size::TARGET_TOUCH_WEB),
-    ("pointer", "row", size::ROW_TOUCH),
-  ] {
-    let _ = writeln!(
-      out,
-      "@media ({pointer}: coarse) {{ :root {{ --{name}: {}; }} }}",
-      rem(px)
-    );
-  }
+  let _ = writeln!(
+    out,
+    "@media (pointer: coarse) {{ :root:not([data-touch=\"false\"]) {{ --target: {}; --row: {}; }} }}",
+    rem(size::TARGET_TOUCH),
+    rem(size::ROW_TOUCH),
+  );
+  let _ = writeln!(
+    out,
+    ":root[data-touch=\"true\"] {{ --target: {}; --row: {}; }}",
+    rem(size::TARGET_TOUCH),
+    rem(size::ROW_TOUCH),
+  );
   out
 }
 
@@ -259,12 +261,14 @@ mod tests {
       up_to(layout::LIST_BESIDE),
       up_to(layout::COMMANDS_NAMED),
       below(layout::HISTORY_SHOWN),
+      below(layout::HISTORY_SHOWN_TOUCH),
       from(layout::TOOLS_NAMED),
     ];
     let queries = sheet
       .split("@media ")
       .skip(1)
-      .flat_map(|rest| rest.split_once(" {").unwrap().0.split(", "));
+      .flat_map(|rest| rest.split_once(" {").unwrap().0.split(", "))
+      .flat_map(|q| q.split(" and "));
     let mut queries: Vec<_> = queries
       .filter(|q| q.contains("width") || q.contains("height"))
       .collect();
