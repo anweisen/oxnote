@@ -1123,13 +1123,14 @@ impl Canvas {
     self.renderer.page_renders()
   }
 
-  /// Test hook: frames that drew only the surroundings of moving highlighter ink into the cached page.
+  /// Test hook: how often only a part was drawn into the cached page: the surroundings of moving highlighter ink, or
+  /// what came into sight when the target grew.
   #[doc(hidden)]
   pub fn page_patches(&self) -> u64 {
     self.renderer.page_patches()
   }
 
-  /// Pixels drawn again by those frames.
+  /// Pixels drawn for those parts.
   pub fn patched_px(&self) -> u64 {
     self.renderer.patched_px()
   }
