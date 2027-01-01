@@ -306,9 +306,9 @@ function pageMenu() {
 }
 
 // What the bar has no room for: the style sheet hides it, by the widths of the shared plan
-const moreMenu = () => [...document.querySelectorAll(".commands > *")]
-  .filter((el) => !el.getClientRects().length)
-  .map((/** @type {any} */ el) => ({
+const moreMenu = () => [...document.querySelectorAll("[data-icon]")]
+  .filter((el) => el.closest(".commands") && !el.getClientRects().length)
+  .map((el) => ({
     label: el.textContent.trim() || el.dataset.hint,
     icon: el.dataset.icon,
     action: el.dataset.action,
