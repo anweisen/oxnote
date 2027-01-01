@@ -60,6 +60,8 @@ it, the same mistakes on both had been found by pressing every control):
 - What closes gives it back to the control that opened it after keys, to the page after a click. A menu that came up at a
   place gives it back to what had it.
 - A press in the page list leaves it in the list. An open text box keeps it.
+- A page chosen in the list that lies over the page, by a click, Enter or Space, closes the list and takes the focus.
+  Escape chooses none: the focus goes back to the button of the list. Beside the page the list stays and keeps the focus.
 - A control that turns off or goes away gives it to the page, on the web too, where nothing had it then.
 - Tab comes to every control but those whose work a key does already: the arrow of a section (Left and Right on its row),
   "+" on a row (its menu), the section on top of the list and its "+" (they repeat a row), the sync button while its menu

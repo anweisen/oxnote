@@ -534,7 +534,13 @@ export function shell(actions) {
     edit,
     remove,
     add,
-    chosen: () => (visit ? leavePane() : narrow.matches && navigation(false)),
+    chosen: () => {
+      if (visit) return leavePane();
+      if (!narrow.matches || pane.hidden) return;
+      // first: a list that closes without a choice gives the focus to its button
+      moveFocus("pageChosen");
+      navigation(false);
+    },
     show: visitPane,
     ended: (to) => {
       leavePane(to);

@@ -21,20 +21,23 @@ pub enum Event {
   /// Any of them closed that a control had opened. What came up at a place instead, as the menu of a row, gives the
   /// focus back to what had it.
   Closes,
-  /// A row of the page list was pressed, or what repeats one.
+  /// A row of the page list was pressed, or what repeats one, and the list stays.
   ListPressed,
+  /// A page was chosen in the list that lies over the page, which goes for it. Without a choice it [`Closes`](Self::Closes).
+  PageChosen,
   /// The control that has the focus turned off or went away.
   TurnsOff,
 }
 
 impl Event {
-  pub const ALL: [Self; 7] = [
+  pub const ALL: [Self; 8] = [
     Self::ListOpens,
     Self::PanelOpens,
     Self::MenuOpens,
     Self::SettingsOpen,
     Self::Closes,
     Self::ListPressed,
+    Self::PageChosen,
     Self::TurnsOff,
   ];
 
@@ -46,6 +49,7 @@ impl Event {
       Self::SettingsOpen => "settingsOpen",
       Self::Closes => "closes",
       Self::ListPressed => "listPressed",
+      Self::PageChosen => "pageChosen",
       Self::TurnsOff => "turnsOff",
     }
   }
@@ -78,7 +82,9 @@ pub const fn goes(event: Event, keys: bool) -> Goes {
     (Event::MenuOpens | Event::SettingsOpen | Event::ListPressed, _) => Goes::Inside,
     (Event::ListOpens | Event::PanelOpens, true) => Goes::Inside,
     (Event::Closes, true) => Goes::Opener,
-    (Event::ListOpens | Event::PanelOpens | Event::Closes, false) | (Event::TurnsOff, _) => Goes::Page,
+    (Event::ListOpens | Event::PanelOpens | Event::Closes, false) | (Event::PageChosen | Event::TurnsOff, _) => {
+      Goes::Page
+    }
   }
 }
 

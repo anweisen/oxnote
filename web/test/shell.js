@@ -514,6 +514,10 @@ const cases = {
       for (const key of ["Enter", "End", "Enter"]) await page.keyboard.press(key);
       await page.waitForSelector("#sync:not([hidden])");
     };
+    await page.click("#new-page");
+    await page.keyboard.type("second");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelectorAll("#tree .page:not(.editing)").length === 2);
     await page.setViewportSize({ width: 600, height: 800 });
     await page.click("#navigation");
     await is(true, "stage", "opened by a click");
@@ -523,7 +527,33 @@ const cases = {
     await is(true, "row", "opened by a key");
     await page.locator("#tree .page").first().click();
     await is(false, "stage", "a page");
+    const wrong = [];
+    let open = null;
+    for (const key of ["Enter", "Space"]) {
+      for (const move of ["ArrowDown", "ArrowUp", null]) {
+        await page.focus("#navigation");
+        await page.keyboard.press("Enter");
+        await is(true, "row", "opened by a key");
+        open ??= (await focused(page)).text;
+        assert.equal((await focused(page)).text, open, "the row of the page chosen before");
+        if (move) await page.keyboard.press(move);
+        open = (await focused(page)).text;
+        await page.keyboard.press(key);
+        await painted(page);
+        const now = [await page.isVisible("#tree"), (await focused(page)).id];
+        if (now.join() !== "false,stage") wrong.push([key, move, ...now]);
+      }
+    }
+    assert.deepEqual(wrong, [], "a page opened by a key has the focus, and the list is gone");
     await page.setViewportSize({ width: 1000, height: 800 });
+    await page.waitForSelector("#tree .selected");
+    for (const key of ["Enter", "Space"]) {
+      await page.evaluate(() => document.querySelector("#tree .selected").focus());
+      await page.keyboard.press(key === "Enter" ? "ArrowDown" : "ArrowUp");
+      await page.keyboard.press(key);
+      await is(true, "row", `${key} beside the page`);
+    }
+    await page.focus("#stage");
     await page.evaluate(() => document.documentElement.style.setProperty("--pane", "480px"));
     await is(true, "stage", "beside the page");
     await sync();

@@ -37,7 +37,19 @@ impl Viewer {
     self.redraw = true;
   }
 
-  /// Closes the list that lies over the page, for a press on the page or for what opens one. Whether there was one.
+  /// A page was chosen in the list. Whether the list lay over the page and went.
+  pub(super) fn page_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    let over = self.around.plan.list.is_over();
+    if over {
+      let keys = window.last_input_was_keyboard();
+      self.close_drawer();
+      self.move_focus(Event::PageChosen, keys, None, window, cx);
+      cx.notify();
+    }
+    over
+  }
+
+  /// Whether a press on the page only closed the list that lay over it.
   pub(super) fn press_closes_drawer(&mut self, cx: &mut Context<Self>) -> bool {
     let over = self.around.plan.list.is_over();
     if over {

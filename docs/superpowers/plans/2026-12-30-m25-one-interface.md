@@ -319,7 +319,8 @@ with file and line is in the notes of the supervisor.
 
 One rule on both hosts: what opens by keys takes the focus (list: the open page's row; panel: its first control; menu:
 its first entry), what opens by a click leaves it on the page; what closes gives it back to the control that opened it
-after keys and to the page after a click. A press in the list leaves the focus in the list. A control that turns off
+after keys and to the page after a click. A press in the list leaves the focus in the list, but a page chosen in a list
+over the page closes it and takes the focus. A control that turns off
 gives the focus to the page.
 
 - [x] The rule as a function in `oxnote-ui` with its cases in `contracts/`, used by both hosts; the nine known entries

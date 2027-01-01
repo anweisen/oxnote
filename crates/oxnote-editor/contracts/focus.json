@@ -17,6 +17,8 @@
     {"event": "closes", "by": "pointer", "goes": "page"},
     {"event": "listPressed", "by": "keys", "goes": "inside"},
     {"event": "listPressed", "by": "pointer", "goes": "inside", "why": "The arrows go on from the row."},
+    {"event": "pageChosen", "by": "keys", "goes": "page", "why": "The list lay over the page and goes: one goes on on the page one chose. Escape chooses none and closes."},
+    {"event": "pageChosen", "by": "pointer", "goes": "page"},
     {"event": "turnsOff", "by": "keys", "goes": "page"},
     {"event": "turnsOff", "by": "pointer", "goes": "page"}
   ]

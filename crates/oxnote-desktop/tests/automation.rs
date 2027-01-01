@@ -5982,6 +5982,7 @@ fn a_page_opened_by_a_key_closes_the_drawer_and_no_list_beside() {
     (&["up", "enter"][..], "b"),
     (&["enter"], "b"),
     (&["down", "space"], "c"),
+    (&["space"], "c"),
   ] {
     shell_click(&mut c, &nav);
     shell_key(&mut c, "escape");

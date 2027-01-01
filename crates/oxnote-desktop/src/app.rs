@@ -4904,7 +4904,8 @@ impl Viewer {
     cx.notify();
   }
 
-  fn tree_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+  fn tree_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    let over = self.around.plan.list.is_over();
     let Some(Doc { tree, .. }) = &mut self.doc else {
       return false;
     };
@@ -4934,12 +4935,12 @@ impl Viewer {
       "right" if branch => tree.cursor += 1,
       "enter" | "space" => {
         if let RowKind::Page(id) = kind {
-          // the page is open: Space pans it
-          if key == "space" && self.selected == Some(id) {
+          // the page is open and in sight: Space pans it
+          if key == "space" && !over && self.selected == Some(id) {
             return false;
           }
           self.select(Some(id), cx);
-          self.press_closes_drawer(cx);
+          self.page_chosen(window, cx);
           return true;
         } else if branch {
           tree.disclose(kind);
@@ -5076,8 +5077,7 @@ impl Viewer {
                       doc.tree.go_to(kind);
                     }
                     this.select(Some(id), cx);
-                    // the drawer goes with the press, and the focus to the page
-                    if !this.press_closes_drawer(cx) {
+                    if !this.page_chosen(window, cx) {
                       pressed(this, window, cx);
                     }
                   } else {
@@ -5304,7 +5304,7 @@ impl Render for Viewer {
             }
           }
         }
-        if !ctrl && this.tree_focus.is_focused(window) && !this.editing_text() && this.tree_key(&k.key, cx) {
+        if !ctrl && this.tree_focus.is_focused(window) && !this.editing_text() && this.tree_key(&k.key, window, cx) {
           return;
         }
         let canvas_focused = this.focus.is_focused(window);
