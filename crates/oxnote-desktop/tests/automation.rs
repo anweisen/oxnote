@@ -1752,6 +1752,8 @@ fn each_action_stays_within_its_work_budget() {
       }
     }
   }
+  // GPUI takes the pictures as the canvas draws them
+  assert_eq!(c.ok(json!({"cmd": "stats"}))["swapped_px"], 0);
   stop(app, c);
   assert!(over.is_empty(), "over budget:\n{over}");
   assert!(strokes(&notebook) > before, "strokes were committed");

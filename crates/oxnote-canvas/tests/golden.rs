@@ -949,6 +949,68 @@ fn srgb_and_bgra_targets_match() {
   assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2), "{a:?} vs {b:?}");
 }
 
+/// For a host whose pictures are BGRA: the same pixels, without a pass over them, also with highlighter ink, which has a
+/// layer of its own, in a second frame from the page cache and after the view grew.
+#[test]
+fn a_bgra_canvas_gives_bgra_without_swapping() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let png = add_png(&mut nb, &mut store);
+  let line = |tool, color, y| {
+    let points = vec![InkPoint::new(5.0, y), InkPoint::new(150.0, y + 20.0)];
+    stroke(tool, color, 6.0, points)
+  };
+  let p = page(vec![
+    Block::new(
+      Point::new(10.0, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(png),
+        ..Default::default()
+      }),
+    ),
+    Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent {
+        strokes: vec![
+          line(InkTool::Pen, Color::rgb(200, 30, 10), 20.0),
+          line(InkTool::Highlighter, Color::rgb(20, 120, 250), 30.0),
+        ],
+      }),
+    ),
+  ]);
+  let draw = |format, bgra: bool| {
+    let options = CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    };
+    let mut canvas = Canvas::with_options(d, q, format, options);
+    canvas.set_page(d, q, &p, &nb, &store);
+    let pictures = [(120, 80), (120, 80), (170, 90)].map(|size| {
+      let v = view(size, 1.0, Point::ZERO);
+      match bgra {
+        true => oxnote_canvas::render_step_to_bgra(d, q, &mut canvas, &v),
+        false => oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v),
+      }
+    });
+    (pictures, canvas.swapped_px())
+  };
+  let (rgba, bgra) = (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm);
+  let (mut want, none) = draw(rgba, false);
+  let red = |px: &&[u8; 4]| px[0] > px[2];
+  assert!(want[0].as_chunks().0.iter().any(|px| red(&px)), "the order shows");
+  want
+    .iter_mut()
+    .flat_map(|p| p.as_chunks_mut::<4>().0)
+    .for_each(|px| px.swap(0, 2));
+  let (direct, swapped) = draw(bgra, true);
+  assert!(direct == want, "the same pixels");
+  assert_eq!([none, swapped], [0, 0]);
+  let (other, swapped) = draw(rgba, true);
+  assert!(other == want);
+  assert_eq!(swapped, 2 * 120 * 80 + 170 * 90);
+}
+
 #[test]
 fn prepared_on_a_worker_thread_matches_set_page() {
   fn send<T: Send>(_: &T) {}

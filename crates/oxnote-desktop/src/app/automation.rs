@@ -1503,7 +1503,7 @@ impl Viewer {
     let store_cached_bytes = store.map_or(0, |s| s.cached_page_bytes() as u64);
     let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
     let mut ink_tile_gpu_bytes = 0;
-    let mut software_adapter = None;
+    let (mut software_adapter, mut swapped_px) = (None, 0);
     let (mut page_renders, mut page_patches, mut prepares, mut geometry_bytes) = (0, 0, 0, 0);
     self.host.with_canvas(&mut |device, _, canvas| {
       software_adapter = Some(device.adapter_info().device_type == wgpu::DeviceType::Cpu);
@@ -1511,6 +1511,7 @@ impl Viewer {
       page_renders = canvas.page_renders();
       page_patches = canvas.page_patches();
       prepares = canvas.prepares();
+      swapped_px = canvas.swapped_px();
       geometry_bytes = canvas.geometry_bytes();
       pdf_cache_bytes = canvas.pdf_cache_bytes();
       image_cache_bytes = canvas.image_cache_bytes();
@@ -1533,6 +1534,7 @@ impl Viewer {
       "page_renders": page_renders,
       "page_patches": page_patches,
       "prepares": prepares,
+      "swapped_px": swapped_px,
       "frames_without_box": a.without_box,
       "geometry_bytes": geometry_bytes,
       "tree_rows_built": self.tree_rows_built,

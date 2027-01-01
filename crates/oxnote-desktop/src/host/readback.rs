@@ -12,7 +12,10 @@ use crate::gpu::{self, Gpu};
 use crate::hover::{Hover, frame_time};
 use crate::pen::PenInput;
 use crate::trace;
-use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_step_to_rgba};
+use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_step_to_bgra};
+
+/// That of GPUI's images: another order would have to be swapped in each picture, pixel by pixel.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 pub struct ReadbackHost {
   gpu: Option<(Gpu, Canvas)>,
@@ -49,7 +52,7 @@ impl ReadbackHost {
   fn ensure(&mut self) -> &mut (Gpu, Canvas) {
     self.gpu.get_or_insert_with(|| {
       let gpu = Gpu::new(&gpu::instance(wgpu::Backends::PRIMARY), None).expect("GPU for the canvas");
-      let canvas = new_canvas(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
+      let canvas = new_canvas(&gpu.device, &gpu.queue, FORMAT);
       (gpu, canvas)
     })
   }
@@ -111,7 +114,7 @@ impl Host for ReadbackHost {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
       canvas.time_gpu(&gpu.device, &gpu.queue, trace::on());
-      let mut bytes = render_step_to_rgba(&gpu.device, &gpu.queue, canvas, view);
+      let bytes = render_step_to_bgra(&gpu.device, &gpu.queue, canvas, view);
       if trace::on() {
         let frame = trace::Frame {
           render: t.elapsed(),
@@ -128,10 +131,6 @@ impl Host for ReadbackHost {
           canvas.frame_stats(),
           canvas.shape_stats(),
         );
-      }
-      // GPUI images are BGRA
-      for px in bytes.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
       }
       let frame = image::Frame::new(image::RgbaImage::from_raw(view.size_px.0, view.size_px.1, bytes)?);
       let image = Arc::new(RenderImage::new(vec![frame]));

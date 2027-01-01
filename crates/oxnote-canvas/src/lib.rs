@@ -156,6 +156,7 @@ pub struct Canvas {
   zoom_held: bool,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
+  swapped_px: u64,
   /// Decoded images `set_page` prepared lately.
   images: ImageCpuCache,
   /// On-demand images ([`CanvasOptions::async_images`]) the last frame was missing.
@@ -345,6 +346,7 @@ impl Canvas {
       lifted_strokes: Vec::new(),
       lifted_current: HashMap::new(),
       readback: None,
+      swapped_px: 0,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       image_held: false,
       zoom_held: false,
@@ -1128,6 +1130,12 @@ impl Canvas {
   #[doc(hidden)]
   pub fn page_patches(&self) -> u64 {
     self.renderer.page_patches()
+  }
+
+  /// Test hook: pixels read back in another order of the channels than asked for, which the processor had to change.
+  #[doc(hidden)]
+  pub fn swapped_px(&self) -> u64 {
+    self.swapped_px
   }
 
   /// Pixels drawn for those parts.
@@ -1927,7 +1935,7 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
   while canvas.renderer.upload_images(device, queue, u64::MAX, &first) {}
   let ink = std::mem::replace(&mut canvas.renderer.ink_upload_budget, u64::MAX);
   canvas.begun = true;
-  let out = readback(device, queue, canvas, view);
+  let out = readback(device, queue, canvas, view, false);
   canvas.renderer.ink_upload_budget = ink;
   canvas.upload_budget = budget;
   out
@@ -1936,7 +1944,12 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
 /// Like [`render_to_rgba`], but one frame as a window draws it, within the upload budgets: for a host that shows frames
 /// this way.
 pub fn render_step_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
-  readback(device, queue, canvas, view)
+  readback(device, queue, canvas, view, false)
+}
+
+/// As [`render_step_to_rgba`], with BGRA8 pixels. A canvas of a BGRA format has them so: nothing is left to swap.
+pub fn render_step_to_bgra(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
+  readback(device, queue, canvas, view, true)
 }
 
 // Some integrated Intel Vulkan adapters expose no coherent, cached memory type. Reading the
@@ -2025,7 +2038,7 @@ impl Readback {
   }
 }
 
-fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
+fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View, to_bgra: bool) -> Vec<u8> {
   use wgpu::TextureFormat as F;
   let format = canvas.format();
   let bgra = match format {
@@ -2097,7 +2110,8 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
   let mut out = rb.pixels(&slice.get_mapped_range().expect("readback buffer mapped"));
   buffer.unmap();
   canvas.readback = Some(rb);
-  if bgra {
+  if bgra != to_bgra {
+    canvas.swapped_px += u64::from(w) * u64::from(h);
     for px in out.as_chunks_mut::<4>().0 {
       px.swap(0, 2);
     }
