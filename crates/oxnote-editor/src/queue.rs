@@ -342,6 +342,12 @@ impl CommandQueue {
     }
   }
 
+  /// Two moves of the caret, the second with the selection.
+  pub fn push_text_select_all(&mut self) {
+    self.push_text_move(Motion::DocStart, false, false);
+    self.push_text_move(Motion::DocEnd, true, false);
+  }
+
   pub fn push_text_vertical(&mut self, down: bool, extend: bool, repeat: bool) {
     self.pushed += 1;
     let rep = usize::from(repeat);

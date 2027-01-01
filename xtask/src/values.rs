@@ -10,7 +10,6 @@ use crate::Finding;
 const RUST: [&str; 2] = ["crates/oxnote-desktop/src", "crates/oxnote-web/src"];
 
 const LASSO: &str = "the line of the lasso on the page: part of the canvas, the same in both themes";
-const INK: &str = "ink: the text a page starts with";
 
 /// File, text, how often it is there and why.
 const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
@@ -98,8 +97,6 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
     1,
     LASSO,
   ),
-  ("crates/oxnote-desktop/src/app.rs", "Color::rgb(20, 20, 20)", 1, INK),
-  ("crates/oxnote-web/src/viewer.rs", "Color::rgb(20, 20, 20)", 1, INK),
 ];
 
 pub fn check(files: &[(PathBuf, Vec<u8>)]) -> Vec<Finding> {

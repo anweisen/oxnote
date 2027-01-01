@@ -4,6 +4,7 @@ const pointers = require("./contacts.js");
 const { contract } = require("./contract.js");
 const keys = require("./keys.js");
 const { focused, list, ops, painted, runCases } = require("./shell.js");
+const text = require("./text.js");
 
 const box = (page, selector) => page.locator(selector).boundingBox();
 const middle = async (page, selector) => {
@@ -752,6 +753,7 @@ const cases = {
     await page.keyboard.type("hello");
     await slowly();
     await pick("Paste");
+    await page.keyboard.press("End");
     await page.keyboard.type(" you");
     await over();
     assert.equal(await page.textContent(".notice"), "Not pasted: the text was changed or closed meanwhile.");
@@ -783,7 +785,7 @@ const cases = {
     await page.mouse.click(x + 5, y + 3, { button: "right" });
     await page.locator("#menu button", { hasText: "Paste" }).click();
     await page.waitForTimeout(100);
-    assert.equal(await text(), "abhello you", "what the cut had copied");
+    assert.equal(await text(), "hello you", "what the cut had copied, for the word that the menu was for");
   }),
 
   async "a long touch opens the menu of a row; on the page only the hand does, never a tool"(page, tools) {
@@ -2404,6 +2406,6 @@ const cases = {
 };
 
 module.exports = async (tools) => {
-  await runCases({ ...cases, ...keys.cases }, tools);
+  await runCases({ ...cases, ...keys.cases, ...text.cases }, tools);
   await require("./controls.js")(tools);
 };

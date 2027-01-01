@@ -4,12 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use glyphon::cosmic_text::Align;
-use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
+use glyphon::cosmic_text::{Align, LayoutGlyph};
+use glyphon::{Affinity, Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
   Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, ContentHash, FileContent, ImageContent, InkTool,
   ListKind, Page, PageBackground, PageContext, PageId, Paragraph, Point, Rect, Size, StrokeId, Table, Tag,
-  TextBlockLines, TextBoxLine, TextItem, text_layout,
+  TextBlockLines, TextBoxLine, TextHit, TextItem, text_layout,
 };
 use oxnote_ink::index::{FastMap, FastSet};
 
@@ -408,11 +408,12 @@ impl Scene {
     let paragraphs = &self.parts[at].paragraphs;
     let i = paragraphs.binary_search_by_key(&item, |p| p.0).ok()?;
     let tb = &self.texts[self.before(at).texts + paragraphs[i].1];
-    let text = tb.buffer.lines.first().map_or("", |l| l.text());
-    let byte = text.char_indices().nth(offset).map_or(text.len(), |(b, _)| b);
+    let (line, rest) = line_of(tb, offset);
+    let text = tb.buffer.lines.get(line).map_or("", |l| l.text());
+    let byte = byte_of(text, rest);
     let mut found: Option<(f32, f32, f32)> = None;
     let mut first_line = None;
-    for run in tb.buffer.layout_runs() {
+    for run in tb.buffer.layout_runs().filter(|r| r.line_i == line) {
       first_line.get_or_insert((run.line_top, run.line_height));
       for (k, g) in run.glyphs.iter().enumerate() {
         if g.start <= byte && byte < g.end || g.start == byte {
@@ -431,26 +432,119 @@ impl Scene {
     Some(caret(tb, x, top, height))
   }
 
-  /// The top-level paragraph of text block `block` nearest to page point `p`, and the character offset in it.
-  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<(usize, usize)> {
+  /// The top-level paragraph of text block `block` nearest to page point `p`, and the place in it.
+  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<TextHit> {
+    /// How far beside a line a point still counts as on it, in points.
+    const BESIDE: f32 = 3.0;
     let at = self.part_of(block)?;
     let first = self.before(at).texts;
-    let (item, tb) = self.parts[at]
-      .paragraphs
-      .iter()
-      .map(|(item, t)| (*item, &self.texts[first + t]))
-      .min_by(|(_, a), (_, b)| {
-        // vertical distance from the paragraph's box, 0 inside it
-        let d = |t: &TextBox| (t.origin.y - p.y).max(p.y - (t.origin.y + t.size.height)).max(0.0);
-        d(a).total_cmp(&d(b))
-      })?;
-    let text = tb.buffer.lines.first().map_or("", |l| l.text());
-    let y = (p.y - tb.origin.y).clamp(0.0, (tb.size.height - 0.01).max(0.0));
-    let byte = match tb.buffer.hit(p.x - tb.origin.x, y) {
-      Some(c) => c.index.min(text.len()),
-      None => text.len(),
+    let paragraphs = &self.parts[at].paragraphs;
+    let text = |i: usize| &self.texts[first + paragraphs[i].1];
+    let bottom = |t: &TextBox| t.origin.y + t.size.height;
+    // they stand below each other
+    let below = paragraphs.partition_point(|(_, t)| bottom(&self.texts[first + t]) < p.y);
+    let i = match below {
+      0 => 0,
+      n if n == paragraphs.len() => n.checked_sub(1)?,
+      n if p.y - bottom(text(n - 1)) <= text(n).origin.y - p.y => n - 1,
+      n => n,
     };
-    Some((item, text[..byte].chars().count()))
+    let item = paragraphs.get(i)?.0;
+    let tb = text(i);
+    let (x, y) = (p.x - tb.origin.x, p.y - tb.origin.y);
+    let inside = tb.buffer.layout_runs().any(|r| {
+      let ends = |(a, b): (f32, f32), g: &LayoutGlyph| (a.min(g.x), b.max(g.x + g.w));
+      let (left, right) = r.glyphs.iter().fold((f32::MAX, f32::MIN), ends);
+      (r.line_top..r.line_top + r.line_height).contains(&y) && (left - BESIDE..right + BESIDE).contains(&x)
+    });
+    let Some(c) = tb.buffer.hit(x, y.clamp(0.0, (tb.size.height - 0.01).max(0.0))) else {
+      let chars = tb.buffer.lines.last().map_or(0, |l| l.text().chars().count());
+      let offset = chars_before(tb, tb.buffer.lines.len().saturating_sub(1)) + chars;
+      return Some(TextHit {
+        item,
+        offset,
+        under: offset,
+        inside: false,
+      });
+    };
+    let text = tb.buffer.lines.get(c.line).map_or("", |l| l.text());
+    let offset = chars_before(tb, c.line) + text.get(..c.index).unwrap_or(text).chars().count();
+    Some(TextHit {
+      item,
+      offset,
+      under: offset - usize::from(c.affinity == Affinity::Before && c.index > 0),
+      inside,
+    })
+  }
+
+  /// What the text from `from` to `to` (paragraph and character offset) of text block `block` covers of the page, a
+  /// rectangle for each line, of those that reach into `band` (from, to). The end of a line that the selection goes
+  /// over shows a little beside the text, so that an empty one shows, too.
+  pub fn text_range(
+    &self,
+    block: BlockId,
+    from: (usize, usize),
+    to: (usize, usize),
+    (y0, y1): (f32, f32),
+  ) -> Option<Vec<Rect>> {
+    /// Of the height of the line.
+    const LINE_END: f32 = 0.3;
+    let at = self.part_of(block)?;
+    let paragraphs = &self.parts[at].paragraphs;
+    let first = self.before(at).texts;
+    let text = |t: &usize| &self.texts[first + t];
+    let start = paragraphs.partition_point(|(item, t)| *item < from.0 || text(t).origin.y + text(t).size.height < y0);
+    let mut out = Vec::new();
+    for (item, t) in &paragraphs[start..] {
+      let tb = text(t);
+      if *item > to.0 || tb.origin.y > y1 {
+        break;
+      }
+      let a = if *item == from.0 { from.1 } else { 0 };
+      let b = if *item == to.0 { to.1 } else { usize::MAX };
+      // of the part between two soft breaks: its characters before, and the selected bytes of it
+      let (mut line, mut before, mut bytes) = (usize::MAX, 0, (0, 0));
+      let mut runs = tb.buffer.layout_runs().peekable();
+      while let Some(run) = runs.next() {
+        let top = tb.origin.y + run.line_top;
+        if top > y1 {
+          break;
+        }
+        if top + run.line_height < y0 {
+          continue;
+        }
+        if run.line_i != line {
+          line = run.line_i;
+          before = chars_before(tb, line);
+          let byte = |at: usize| byte_of(run.text, at.saturating_sub(before));
+          bytes = (byte(a), byte(b));
+        }
+        let mut add = |x: f32, w: f32, joins: bool| match out.last_mut() {
+          Some(last) if joins => {
+            let last: &mut Rect = last;
+            last.size.width = (x + w - last.origin.x).max(last.size.width);
+          }
+          _ => out.push(Rect::new(x, top, w, run.line_height)),
+        };
+        let mut end: Option<f32> = None;
+        for g in run.glyphs.iter().filter(|g| g.start < bytes.1 && g.end > bytes.0) {
+          // text in two directions has gaps in what is selected
+          add(tb.origin.x + g.x, g.w, end.is_some_and(|e| (g.x - e).abs() < 0.1));
+          end = Some(g.x + g.w);
+        }
+        let last = runs.peek().is_none_or(|next| next.line_i != line);
+        let length = before + run.text.chars().count();
+        if last && a <= length && b > length {
+          let right = run.glyphs.iter().map(|g| g.x + g.w).fold(0.0, f32::max);
+          add(
+            tb.origin.x + right,
+            LINE_END * run.line_height,
+            end.is_some_and(|e| (right - e).abs() < 0.1),
+          );
+        }
+      }
+    }
+    Some(out)
   }
 
   /// Laid-out lines of text block `block` in its own points, for a highlighter or eraser on it (M18-11), of a long text
@@ -485,6 +579,31 @@ impl Scene {
   }
 }
 
+/// The characters of a paragraph before part `line` of it: parts end at soft breaks.
+fn chars_before(tb: &TextBox, line: usize) -> usize {
+  let lines = tb.buffer.lines.iter().take(line);
+  lines
+    .map(|l| l.text().chars().count() + l.ending().as_str().chars().count().max(1))
+    .sum()
+}
+
+/// The part of a paragraph that character offset `offset` is in, and the offset there.
+fn line_of(tb: &TextBox, mut offset: usize) -> (usize, usize) {
+  let last = tb.buffer.lines.len().saturating_sub(1);
+  for (i, l) in tb.buffer.lines.iter().enumerate() {
+    let chars = l.text().chars().count();
+    if offset <= chars || i == last {
+      return (i, offset);
+    }
+    offset = offset.saturating_sub(chars + l.ending().as_str().chars().count().max(1));
+  }
+  (0, offset)
+}
+
+fn byte_of(text: &str, chars: usize) -> usize {
+  text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b)
+}
+
 /// The lines of paragraph `item`, laid out as `tb`, that reach into `y0..y1`, relative to `origin`.
 fn box_lines(tb: &TextBox, item: usize, origin: Point, (y0, y1): (f32, f32), out: &mut Vec<TextBoxLine>) {
   let (ox, oy) = (tb.origin.x - origin.x, tb.origin.y - origin.y);
@@ -511,7 +630,7 @@ fn box_lines(tb: &TextBox, item: usize, origin: Point, (y0, y1): (f32, f32), out
     if bottom < y0 - origin.y || top > y1 - origin.y {
       continue;
     }
-    let shown = |g: &&glyphon::cosmic_text::LayoutGlyph| {
+    let shown = |g: &&LayoutGlyph| {
       let text = run.text.get(g.start..g.end).unwrap_or_default();
       g.w > 0.0 && g.w.is_finite() && g.x.is_finite() && !text.trim().is_empty()
     };
@@ -2072,15 +2191,83 @@ mod tests {
     // an empty paragraph still has a caret, below the others
     assert!(c(2, 0).origin.y > b.origin.y);
     assert!(scene.caret_rect(id, 7, 0).is_none());
+    let at = |p| scene.text_hit(id, p).map(|h| (h.item, h.offset));
     // hit testing inverts caret placement
     for (item, off) in [(0, 0), (0, 4), (0, 11), (1, 5), (1, 60), (2, 0)] {
       let r = c(item, off);
       let p = Point::new(r.origin.x + 0.4, r.origin.y + r.size.height / 2.0);
-      assert_eq!(scene.text_hit(id, p), Some((item, off)), "{item} {off}");
+      assert_eq!(at(p), Some((item, off)), "{item} {off}");
     }
     // far below or above picks the nearest paragraph
-    assert_eq!(scene.text_hit(id, Point::new(15.0, 5000.0)).map(|h| h.0), Some(2));
-    assert_eq!(scene.text_hit(id, Point::new(10.5, -50.0)), Some((0, 0)));
+    assert_eq!(at(Point::new(15.0, 5000.0)).map(|h| h.0), Some(2));
+    assert_eq!(at(Point::new(10.5, -50.0)), Some((0, 0)));
+  }
+
+  #[test]
+  fn a_hit_says_which_character_is_under_the_pointer() {
+    let block = text_block(10.0, 20.0, None, vec![para("Hello"), para(""), para("you")]);
+    let id = block.id;
+    let scene = build(&page(vec![block]), &Notebook::new("t"));
+    let c = |item, off| scene.caret_rect(id, item, off).unwrap();
+    let (l, r) = (c(0, 4), c(0, 5));
+    let y = l.origin.y + l.size.height / 2.0;
+    let hit = |x: f32, y: f32| scene.text_hit(id, Point::new(x, y)).unwrap();
+    let w = r.origin.x - l.origin.x;
+    let (left, right) = (hit(l.origin.x + 0.2 * w, y), hit(r.origin.x - 0.2 * w, y));
+    assert_eq!((left.offset, left.under, left.inside), (4, 4, true));
+    assert_eq!(
+      (right.offset, right.under, right.inside),
+      (5, 4, true),
+      "the right half of the o"
+    );
+    assert!(!hit(r.origin.x + 40.0, y).inside, "beside the line");
+    assert!(!hit(l.origin.x, c(1, 0).origin.y + 2.0).inside, "an empty line");
+    assert!(!hit(l.origin.x, 5000.0).inside);
+  }
+
+  #[test]
+  fn caret_and_hit_know_the_lines_after_a_soft_break() {
+    let block = text_block(10.0, 20.0, None, vec![para("one\ntwo and"), para("three")]);
+    let id = block.id;
+    let scene = build(&page(vec![block]), &Notebook::new("t"));
+    let c = |item, off| scene.caret_rect(id, item, off).unwrap();
+    assert!(c(0, 4).origin.y > c(0, 3).origin.y + 5.0, "the next line");
+    assert_eq!(c(0, 4).origin.x, c(0, 0).origin.x);
+    for off in [0, 3, 4, 7, 11] {
+      let r = c(0, off);
+      let p = Point::new(r.origin.x + 0.2, r.origin.y + r.size.height / 2.0);
+      assert_eq!(scene.text_hit(id, p).map(|h| (h.item, h.offset)), Some((0, off)));
+    }
+  }
+
+  #[test]
+  fn a_range_of_text_covers_its_lines() {
+    let long = "the quick brown fox jumps over the lazy dog ".repeat(3);
+    let block = text_block(10.0, 20.0, Some(120.0), vec![para(&long), para(""), para("one\ntwo")]);
+    let id = block.id;
+    let scene = build(&page(vec![block]), &Notebook::new("t"));
+    let c = |item, off| scene.caret_rect(id, item, off).unwrap();
+    let all = (f32::MIN, f32::MAX);
+    let range = |a, b| scene.text_range(id, a, b, all).unwrap();
+    let word = range((0, 4), (0, 9));
+    assert_eq!(word.len(), 1);
+    assert!((word[0].origin.x - c(0, 4).origin.x).abs() < 0.1, "{word:?}");
+    assert!((word[0].right() - c(0, 9).origin.x).abs() < 0.1, "{word:?}");
+    assert_eq!(
+      (word[0].origin.y, word[0].size.height),
+      (c(0, 4).origin.y, c(0, 4).size.height)
+    );
+    assert!(range((0, 4), (0, 4)).is_empty());
+    let whole = range((0, 0), (2, 7));
+    let tops: std::collections::BTreeSet<i32> = whole.iter().map(|r| r.origin.y as i32).collect();
+    assert_eq!(tops.len(), whole.len(), "one for each line: {whole:?}");
+    let empty = whole.iter().find(|r| r.origin.y == c(1, 0).origin.y).unwrap();
+    assert!(empty.size.width > 1.0, "an empty line shows");
+    assert_eq!(whole.last().unwrap().origin.y, c(2, 4).origin.y, "after the soft break");
+    assert!((whole.last().unwrap().right() - c(2, 7).origin.x).abs() < 0.1);
+    // only what is asked for is worked out
+    let y = c(1, 0).origin.y + 2.0;
+    assert_eq!(scene.text_range(id, (0, 0), (2, 7), (y, y)).unwrap(), [*empty]);
   }
 
   #[test]

@@ -819,8 +819,9 @@ turns what it gets into the shared pen events and decides nothing itself. If tha
 
 ### M18-17 Ctrl+A selects all in a text box
 
-Status: open (found 2026-12-31). Hosts: desktop and web.
+Status: done (2027-01-02, with M25-7). Hosts: desktop and web.
 
-With the caret in a text box on the page, Ctrl+A (Cmd+A) does nothing. Web: tried in Chromium; "Select all" in the menu of
-the text box works. Desktop: tried on Linux, and there is no menu of a text box, so nothing selects all at once. In the fields of the web (filter, names, search) the browser does it. The key belongs into the shared table
-(`shortcuts.rs`, place "text box"), so that both hosts and the list of shortcuts have it.
+With the caret in a text box on the page, Ctrl+A (Cmd+A) did nothing. The key is in the shared table now (`shortcuts.rs`,
+`Action::SelectAll`, place "text box"), so both hosts have it; cases in `contracts/shortcuts.json`. Like Cut, Copy and
+Paste it is not listed in the settings: every program has it. It waits in the queue of commands with what is typed, so
+letters typed just before it are selected, too.

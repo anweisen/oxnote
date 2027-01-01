@@ -125,6 +125,19 @@ impl TextBoxLine {
   }
 }
 
+/// The place in a laid-out text that is nearest to a point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextHit {
+  /// Which of the top-level items, a paragraph.
+  pub item: usize,
+  /// Where the caret goes: the characters before it.
+  pub offset: usize,
+  /// The character that the point is on, or the nearest one.
+  pub under: usize,
+  /// The point is on a line of the text, not beside it.
+  pub inside: bool,
+}
+
 /// The laid-out lines of one text block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextBlockLines {

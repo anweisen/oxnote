@@ -17,20 +17,23 @@ pub mod route;
 pub mod settings;
 pub mod shortcuts;
 mod text;
+mod text_pointer;
 mod textbox;
 mod textline;
 mod tool_keys;
+mod words;
 
 pub use editor::{
   Context, Dropped, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted,
   PdfReplacePlan, ShownBlock, TextLinesRequest, Tool, TreeEdit, TreeFacts, UndoBatch,
 };
 pub use geom::picks_up;
-pub use oxnote_core::{TextBlockLines, TextBoxLine};
+pub use oxnote_core::{TextBlockLines, TextBoxLine, TextHit};
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke, highlighter_text_color};
 pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{PRESSURE_OPTIONS, Presets, PressureOption, Settings, ToolSettings};
+pub use text_pointer::{TextPointer, TextPress, TextSteps, TextUnit};
 pub use textbox::{Motion, TextCaret, TextPos};
 pub use tool_keys::{TAP_MS, ToolKeys};
 

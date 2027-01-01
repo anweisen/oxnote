@@ -25,7 +25,8 @@ use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode}
 use oxnote_editor::shortcuts::{self, Action, Key, Place as KeyPlace};
 use oxnote_editor::{
   CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind, Presets,
-  Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolKeys, ToolSettings, UndoBatch,
+  Response, Sample, Settings, TextCaret, TextLinesRequest, TextPointer, TextPos, TextSteps, Tip, Tool, ToolKeys,
+  ToolSettings, UndoBatch,
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
@@ -43,7 +44,7 @@ use crate::hover;
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
-use crate::pen::{Lasso, PadGesture, PenEvent, PenInput, TextTouch, TextTouchEffect, guide};
+use crate::pen::{Lasso, PadGesture, PenEvent, PenInput, guide};
 use crate::rest::RestTimer;
 use crate::settings::SettingsFile;
 use crate::stats::Samples;
@@ -456,10 +457,9 @@ struct Viewer {
   tooltips: hints::Tooltips,
   /// A left-button gesture is going to the editor.
   inking: bool,
-  /// A single-finger touch gesture with the Text tool, held until it commits or lifts.
-  text_touch: Option<TextTouch>,
-  /// A mouse or promoted-pen drag is extending the text selection.
-  text_selecting: bool,
+  text: TextPointer,
+  /// Shift is held: a pen or finger says nothing of it.
+  shift: bool,
   /// Focus the viewer on the next render (e.g. after a touch tap opens a text box).
   focus_canvas: bool,
   /// The selection is being dragged: its strokes are lifted on the canvas.
@@ -578,6 +578,8 @@ fn mouse_pointer(button: MouseButton) -> Option<(u32, Button)> {
 fn points_scale(window: &Window) -> f32 {
   window.scale_factor() * oxnote_canvas::PX_PER_PT
 }
+
+type TextHits<'a> = dyn FnMut(BlockId, oxnote_core::Point) -> Option<oxnote_core::TextHit> + 'a;
 
 /// What an error of the editor means for what the user just did.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -813,8 +815,7 @@ impl Viewer {
       self.trace_note = None;
     }
     self.pen_state().forget_stroke();
-    self.cancel_text_touch();
-    self.cancel_text_selecting();
+    self.cancel_text();
     self.inking = false;
     if let (Some(doc), Some(id)) = (&mut self.doc, page) {
       match doc.editor.open_page(id) {
@@ -1078,7 +1079,7 @@ impl Viewer {
       let mut rects = None;
       let mut again = replay(&events, self.doc.as_mut().map(|d| &mut d.editor), &mut *self.host);
       self.host.with_canvas(&mut |device, queue, canvas| {
-        wet.extend(caret_stroke(caret.as_ref(), canvas));
+        wet.extend(text_marks(caret.as_ref(), canvas, &self.view));
         canvas.set_wet(device, queue, &wet);
         rects = canvas.block_rects().cloned();
         page_bounds = canvas.page_bounds();
@@ -1090,7 +1091,7 @@ impl Viewer {
         again |= self.lay_out(&changed);
         self.host.with_canvas(&mut |device, queue, canvas| {
           wet.truncate(own);
-          wet.extend(caret_stroke(caret.as_ref(), canvas));
+          wet.extend(text_marks(caret.as_ref(), canvas, &self.view));
           canvas.set_wet(device, queue, &wet);
           page_bounds = canvas.page_bounds();
         });
@@ -1114,6 +1115,9 @@ impl Viewer {
     self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
+    if redraw {
+      self.mark_more_text();
+    }
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
     self.host.hover().begins(None);
     if self.host.owes_frame() {
@@ -1646,6 +1650,14 @@ impl Viewer {
     &mut self,
     f: impl FnOnce(&mut NotebookEditor) -> Result<T, EditorError>,
   ) -> Option<Result<T, EditorError>> {
+    self.with_text_layout(|ed, _| f(ed))
+  }
+
+  /// [`Viewer::with_editor`] for what asks the canvas where in a text block a point is.
+  fn with_text_layout<T>(
+    &mut self,
+    f: impl FnOnce(&mut NotebookEditor, &mut TextHits<'_>) -> Result<T, EditorError>,
+  ) -> Option<Result<T, EditorError>> {
     let now = self.now_ms();
     let doc = self.doc.as_mut()?;
     self.last_edit = Instant::now();
@@ -1653,7 +1665,12 @@ impl Viewer {
     if let Err(e) = doc.editor.tick(now) {
       self.edit_ended(Err(e), None);
     }
-    Some(f(&mut self.doc.as_mut()?.editor))
+    let host = &mut self.host;
+    Some(f(&mut self.doc.as_mut()?.editor, &mut |block, p| {
+      let mut hit = None;
+      host.with_canvas(&mut |_, _, canvas| hit = canvas.text_hit(block, p));
+      hit
+    }))
   }
 
   fn run_editor_no_delta(&mut self, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
@@ -1825,7 +1842,7 @@ impl Viewer {
       if let Some(offset) = drag {
         canvas.set_lift_offset(queue, offset);
       }
-      wet.extend(caret_stroke(caret.as_ref(), canvas));
+      wet.extend(text_marks(caret.as_ref(), canvas, &self.view));
       canvas.set_wet(device, queue, &wet);
       page_bounds = Some(canvas.page_bounds());
     });
@@ -1852,8 +1869,7 @@ impl Viewer {
     // a lift that waits belongs to the old tool
     self.drain_pen(cx);
     self.flush_commands(None, None, cx);
-    self.cancel_text_touch();
-    self.cancel_text_selecting();
+    self.cancel_text();
     self.tool = tool;
     match tool {
       Some(t) => self.edit(cx, |e| e.set_tool(t)),
@@ -2129,6 +2145,12 @@ impl Viewer {
     if self.mouse.is_some() {
       return;
     }
+    let sample = self.sample(e.position, window);
+    let p = oxnote_core::Point::new(sample.x, sample.y);
+    if button == Button::Secondary && !self.blank && !self.inking {
+      return self.pick_text(p, cx);
+    }
+    self.leave_picked(p, cx);
     let at = self.to_canvas(e.position, window);
     let press = Press {
       hand: self.tool.is_none(),
@@ -2181,9 +2203,10 @@ impl Viewer {
         self.view_input(dx, dy, factor, at, None);
         cx.notify();
       }
-      Route::Pointer if self.text_selecting => {
+      Route::Pointer if self.text.is_down() => {
         let sample = self.sample(e.position, window);
-        self.text_drag(oxnote_core::Point::new(sample.x, sample.y), cx);
+        let steps = self.text.moved(&[sample], self.view.px_per_pt());
+        self.select_text(&steps, cx);
       }
       Route::Pointer if self.inking => self.pointer_move(e, window, cx),
       _ => {}
@@ -2206,7 +2229,7 @@ impl Viewer {
     self.mouse = None;
     // `Ignore`: a pen took over, its gesture is not the mouse's to end
     if self.with_router(|r| r.up(id)) == Route::Pointer {
-      self.text_selecting = false;
+      self.text.up();
       self.pointer_up(cx);
     }
   }
@@ -2222,8 +2245,8 @@ impl Viewer {
       }
       self.drag = None;
       self.gestures.clear();
-      self.cancel_text_touch();
-      self.cancel_text_selecting();
+      self.cancel_text();
+      self.shift = false;
       self.dismiss_tooltip(cx);
       let keeps = self.keeps_tool();
       if let Some(back) = self.tool_keys.blur(keeps) {
@@ -2334,96 +2357,106 @@ impl Viewer {
     }
   }
 
-  fn text_down(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
-    self.edit(cx, |ed| ed.text_click(p));
-    // an existing box opens with the caret at its end; put it where the click was
-    let Some(tc) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) else {
+  /// What the pointer does with the text tool, at the places that the canvas knows.
+  fn select_text(&mut self, steps: &TextSteps, cx: &mut Context<Self>) {
+    if let Some(press) = &steps.press {
+      let reads = self.doc.as_mut().is_some_and(|d| d.editor.has_text_at(press.at));
+      if !reads && self.refuse_paused(cx) {
+        self.text.ignore();
+        self.inking = false;
+        return;
+      }
+      self.focus_canvas = true;
+      if let Some(result) = self.with_text_layout(|ed, hit| ed.text_press(press, hit)) {
+        self.edit_ended(result, None);
+      }
+      self.edited(cx);
+    }
+    if let Some(to) = steps.drag
+      && let Some(result) = self.with_text_layout(|ed, hit| ed.text_drag(to, hit))
+    {
+      let moved = !matches!(result, Ok(false));
+      self.edit_ended(result.map(drop), None);
+      if moved {
+        self.edited(cx);
+      }
+    }
+  }
+
+  /// The right button on typed text, whatever the tool: its box is open afterwards with the word selected, and the tool
+  /// comes back once it closes.
+  fn pick_text(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
+    let Some(result) = self.with_text_layout(|ed, hit| ed.text_pick(p, hit)) else {
       return;
     };
-    let mut hit = None;
-    self
-      .host
-      .with_canvas(&mut |_, _, canvas| hit = canvas.text_hit(tc.block, p));
-    if let Some((item, offset)) = hit {
-      self.edit(cx, |ed| ed.text_set_caret(TextPos::new(item, offset), false));
-    }
-  }
-
-  fn text_drag(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
-    let Some(tc) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) else {
-      return;
-    };
-    let mut hit = None;
-    self
-      .host
-      .with_canvas(&mut |_, _, canvas| hit = canvas.text_hit(tc.block, p));
-    if let Some((item, offset)) = hit {
-      let pos = TextPos::new(item, offset);
-      if pos != tc.caret {
-        self.edit(cx, |ed| ed.text_set_caret(pos, true));
+    let picked = matches!(result, Ok(true));
+    self.edit_ended(result.map(drop), None);
+    if picked {
+      if let Some(text) = self.tool_keys.picked(self.tool) {
+        self.set_tool(Some(text), cx);
       }
+      self.edited(cx);
     }
   }
 
-  fn cancel_text_touch(&mut self) {
-    if self.text_touch.take().is_some() {
-      self.inking = false;
-    }
-  }
-
-  fn cancel_text_selecting(&mut self) {
-    if std::mem::take(&mut self.text_selecting) {
-      self.inking = false;
-      self.pen_state().silence_contact();
-    }
-  }
-
-  fn ignore_pending_text_touch(&mut self) {
-    if matches!(self.text_touch, Some(TextTouch::Pending { .. })) {
-      self.text_touch = Some(TextTouch::Ignored);
-      self.inking = false;
-    }
-  }
-
-  fn apply_text_touch(&mut self, effect: TextTouchEffect, down: bool, cx: &mut Context<Self>) {
-    if matches!(effect, TextTouchEffect::None) {
+  /// A press beside text that was picked closes its box: it is for the tool from before.
+  fn leave_picked(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
+    if !self.tool_keys.has_picked() || self.doc.as_mut().is_some_and(|d| d.editor.typing_at(p)) {
       return;
     }
-    if self.refuse_paused(cx) {
-      self.inking = false;
-      if down {
-        self.text_touch = Some(TextTouch::Ignored);
-      }
+    self.edit(cx, |ed| ed.text_blur());
+    self.give_tool_back(cx);
+  }
+
+  /// The view moved on to lines of a selected text that are not marked yet.
+  fn mark_more_text(&mut self) {
+    let Some(doc) = &mut self.doc else { return };
+    let caret = doc.editor.text_caret();
+    if caret.as_ref().is_none_or(|c| c.anchor.is_none()) {
       return;
     }
-    match effect {
-      TextTouchEffect::None => {}
-      TextTouchEffect::Tap(p) => {
-        self.focus_canvas = true;
-        self.text_down(p, cx);
+    self.host.with_canvas(&mut |device, queue, canvas| {
+      if canvas.text_marks_end(&self.view) {
+        let mut wet = wet_strokes(&mut doc.editor);
+        wet.extend(text_marks(caret.as_ref(), canvas, &self.view));
+        canvas.set_wet(device, queue, &wet);
       }
-      TextTouchEffect::Select { from, to } => {
-        self.focus_canvas = true;
-        self.text_down(from, cx);
-        self.text_drag(to, cx);
+    });
+  }
+
+  /// A press of the text tool ends where it is; what it selected stays.
+  fn cancel_text(&mut self) {
+    if self.text.is_down() {
+      if !self.text.is_held() {
+        self.pen_state().silence_contact();
       }
-      TextTouchEffect::Extend(p) => {
-        self.text_drag(p, cx);
-      }
+      self.text.cancel();
+      self.inking = false;
+    }
+  }
+
+  fn ignore_held_text(&mut self) {
+    if self.text.is_held() {
+      self.text.ignore();
+      self.inking = false;
     }
   }
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    let sample = self.sample(e.position, window);
+    if self.tool == Some(Tool::Text) && !self.blank {
+      self.tool_keys.used();
+      let steps = self
+        .text
+        .down(PointerKind::Mouse, &sample, e.modifiers.shift, self.view.zoom);
+      self.select_text(&steps, cx);
+      return;
+    }
+    self.text.cancel();
     if self.refuse_paused(cx) {
       return;
     }
     self.tool_keys.used();
-    let sample = self.sample(e.position, window);
-    if self.tool == Some(Tool::Text) {
-      self.text_down(oxnote_core::Point::new(sample.x, sample.y), cx);
-      self.text_selecting = true;
-      return;
-    }
     self.inking = true;
     self.writes.set_inking(true, self.write_now_ms());
     self.pending_timer = None;
@@ -2543,7 +2576,6 @@ impl Viewer {
           PointerKind::Mouse => oxnote_ui::hint::By::Mouse,
         };
         self.see_pointer(by, true, cx);
-        self.text_selecting = false;
         self.tool_keys.used();
         self.dismiss_tooltip(cx);
         self.focus_canvas = true;
@@ -2557,26 +2589,24 @@ impl Viewer {
         }
         // a stroke during a fling or zoom draws where it touched
         self.nav.stop();
-        if self.tool == Some(Tool::Text) && kind == PointerKind::Touch {
+        self.leave_picked(oxnote_core::Point::new(sample.x, sample.y), cx);
+        if self.tool.is_none() && kind == PointerKind::Touch {
+          // the hand came back with this press, which was routed as one of the text tool; a pen writes with it
+          self.pen_state().forget_stroke();
+          return;
+        }
+        if self.tool == Some(Tool::Text) && kind != PointerKind::Eraser {
           if self.blank {
             return;
           }
           self.inking = true;
           self.glyphs.cancel_for_stroke();
           self.host.hover().point(None);
-          self.text_touch = Some(TextTouch::down(sample));
+          let steps = self.text.down(kind, &sample, self.shift, self.view.zoom);
+          self.select_text(&steps, cx);
           return;
         }
-        if self.tool == Some(Tool::Text) && kind == PointerKind::Pen {
-          if self.blank || self.refuse_paused(cx) {
-            return;
-          }
-          self.inking = true;
-          self.text_selecting = true;
-          self.host.hover().point(None);
-          self.text_down(oxnote_core::Point::new(sample.x, sample.y), cx);
-          return;
-        }
+        self.text.cancel();
         // refused: the rest of this gesture finds no gesture in the editor and does nothing
         if self.refuse_paused(cx) {
           return;
@@ -2590,15 +2620,9 @@ impl Viewer {
         self.start_gesture(kind, sample, cx);
       }
       PenEvent::Move(samples) => {
-        if let Some(touch) = &mut self.text_touch {
-          let effect = touch.moved(&samples, &self.view);
-          self.apply_text_touch(effect, true, cx);
-          return;
-        }
-        if self.text_selecting {
-          if let Some(s) = samples.iter().rev().find(|s| !s.predicted) {
-            self.text_drag(oxnote_core::Point::new(s.x, s.y), cx);
-          }
+        if self.text.is_down() {
+          let steps = self.text.moved(&samples, self.view.px_per_pt());
+          self.select_text(&steps, cx);
           return;
         }
         trace::input("draw");
@@ -2609,12 +2633,9 @@ impl Viewer {
       PenEvent::Up => {
         self.inking = false;
         self.settle_targets(cx);
-        if std::mem::take(&mut self.text_selecting) {
-          return;
-        }
-        if let Some(touch) = self.text_touch.take() {
-          let effect = touch.up();
-          self.apply_text_touch(effect, false, cx);
+        if self.text.is_down() {
+          let steps = self.text.up();
+          self.select_text(&steps, cx);
           return;
         }
         self.sync_text_lines(|ed| ed.text_lines_for_lift());
@@ -2623,12 +2644,9 @@ impl Viewer {
       PenEvent::UpAt(t_ms) => {
         self.inking = false;
         self.settle_targets(cx);
-        if std::mem::take(&mut self.text_selecting) {
-          return;
-        }
-        if let Some(touch) = self.text_touch.take() {
-          let effect = touch.up();
-          self.apply_text_touch(effect, false, cx);
+        if self.text.is_down() {
+          let steps = self.text.up();
+          self.select_text(&steps, cx);
           return;
         }
         self.sync_text_lines(|ed| ed.text_lines_for_lift());
@@ -2637,13 +2655,9 @@ impl Viewer {
       PenEvent::PalmCancel => {
         self.inking = false;
         self.settle_targets(cx);
-        if std::mem::take(&mut self.text_selecting) {
-          return;
-        }
-        if let Some(touch) = self.text_touch.take() {
-          if matches!(touch, TextTouch::Dragging) {
-            self.edit(cx, |ed| ed.palm_cancel());
-          }
+        let held = self.text.is_held();
+        self.text.cancel();
+        if held {
           return;
         }
         self.edit(cx, |ed| ed.palm_cancel());
@@ -2651,10 +2665,8 @@ impl Viewer {
       PenEvent::Cancel => {
         self.inking = false;
         self.settle_targets(cx);
-        if std::mem::take(&mut self.text_selecting) {
-          return;
-        }
-        if self.text_touch.take().is_some() {
+        if self.text.is_down() {
+          self.text.cancel();
           return;
         }
         self.edit(cx, |ed| ed.pointer_cancel());
@@ -2800,9 +2812,10 @@ impl Viewer {
       ("up", false) => self.queue_command(|q| q.push_text_vertical(false, shift, repeat), cx),
       ("down", false) => self.queue_command(|q| q.push_text_vertical(true, shift, repeat), cx),
       ("escape", _) => {
-        self.ignore_pending_text_touch();
+        self.ignore_held_text();
         self.queue_command(|q| q.push_text_blur(), cx);
       }
+      _ if action == Some(Action::SelectAll) => self.queue_command(|q| q.push_text_select_all(), cx),
       _ if action == Some(Action::Bold) => {
         if !repeat {
           self.queue_command(|q| q.push_text_toggle_bold(), cx);
@@ -2865,8 +2878,8 @@ impl Viewer {
       };
       target = canvas.text_hit(tc.block, oxnote_core::Point::new(r.origin.x, y));
     });
-    if let Some((item, offset)) = target {
-      self.run_editor_no_delta(|e| e.text_set_caret(TextPos::new(item, offset), extend));
+    if let Some(hit) = target {
+      self.run_editor_no_delta(|e| e.text_set_caret(TextPos::new(hit.item, hit.offset), extend));
     }
   }
 
@@ -4084,8 +4097,7 @@ impl Viewer {
     let losses = self.losses;
     // input still queued and a stroke in progress belong to the page they were made on
     self.drain_pen(cx);
-    self.cancel_text_touch();
-    self.cancel_text_selecting();
+    self.cancel_text();
     self.pointer_up(cx);
     self.pen_state().forget_stroke();
     self.flush_commands(None, None, cx);
@@ -4180,8 +4192,7 @@ impl Viewer {
   /// The notebook closed or lost its last page. Release the canvas data and discard pending work.
   fn clear_canvas(&mut self) {
     self.blank = true;
-    self.cancel_text_touch();
-    self.cancel_text_selecting();
+    self.cancel_text();
     self.pen_state().forget_stroke();
     self.sync_pen();
     self.drop_for_pause();
@@ -5332,6 +5343,7 @@ impl Render for Viewer {
           this.keep_touch_strokes();
           this.dismiss_tooltip(cx);
         }
+        this.shift = e.modifiers.shift;
         let ctrl = e.modifiers.control || e.modifiers.platform;
         if !ctrl {
           this.commands.cancel_repeats(KeyGroup::Undo);
@@ -5404,7 +5416,7 @@ impl Render for Viewer {
           {
             return this.close_panel(window, cx);
           }
-          ("escape", false) => return this.ignore_pending_text_touch(),
+          ("escape", false) => return this.ignore_held_text(),
           ("space" | "enter", false) if !canvas_focused && !this.tree_focus.is_focused(window) => return,
           ("tab", false) if place != KeyPlace::TextBox => {
             return this.tab(k.modifiers.shift, window, cx);
@@ -5761,8 +5773,8 @@ pub fn run(mut opts: Options) {
               pdf_tiles: PdfTiles::default(),
               tool: opts.pen.then_some(Tool::Pen),
               inking: false,
-              text_touch: None,
-              text_selecting: false,
+              text: TextPointer::default(),
+              shift: false,
               focus_canvas: false,
               dragging: false,
               reset_view: false,
@@ -5952,22 +5964,11 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
   out
 }
 
-/// The text caret as a thin stroke, placed by the canvas's layout of the box.
-fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Option<Stroke> {
-  let c = caret?;
-  let r = canvas.caret_rect(c.block, c.caret.item, c.caret.offset)?;
-  Some(Stroke {
-    id: StrokeId(uuid::Uuid::nil()),
-    tool: InkTool::Pen,
-    color: Color::rgb(20, 20, 20),
-    width: 1.2,
-    fit_to_curve: false,
-    flat_ends: false,
-    points: vec![
-      InkPoint::new(r.origin.x, r.origin.y),
-      InkPoint::new(r.origin.x, r.origin.y + r.size.height),
-    ]
-    .into(),
+/// The caret or the selection of the open text box.
+fn text_marks(caret: Option<&TextCaret>, canvas: &mut oxnote_canvas::Canvas, view: &View) -> Vec<Stroke> {
+  let at = |p: TextPos| (p.item, p.offset);
+  caret.map_or_else(Vec::new, |c| {
+    canvas.text_marks(c.block, at(c.caret), c.anchor.map(at), view)
   })
 }
 

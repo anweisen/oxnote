@@ -18,7 +18,7 @@ use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
 use oxnote_editor::shortcuts::{Action, Key, all_of};
 use oxnote_editor::{
   CommandHost, CommandQueue, Dropped, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings,
-  TextCaret, TextLinesRequest, TextPos, Tool, ToolKeys, ToolSettings, UndoBatch,
+  TextLinesRequest, TextPointer, TextPos, TextSteps, Tool, ToolKeys, ToolSettings, UndoBatch,
 };
 use oxnote_i18n::Lang;
 use oxnote_pdf::PageLines;
@@ -189,6 +189,11 @@ pub struct Viewer {
   tool: Option<Tool>,
   /// The keys of the tools, tapped or held.
   keys: ToolKeys,
+  text: TextPointer,
+  /// A finger has pressed with the text tool: whether it opens a text box shows when it lifts.
+  text_finger: bool,
+  /// See [`Self::text_quiet`].
+  text_quiet: bool,
   /// Its key is held: the hand, whatever is selected.
   space: bool,
   /// What the buttons of the pen mean.
@@ -533,6 +538,9 @@ impl Viewer {
       tiles_inline: 0,
       tool: None,
       keys: ToolKeys::default(),
+      text: TextPointer::default(),
+      text_finger: false,
+      text_quiet: false,
       space: false,
       pen: PenButtons::default(),
       pen_erases: false,
@@ -1392,7 +1400,7 @@ impl Viewer {
 
   /// A pointer goes down at canvas pixel (`x`, `y`). `device`: 0 mouse, 1 pen, 2 touch; `buttons` as
   /// `PointerEvent.buttons`; pressure 0..1 (or negative for none), tilt and azimuth in radians (NaN for none), `t_ms`
-  /// as `PointerEvent.timeStamp`.
+  /// as `PointerEvent.timeStamp`; `shift` held: a selection of text goes on up to there.
   #[allow(clippy::too_many_arguments)]
   pub fn pointer_down(
     &mut self,
@@ -1404,6 +1412,7 @@ impl Viewer {
     tilt: f32,
     azimuth: f32,
     t_ms: f64,
+    shift: Option<bool>,
   ) {
     let at = PointerAt {
       x,
@@ -1422,7 +1431,7 @@ impl Viewer {
     } else {
       self.pen_shows(PointerKind::Pen);
     }
-    self.begin(kind, at);
+    self.begin(kind, at, shift.unwrap_or(false));
   }
 
   /// What the stroke in progress draws with, for [`Viewer::pointer_on`] once it has ended.
@@ -1464,7 +1473,7 @@ impl Viewer {
     if self.pen_draws {
       self.pen_shows(kind);
       if self.pen.step(kind, PenTip::On, t_ms as u32) != PenStep::GoesOn {
-        return self.begin(kind, at);
+        return self.begin(kind, at, false);
       }
     } else {
       self.pen_shows(PointerKind::Pen);
@@ -1476,6 +1485,11 @@ impl Viewer {
     }
     let go_on = move |v: &mut Viewer| {
       v.flush_commands(None);
+      if kept.how().tool == Tool::Text {
+        // its press has opened the text box
+        return v.text.resume();
+      }
+      v.text.cancel();
       if v.refuse_paused() {
         return;
       }
@@ -1550,11 +1564,16 @@ impl Viewer {
   /// The pointer lifted at `t_ms` (`PointerEvent.timeStamp`, NaN if unknown); a touch stroke counts from then when a
   /// pen arrives.
   pub fn pointer_up(&mut self, t_ms: f64) {
-    if self.keep(true, None, move |v| v.pointer_up(t_ms)) {
+    let types = std::mem::take(&mut self.text_finger).then_some(true);
+    if self.keep(true, types, move |v| v.pointer_up(t_ms)) {
       return;
     }
     // undo pressed before the lift runs before the stroke is recorded, never after
     self.flush_commands(None);
+    if self.text.is_down() {
+      let steps = self.text.up();
+      return self.select_text(&steps);
+    }
     self.sync_text_lines(|e| e.text_lines_for_lift());
     match t_ms.is_finite() && t_ms >= 0.0 {
       true => self.edit(|e| e.pointer_up_at(t_ms as u32)),
@@ -1568,6 +1587,9 @@ impl Viewer {
       self.keeps_one_less();
       return;
     }
+    if self.text.is_down() {
+      return self.text.cancel();
+    }
     self.edit(|e| e.pointer_cancel());
   }
 
@@ -1577,7 +1599,11 @@ impl Viewer {
       self.keeps_one_less();
       return;
     }
-    self.edit(|e| e.palm_cancel());
+    let held = self.text.is_held();
+    self.text.cancel();
+    if !held {
+      self.edit(|e| e.palm_cancel());
+    }
   }
 
   /// A touch contact now measures `width` by `height` CSS pixels: grown into a palm, its stroke is dropped (true:
@@ -1831,8 +1857,9 @@ impl Viewer {
       Device::Pen if self.space => Device::Mouse,
       device => device,
     };
+    self.leave_picked(Point::new(x, y));
     let press = Press {
-      hand: self.space || self.tool.is_none() || !self.editable(),
+      hand: self.space || self.tool.is_none() || !self.editable() && !self.selects_at(x, y),
       button,
       ctrl: ctrl && device != Device::Pen,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
@@ -2004,11 +2031,51 @@ impl Viewer {
     }
     self.flush_commands(None);
     if self.editing_text() {
-      self.edit(|e| {
-        e.text_move(Motion::DocStart, false)?;
-        e.text_move(Motion::DocEnd, true)
-      });
+      self.edit(|e| e.text_select_all());
     }
+  }
+
+  /// A menu is asked for at canvas pixel (`x`, `y`), by a `finger` that is held there or the right button: where typed
+  /// text shows, its box is open afterwards with the word selected, whatever the tool, which comes back once the box
+  /// closes. A selection that it is in stays. False, with nothing changed, anywhere else.
+  pub fn text_pick(&mut self, x: f32, y: f32, finger: bool) -> bool {
+    if self.opening() {
+      return false;
+    }
+    self.flush_commands(None);
+    let typing = self.editing_text();
+    let at = self.view.to_page(Point::new(x, y));
+    let mut picked = false;
+    self.run_on_canvas(|e, canvas| {
+      picked = e.text_pick(at, |block, p| canvas.text_hit(block, p))?;
+      Ok(())
+    });
+    if picked {
+      self.text_quiet = finger && (!typing || self.text_quiet);
+      if let Some(text) = self.keys.picked(self.tool) {
+        self.select(Some(text));
+      }
+    }
+    self.apply_delta();
+    picked
+  }
+
+  /// The finger that picked text goes on to canvas pixel (`x`, `y`): more of its words are selected.
+  pub fn text_pick_on(&mut self, x: f32, y: f32) {
+    if !self.opening() {
+      self.drag_text(self.view.to_page(Point::new(x, y)));
+    }
+  }
+
+  /// The open text box is there to select in: no screen keyboard for it. A tap with the text tool asks for one.
+  pub fn text_quiet(&self) -> bool {
+    self.text_quiet && self.editing_text()
+  }
+
+  /// A press of the text tool at canvas pixel (`x`, `y`) goes into text that is there: that needs no edit.
+  pub fn selects_at(&mut self, x: f32, y: f32) -> bool {
+    let p = self.view.to_page(Point::new(x, y));
+    self.tool == Some(Tool::Text) && !self.opening() && self.opened.as_mut().is_some_and(|o| o.editor.has_text_at(p))
   }
 
   pub fn undo(&mut self) {
@@ -2103,6 +2170,7 @@ impl Viewer {
       TextKey::Move(m, extend) => self.commands.push_text_move(m, extend, repeat),
       TextKey::Vertical { down, extend } => self.commands.push_text_vertical(down, extend, repeat),
       TextKey::Blur => self.commands.push_text_blur(),
+      TextKey::SelectAll => self.commands.push_text_select_all(),
       TextKey::Bold => {
         if !repeat {
           self.commands.push_text_toggle_bold();
@@ -2657,7 +2725,7 @@ impl Viewer {
   }
 
   /// A stroke begins with the selected tool.
-  fn begin(&mut self, kind: PointerKind, at: PointerAt) {
+  fn begin(&mut self, kind: PointerKind, at: PointerAt, extend: bool) {
     let (tool, now) = (self.tool, now_ms());
     self.how = How {
       tool: match kind {
@@ -2675,8 +2743,10 @@ impl Viewer {
     {
       p.made.strokes += 1;
     }
-    if !self.keep(edits, Some(types), move |v| v.press(kind, tool, at, now)) {
-      self.press(kind, tool, at, now);
+    self.text_finger = types && kind == PointerKind::Touch;
+    let opens = (!self.text_finger).then_some(types);
+    if !self.keep(edits, opens, move |v| v.press(kind, tool, at, now, extend)) {
+      self.press(kind, tool, at, now, extend);
     }
   }
 
@@ -2693,7 +2763,7 @@ impl Viewer {
       }
       if step != PenStep::GoesOn {
         self.pen_shows(kind);
-        self.begin(kind, first);
+        self.begin(kind, first, false);
         moves = &moves[1..];
       }
     }
@@ -2714,21 +2784,22 @@ impl Viewer {
   }
 
   /// A pointer goes down with `tool` selected, `None` for the hand; it came at `now`.
-  fn press(&mut self, kind: PointerKind, tool: Option<Tool>, at: PointerAt, now: f64) {
+  fn press(&mut self, kind: PointerKind, tool: Option<Tool>, at: PointerAt, now: f64, extend: bool) {
     self.flush_commands(None);
+    let s = self.sample(&at);
+    if tool == Some(Tool::Text) && kind != PointerKind::Eraser {
+      let steps = self.text.down(kind, &s, extend, self.view.zoom);
+      return self.select_text(&steps);
+    }
+    self.text.cancel();
     if self.refuse_paused() {
       return;
     }
-    let s = self.sample(&at);
     self.sampled = now;
     // browsers on Windows round pen positions to whole pixels
     let pixel = 1.0 / self.view.px_per_pt();
     if let Some(o) = &mut self.opened {
       o.editor.set_pen_pixel(Some(pixel));
-    }
-    if tool == Some(Tool::Text) && kind != PointerKind::Eraser {
-      self.text_down(Point::new(s.x, s.y));
-      return;
     }
     let hand = tool.is_none();
     let erasing = kind == PointerKind::Eraser
@@ -2769,19 +2840,23 @@ impl Viewer {
     samples.clear();
     samples.extend(moves.iter().map(|at| self.sample(at)));
     self.sampled = now;
-    self.sync_text_lines(|e| e.text_lines_for_eraser(&samples));
-    self.edit(|e| e.pointer_move(&samples));
+    if self.text.is_down() {
+      let steps = self.text.moved(&samples, self.view.px_per_pt());
+      self.select_text(&steps);
+    } else {
+      self.sync_text_lines(|e| e.text_lines_for_eraser(&samples));
+      self.edit(|e| e.pointer_move(&samples));
+    }
     self.on_page = samples;
   }
 
   fn use_tool(&mut self, tool: Option<Tool>) {
     self.flush_commands(None);
-    if self.editable() {
-      match tool {
-        Some(t) => self.edit(|e| e.set_tool(t)),
-        // the hand closes an open text box, as every tool but the text tool does
-        None => self.edit(|e| e.text_blur()),
-      }
+    match tool {
+      Some(t) if self.editable() => self.edit(|e| e.set_tool(t)),
+      Some(Tool::Text) => {}
+      // the hand closes an open text box, as every tool but the text tool does
+      _ => self.edit(|e| e.text_blur()),
     }
   }
 
@@ -3315,10 +3390,16 @@ impl Viewer {
   }
 
   fn run_editor_no_delta(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
+    self.run_on_canvas(|e, _| f(e));
+  }
+
+  /// [`Self::run_editor_no_delta`] for what asks the canvas where things are.
+  fn run_on_canvas(&mut self, f: impl FnOnce(&mut Editor<PageStorage>, &Canvas) -> Result<(), EditorError>) {
     let Some(opened) = &mut self.opened else { return };
+    let canvas = &self.canvas;
     let now = wall_ms();
     opened.editor.set_zoom(self.view.zoom);
-    if let Err(e) = opened.edit(now, f) {
+    if let Err(e) = opened.edit(now, |e| f(e, canvas)) {
       self.note_error(e.into());
     }
   }
@@ -3423,27 +3504,62 @@ impl Viewer {
   /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret. Once per frame:
   /// each time sends all of it, and a pen has several events per frame.
   fn send_wet(&mut self) {
-    if !self.wet_due || self.opening() {
+    if !(self.wet_due || self.canvas.text_marks_end(&self.view)) || self.opening() {
       return;
     }
     self.wet_due = false;
     let Some(opened) = &mut self.opened else { return };
     let mut wet = overlay(&mut opened.editor);
-    let caret = opened.editor.text_caret();
-    wet.extend(caret_stroke(caret.as_ref(), &self.canvas));
+    if let Some(c) = opened.editor.text_caret() {
+      let at = |p: TextPos| (p.item, p.offset);
+      wet.extend(
+        self
+          .canvas
+          .text_marks(c.block, at(c.caret), c.anchor.map(at), &self.view),
+      );
+    }
     self.canvas.set_wet(&self.device, &self.queue, &wet);
   }
 
-  /// Text tool click: opens or starts a box, then puts the caret where the click was (an existing box opens with
-  /// the caret at its end).
-  fn text_down(&mut self, p: Point) {
-    self.edit(|e| e.text_click(p));
-    let Some(tc) = self.opened.as_ref().and_then(|o| o.editor.text_caret()) else {
-      return;
-    };
-    if let Some((item, offset)) = self.canvas.text_hit(tc.block, p) {
-      self.edit(|e| e.text_set_caret(TextPos::new(item, offset), false));
+  /// What the pointer does with the text tool, at the places that the canvas knows.
+  fn select_text(&mut self, steps: &TextSteps) {
+    if let Some(press) = &steps.press {
+      let reads = self.opened.as_mut().is_some_and(|o| o.editor.has_text_at(press.at));
+      if !reads && self.refuse_paused() {
+        return self.text.ignore();
+      }
+      self.text_quiet = false;
+      self.run_on_canvas(|e, canvas| e.text_press(press, |block, p| canvas.text_hit(block, p)));
+      self.apply_delta();
     }
+    if let Some(to) = steps.drag {
+      self.drag_text(to);
+    }
+  }
+
+  fn drag_text(&mut self, to: Point) {
+    let mut moved = false;
+    self.run_on_canvas(|e, canvas| {
+      moved = e.text_drag(to, |block, p| canvas.text_hit(block, p))?;
+      Ok(())
+    });
+    if moved {
+      self.show_wet();
+    }
+  }
+
+  /// A press at `px` beside text that was picked for a menu closes its box: it is for the tool from before.
+  fn leave_picked(&mut self, px: Point) {
+    if !self.keys.has_picked() || self.opening() {
+      return;
+    }
+    let p = self.view.to_page(px);
+    if self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p)) {
+      return;
+    }
+    self.flush_commands(None);
+    self.edit(|e| e.text_blur());
+    self.give_tool_back();
   }
 
   /// Up and down need the layout: the caret moves to the point one line above or below.
@@ -3459,8 +3575,8 @@ impl Viewer {
     } else {
       r.origin.y - r.size.height * 0.5
     };
-    if let Some((item, offset)) = self.canvas.text_hit(tc.block, Point::new(r.origin.x, y)) {
-      self.run_editor_no_delta(|e| e.text_set_caret(TextPos::new(item, offset), extend));
+    if let Some(hit) = self.canvas.text_hit(tc.block, Point::new(r.origin.x, y)) {
+      self.run_editor_no_delta(|e| e.text_set_caret(TextPos::new(hit.item, hit.offset), extend));
     }
   }
 }
@@ -3503,25 +3619,6 @@ fn overlay(editor: &mut Editor<PageStorage>) -> Vec<Stroke> {
     out.push(guide(corners.into_iter().map(|(x, y)| InkPoint::new(x, y)).collect()));
   }
   out
-}
-
-/// The text caret as a thin dark stroke, placed by the canvas's layout of the box.
-fn caret_stroke(caret: Option<&TextCaret>, canvas: &Canvas) -> Option<Stroke> {
-  let c = caret?;
-  let r = canvas.caret_rect(c.block, c.caret.item, c.caret.offset)?;
-  Some(Stroke {
-    id: StrokeId(uuid::Uuid::nil()),
-    tool: InkTool::Pen,
-    color: Color::rgb(20, 20, 20),
-    width: 1.2,
-    fit_to_curve: false,
-    flat_ends: false,
-    points: vec![
-      InkPoint::new(r.origin.x, r.origin.y),
-      InkPoint::new(r.origin.x, r.origin.y + r.size.height),
-    ]
-    .into(),
-  })
 }
 
 /// Uploads rows of `rgba`, `width` pixels wide, from where the browser has them: through wasm memory WebGL would copy

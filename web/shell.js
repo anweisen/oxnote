@@ -383,12 +383,12 @@ async function clipboard() {
 
 const dropped = (what) => notice(what, { about: "clipboard" });
 
-const textItems = ({ selected, any = true, cut, copy, paste, all }) => [
-  { label: t.cut, icon: "cut", action: "Cut", off: !selected, run: cut },
+const textItems = ({ selected, any = true, edits = true, cut, copy, paste, all }) => [
+  { label: t.cut, icon: "cut", action: "Cut", off: !selected || !edits, run: cut },
   { label: t.copy, icon: "copy", action: "Copy", off: !selected, run: copy },
-  { label: t.paste, icon: "paste", action: "Paste", run: paste },
+  { label: t.paste, icon: "paste", action: "Paste", off: !edits, run: paste },
   "-",
-  { label: t.select_all, icon: "all", off: !any, run: all },
+  { label: t.select_all, icon: "all", action: "SelectAll", off: !any, run: all },
 ];
 
 // how often something was typed into a field
@@ -424,6 +424,7 @@ function boxMenu() {
   const target = app.boxTarget();
   return textItems({
     selected: !!app.boxText(),
+    edits: app.boxEdits(),
     cut: async () => {
       const at = target ?? app.boxTarget();
       if (at && (await app.copy(app.boxText())) && !app.boxCut(at)) dropped(() => t.not_cut);
@@ -463,6 +464,8 @@ function barMenu() {
 
 function menuFor(target, at) {
   const nb = app.notebook();
+  // the word under a right button; a finger that is held has picked it already
+  if (target.closest("#stage") && !at.keyboard && !at.picked) app.pickText(at.x, at.y, false);
   const field = target.closest("input:is([type=text]), #text-input");
   const fullName = (item) => [pathOf(item), item.name].filter(Boolean).join(" / ");
   /** @param {Function} label
@@ -616,7 +619,11 @@ export function shell(actions) {
   menuInput({
     open: menuFor,
     mayHold: (e) => !e.target.closest("#stage") || app.fingerPans(),
-    held: (e) => e.target.closest("#stage") && app.letGo(e.pointerId),
+    held: (e) => {
+      if (!e.target.closest("#stage")) return null;
+      app.letGo(e.pointerId);
+      return app.pickText(e.clientX, e.clientY, true) ? (e) => app.pickOn(e.clientX, e.clientY) : null;
+    },
   });
   askButtons();
   settingsInput(app);

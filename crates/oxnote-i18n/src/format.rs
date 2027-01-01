@@ -93,6 +93,7 @@ pub fn shortcut(lang: Lang, action: Action) -> &'static str {
     Action::Cut => msg::cut(lang),
     Action::Copy => msg::copy(lang),
     Action::Paste => msg::paste(lang),
+    Action::SelectAll => msg::select_all(lang),
     Action::FitWidth => msg::cmd_fit_width(lang),
     Action::Zoom => msg::zoom(lang),
     Action::Pan => msg::pan(lang),
@@ -120,7 +121,7 @@ pub fn shortcut_words(lang: Lang, action: Action) -> &'static str {
     Action::Redo => msg::words_redo(lang),
     Action::DeleteSelection => msg::words_delete_selection(lang),
     // not listed
-    Action::Cut | Action::Copy | Action::Paste => "",
+    Action::Cut | Action::Copy | Action::Paste | Action::SelectAll => "",
     Action::Bold | Action::Italic => msg::words_format(lang),
     Action::FitWidth => msg::words_fit(lang),
     Action::Zoom => msg::words_zoom(lang),

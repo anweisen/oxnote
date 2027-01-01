@@ -496,6 +496,7 @@ impl Viewer {
         y,
         button,
         again,
+        shift,
         by,
       } => {
         let click_count = 1 + usize::from(again);
@@ -504,7 +505,11 @@ impl Viewer {
           WireButton::Middle => MouseButton::Middle,
           WireButton::Right => MouseButton::Right,
         };
-        let (position, modifiers) = (point(px(x), px(y)), Default::default());
+        let position = point(px(x), px(y));
+        let modifiers = gpui::Modifiers {
+          shift,
+          ..Default::default()
+        };
         let event = match phase {
           Phase::Down => PlatformInput::MouseDown(MouseDownEvent {
             button,

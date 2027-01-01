@@ -118,6 +118,9 @@ interface ShellApp {
   boxCut(target: string): boolean;
   boxPaste(text: string, target: string): boolean;
   boxSelectAll(): void;
+  boxEdits(): boolean;
+  pickText(x: number, y: number, finger: boolean): boolean;
+  pickOn(x: number, y: number): void;
   copy(text: string, done?: () => string): Promise<boolean>;
   fingerPans(): boolean;
   letGo(id: number): void;

@@ -36,8 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oxnote_core::{
-  AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PageResources,
-  PdfPageContent, Point, Rect, Size, Stroke, StrokeId, TextItem,
+  AssetId, AssetSource, Block, BlockContent, BlockId, Color, ContentHash, InkPoint, InkTool, Page, PageContext,
+  PageResources, PdfPageContent, Point, Rect, Size, Stroke, StrokeId, TextHit, TextItem,
 };
 use oxnote_ink::index::FastMap;
 
@@ -130,6 +130,9 @@ pub const DECODE_PX_PER_PT: f32 = 4.0;
 /// Image texture bytes a frame uploads by default: a few ms of copying on a laptop iGPU.
 pub const DEFAULT_UPLOAD_BUDGET: u64 = 8 * 1024 * 1024;
 
+/// Behind selected text, as translucent as a highlighter.
+const SELECTED_TEXT: Color = Color::rgb(70, 140, 255);
+
 pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
@@ -185,6 +188,8 @@ pub struct Canvas {
   wet_shapes: (Vec<Shape>, Vec<Shape>),
   /// The wet ink or the hovering tip changed since the last frame.
   overlay_changed: bool,
+  /// The part of the page's height that the marks of a selected text were made for.
+  marked: Option<(f32, f32)>,
   /// What the last frame that loads draws; `None` once the page is another.
   plan: Option<Plan>,
   /// PDF tile budget set by the host, else [`pdf::budget_for`] the view.
@@ -363,6 +368,7 @@ impl Canvas {
       wet_curve: WetCurve::default(),
       wet_shapes: Default::default(),
       overlay_changed: false,
+      marked: None,
       plan: None,
       pdf_budget: None,
       shown: None,
@@ -569,9 +575,64 @@ impl Canvas {
     self.scene.as_ref()?.caret_rect(block, item, offset)
   }
 
-  /// Paragraph (top-level item index) and character offset of text block `block` nearest to page point `p`.
-  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<(usize, usize)> {
+  /// The place in the top-level paragraphs of text block `block` nearest to page point `p`.
+  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<TextHit> {
     self.scene.as_ref()?.text_hit(block, p)
+  }
+
+  /// What shows the caret of an open text box, or the selection from `anchor` to it (paragraph and character offset
+  /// each), for [`Canvas::set_wet`]. Of a selection only the lines on the screen of `view` and one screen around it:
+  /// once [`Canvas::text_marks_end`] they have to be asked for again.
+  pub fn text_marks(
+    &mut self,
+    block: BlockId,
+    caret: (usize, usize),
+    anchor: Option<(usize, usize)>,
+    view: &View,
+  ) -> Vec<Stroke> {
+    self.marked = None;
+    let Some(scene) = &self.scene else {
+      return Vec::new();
+    };
+    let mark = |tool, color, width, a: Point, b: Point| Stroke {
+      id: StrokeId(Default::default()),
+      tool,
+      color,
+      width,
+      fit_to_curve: false,
+      flat_ends: tool == InkTool::Highlighter,
+      points: vec![InkPoint::new(a.x, a.y), InkPoint::new(b.x, b.y)].into(),
+    };
+    let Some(anchor) = anchor.filter(|a| *a != caret) else {
+      let caret = scene.caret_rect(block, caret.0, caret.1);
+      return caret
+        .map(|r| {
+          let end = Point::new(r.origin.x, r.bottom());
+          mark(InkTool::Pen, Color::rgb(20, 20, 20), 1.2, r.origin, end)
+        })
+        .into_iter()
+        .collect();
+    };
+    let seen = view.visible();
+    let band = (seen.origin.y - seen.size.height, seen.bottom() + seen.size.height);
+    self.marked = Some(band);
+    let (from, to) = (anchor.min(caret), anchor.max(caret));
+    let lines = scene.text_range(block, from, to, band).unwrap_or_default();
+    lines
+      .iter()
+      .map(|r| {
+        let y = r.origin.y + 0.5 * r.size.height;
+        let (a, b) = (Point::new(r.origin.x, y), Point::new(r.right(), y));
+        mark(InkTool::Highlighter, SELECTED_TEXT, r.size.height, a, b)
+      })
+      .collect()
+  }
+
+  /// Whether `view` shows more than the last [`Canvas::text_marks`] were made for.
+  pub fn text_marks_end(&self, view: &View) -> bool {
+    let seen = view.visible();
+    let ends = |(from, to): (f32, f32)| seen.origin.y < from || seen.bottom() > to;
+    self.marked.is_some_and(ends)
   }
 
   /// Laid-out visual lines of text block `block` in block-local points, for snapping a highlighter or erasing text

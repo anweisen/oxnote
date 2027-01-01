@@ -44,6 +44,7 @@ typed-path = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
+unicode-segmentation = "1.13.3"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 thiserror = "2"
 anyhow = "1"

@@ -6,6 +6,7 @@
     "or closes. selects: the lasso picks what was drawn; drag: that is dragged. undone: Ctrl+Z took back a stroke of this",
     "tool. settings: they open with the focus in them, or close. focus: the window lost it. tool: the selected tool after",
     "the step. at_once: the next step follows before the host had time for anything, so the tool is not looked at.",
+    "text: picked: the right button on typed text, which opens its box.",
     "needs: what a system has to report for it (`capability.rs`); a host skips only a case whose need it lacks."
   ],
   "cases": [
@@ -252,6 +253,43 @@
         { "t": 900, "text": "closes", "at_once": true },
         { "t": 901, "press": "h", "tool": "highlighter" },
         { "t": 1300, "release": "h", "tool": "pencil" }
+      ]
+    },
+    {
+      "name": "the right button on typed text lends the text tool until the box closes",
+      "start": "pencil",
+      "events": [
+        { "t": 0, "text": "picked", "tool": "text" },
+        { "t": 300, "press": "e", "tool": "text" },
+        { "t": 400, "release": "e", "tool": "text" },
+        { "t": 900, "text": "closes", "tool": "pencil" }
+      ]
+    },
+    {
+      "name": "picked while the key of another tool is held: the own tool comes back in the end",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "h", "tool": "highlighter" },
+        { "t": 300, "text": "picked", "tool": "text" },
+        { "t": 800, "release": "h", "tool": "text" },
+        { "t": 1200, "text": "closes", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "picked with the text tool itself: it stays",
+      "start": "text",
+      "events": [
+        { "t": 0, "text": "picked", "tool": "text" },
+        { "t": 500, "text": "closes", "tool": "text" }
+      ]
+    },
+    {
+      "name": "a press beside the picked text is for the tool from before",
+      "start": "pen",
+      "events": [
+        { "t": 0, "text": "picked", "tool": "text" },
+        { "t": 900, "stroke": "begins", "tool": "pen" },
+        { "t": 1000, "stroke": "ends", "drew": "pen", "tool": "pen" }
       ]
     },
     {

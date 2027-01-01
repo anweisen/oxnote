@@ -13,9 +13,7 @@ use std::time::Duration;
 use oxnote_canvas::{View, nav};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::pen::{PenButtons, PenFlags, PenStep, PenTip};
-use oxnote_editor::route::{
-  Button, Device, InputRouter, Palm, Press, Route, TWO_FINGERS_MS, TWO_FINGERS_PX, TouchMode,
-};
+use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::{InkStyle, PointerKind, Response, Sample, picks_up};
 use oxnote_ui::hint::By;
 
@@ -165,112 +163,6 @@ pub enum TouchAction {
   Pointer,
   /// Handed to Windows to synthesize mouse messages (`promote` or already promoted).
   Promote,
-}
-
-/// Movement in canvas pixels that distinguishes a single-finger text selection drag from tap jitter.
-const TEXT_DRAG_PX: f32 = 6.0;
-
-/// A single-finger touch gesture with the Text tool: held while a second finger may still turn it into pan/zoom, so
-/// cancelling leaves the editor untouched.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TextTouch {
-  Pending {
-    start: Point,
-    last: Point,
-    since_ms: u32,
-    far: bool,
-    dragged: bool,
-  },
-  /// Committed past the two-finger window: the anchor is placed and moves extend the selection live.
-  Dragging,
-  /// Refused (edits paused) or cancelled (`Escape`): swallows remaining moves until lift or cancel.
-  Ignored,
-}
-
-/// Editor action produced by [`TextTouch`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TextTouchEffect {
-  None,
-  /// Tap at `Point`: focus/open text box and set caret without selection.
-  Tap(Point),
-  /// Drag selection from `from` to `to` (committed past the two-finger window, or lifted after a fast drag).
-  Select {
-    from: Point,
-    to: Point,
-  },
-  /// Live drag continues: extend selection to `Point`.
-  Extend(Point),
-}
-
-impl TextTouch {
-  pub fn down(sample: Sample) -> Self {
-    let start = Point::new(sample.x, sample.y);
-    TextTouch::Pending {
-      start,
-      last: start,
-      since_ms: sample.t_ms,
-      far: false,
-      dragged: false,
-    }
-  }
-
-  pub fn moved(&mut self, samples: &[Sample], view: &View) -> TextTouchEffect {
-    let mut latest = None;
-    match self {
-      TextTouch::Pending {
-        start,
-        last,
-        since_ms,
-        far,
-        dragged,
-      } => {
-        let k = view.px_per_pt();
-        let mut last_ms = *since_ms;
-        for s in samples.iter().filter(|s| !s.predicted) {
-          let p = Point::new(s.x, s.y);
-          let d = ((p.x - start.x) * k).hypot((p.y - start.y) * k);
-          *far |= d > TWO_FINGERS_PX;
-          *dragged |= d > TEXT_DRAG_PX;
-          *last = p;
-          last_ms = s.t_ms;
-          latest = Some(p);
-        }
-        let elapsed = last_ms.wrapping_sub(*since_ms);
-        let past_window = elapsed < 0x8000_0000 && (elapsed as f64) > TWO_FINGERS_MS;
-        if let Some(to) = latest
-          && *far
-          && past_window
-        {
-          let from = *start;
-          *self = TextTouch::Dragging;
-          return TextTouchEffect::Select { from, to };
-        }
-        TextTouchEffect::None
-      }
-      TextTouch::Dragging => {
-        for s in samples.iter().filter(|s| !s.predicted) {
-          latest = Some(Point::new(s.x, s.y));
-        }
-        latest.map_or(TextTouchEffect::None, TextTouchEffect::Extend)
-      }
-      TextTouch::Ignored => TextTouchEffect::None,
-    }
-  }
-
-  pub fn up(self) -> TextTouchEffect {
-    match self {
-      TextTouch::Pending {
-        start, last, dragged, ..
-      } => {
-        if dragged {
-          TextTouchEffect::Select { from: start, to: last }
-        } else {
-          TextTouchEffect::Tap(start)
-        }
-      }
-      TextTouch::Dragging | TextTouch::Ignored => TextTouchEffect::None,
-    }
-  }
 }
 
 /// Shared between the window procedure and the GPUI side, on the UI thread.
@@ -1073,6 +965,7 @@ impl Future for Wait {
 mod tests {
   use super::*;
   use oxnote_editor::route::{Device, Press};
+  use oxnote_editor::{TextPointer, TextPress, TextSteps, TextUnit};
 
   const MOUSE: u32 = 0xb000_0001;
 
@@ -2405,23 +2298,20 @@ mod tests {
         .any(|e| matches!(e, PenEvent::View { factor, .. } if *factor > 1.2)),
       "pinch zoomed: {events:?}"
     );
-    // Drive TextTouch over the same events: zero text edits
-    let mut tt: Option<TextTouch> = None;
+    // Drive the text pointer over the same events: zero text edits
+    let mut tt = TextPointer::default();
     for e in events {
       let effect = match e {
-        PenEvent::Down(PointerKind::Touch, s) => {
-          tt = Some(TextTouch::down(s));
-          TextTouchEffect::None
-        }
-        PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
-        PenEvent::Up | PenEvent::UpAt(_) => tt.take().map_or(TextTouchEffect::None, TextTouch::up),
+        PenEvent::Down(PointerKind::Touch, s) => tt.down(PointerKind::Touch, &s, false, 1.0),
+        PenEvent::Move(samples) => tt.moved(&samples, view.px_per_pt()),
+        PenEvent::Up | PenEvent::UpAt(_) => tt.up(),
         PenEvent::PalmCancel | PenEvent::Cancel => {
-          tt = None;
-          TextTouchEffect::None
+          tt.cancel();
+          TextSteps::default()
         }
-        _ => TextTouchEffect::None,
+        _ => TextSteps::default(),
       };
-      assert_eq!(effect, TextTouchEffect::None, "no stray text action during early pinch");
+      assert_eq!(effect, TextSteps::default(), "no stray text action during early pinch");
     }
 
     // 2. First finger stays within 16 px + second finger after > 300 ms: cancels and zooms, no text edit
@@ -2458,42 +2348,36 @@ mod tests {
         .any(|e| matches!(e, PenEvent::View { factor, .. } if (*factor - 2.0).abs() < 0.01)),
       "{events:?}"
     );
-    let mut tt: Option<TextTouch> = None;
+    let mut tt = TextPointer::default();
     for e in events {
       let effect = match e {
-        PenEvent::Down(PointerKind::Touch, s) => {
-          tt = Some(TextTouch::down(s));
-          TextTouchEffect::None
-        }
-        PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
-        PenEvent::Up | PenEvent::UpAt(_) => tt.take().map_or(TextTouchEffect::None, TextTouch::up),
+        PenEvent::Down(PointerKind::Touch, s) => tt.down(PointerKind::Touch, &s, false, 1.0),
+        PenEvent::Move(samples) => tt.moved(&samples, view.px_per_pt()),
+        PenEvent::Up | PenEvent::UpAt(_) => tt.up(),
         PenEvent::PalmCancel | PenEvent::Cancel => {
-          tt = None;
-          TextTouchEffect::None
+          tt.cancel();
+          TextSteps::default()
         }
-        _ => TextTouchEffect::None,
+        _ => TextSteps::default(),
       };
-      assert_eq!(effect, TextTouchEffect::None, "no stray text action during late pinch");
+      assert_eq!(effect, TextSteps::default(), "no stray text action during late pinch");
     }
 
     // 3. First finger drags > 16 px past 300 ms + second finger: text selection stays, second finger ignored
     let mut effects = Vec::new();
-    let mut tt: Option<TextTouch> = None;
+    let mut tt = TextPointer::default();
     let mut drain_text = || {
       let events = pen.drain();
       assert!(!events.contains(&PenEvent::PalmCancel));
       assert!(!events.iter().any(|e| matches!(e, PenEvent::View { .. })));
       for e in events {
         let effect = match e {
-          PenEvent::Down(PointerKind::Touch, s) => {
-            tt = Some(TextTouch::down(s));
-            TextTouchEffect::None
-          }
-          PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
-          PenEvent::Up | PenEvent::UpAt(_) => tt.take().map_or(TextTouchEffect::None, TextTouch::up),
-          _ => TextTouchEffect::None,
+          PenEvent::Down(PointerKind::Touch, s) => tt.down(PointerKind::Touch, &s, false, 1.0),
+          PenEvent::Move(samples) => tt.moved(&samples, view.px_per_pt()),
+          PenEvent::Up | PenEvent::UpAt(_) => tt.up(),
+          _ => TextSteps::default(),
         };
-        if effect != TextTouchEffect::None {
+        if !effect.is_empty() {
           effects.push(effect);
         }
       }
@@ -2534,36 +2418,22 @@ mod tests {
     assert_eq!(
       effects,
       vec![
-        TextTouchEffect::Select {
-          from: view.to_page(Point::new(100.0, 100.0)),
-          to: view.to_page(Point::new(150.0, 100.0)),
+        TextSteps {
+          press: Some(TextPress {
+            at: view.to_page(Point::new(100.0, 100.0)),
+            unit: TextUnit::Char,
+            extend: false,
+          }),
+          drag: Some(view.to_page(Point::new(150.0, 100.0))),
         },
-        TextTouchEffect::Extend(view.to_page(Point::new(180.0, 100.0))),
+        TextSteps {
+          press: None,
+          drag: Some(view.to_page(Point::new(180.0, 100.0))),
+        },
       ]
     );
 
-    // 4. Single-finger tap (with small jitter) -> Tap; fast single-finger drag (< 300 ms) -> Select on lift
-    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 6000));
-    assert_eq!(
-      tt.moved(&[Sample::new(102.0, 101.0, 6020)], &view),
-      TextTouchEffect::None
-    );
-    assert_eq!(tt.up(), TextTouchEffect::Tap(Point::new(100.0, 100.0)));
-
-    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 7000));
-    assert_eq!(
-      tt.moved(&[Sample::new(140.0, 100.0, 7100)], &view),
-      TextTouchEffect::None
-    );
-    assert_eq!(
-      tt.up(),
-      TextTouchEffect::Select {
-        from: Point::new(100.0, 100.0),
-        to: Point::new(140.0, 100.0),
-      }
-    );
-
-    // 5. Palm (> 20 mm) on down ignored; finger growing into palm cancels without text edit
+    // 4. Palm (> 20 mm) on down ignored; finger growing into palm cancels without text edit
     assert_eq!(
       feed(1, TouchPhase::Down, (100.0, 100.0), 8000.0, Some(25.0)),
       TouchAction::Handled
@@ -2584,7 +2454,7 @@ mod tests {
       TouchAction::Handled
     );
 
-    // 6. Pen down + finger: finger ignored; Space held (touch_routed = false) promotes to mouse
+    // 5. Pen down + finger: finger ignored; Space held (touch_routed = false) promotes to mouse
     pen
       .router
       .borrow_mut()
@@ -2690,25 +2560,5 @@ mod tests {
     // Duplicate capture_lost / leave after lift is a harmless no-op
     assert!(!pen.capture_lost(14, &inking));
     assert!(pen.drain().is_empty());
-  }
-
-  #[test]
-  fn text_touch_ignored_swallows_events_and_view_origin_shift_keeps_tap() {
-    let mut view = View::new((800, 600), 1.0);
-    let mut tt = TextTouch::Ignored;
-    assert_eq!(
-      tt.moved(&[Sample::new(200.0, 100.0, 5000)], &view),
-      TextTouchEffect::None
-    );
-    assert_eq!(tt.up(), TextTouchEffect::None);
-
-    // Shifting view.origin mid-Pending must not make a stationary finger look like a drag
-    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 1000));
-    view.origin = Point::new(50.0, 50.0);
-    assert_eq!(
-      tt.moved(&[Sample::new(101.0, 100.0, 1500)], &view),
-      TextTouchEffect::None
-    );
-    assert_eq!(tt.up(), TextTouchEffect::Tap(Point::new(100.0, 100.0)));
   }
 }

@@ -18,6 +18,7 @@ pub enum TextKey {
   Blur,
   Bold,
   Italic,
+  SelectAll,
 }
 
 /// What `key` does in an open text box, as on desktop; `None` for everything else. `mods` as
@@ -26,6 +27,7 @@ pub fn text_key(key: &str, mods: u8) -> Option<TextKey> {
   match Key::named(key).and_then(|key| find(Place::TextBox, mods, key, false)) {
     Some(Action::Bold) => return Some(TextKey::Bold),
     Some(Action::Italic) => return Some(TextKey::Italic),
+    Some(Action::SelectAll) => return Some(TextKey::SelectAll),
     _ => {}
   }
   let (ctrl, shift) = (mods & (CTRL | TYPES) == CTRL, mods & SHIFT != 0);
@@ -86,6 +88,12 @@ mod tests {
     assert_eq!(text_key("B", CTRL | SHIFT), Some(TextKey::Bold));
     assert_eq!(text_key("i", CTRL), Some(TextKey::Italic));
     assert_eq!(text_key("I", CTRL | SHIFT), Some(TextKey::Italic));
+  }
+
+  #[test]
+  fn ctrl_a_selects_all() {
+    assert_eq!(text_key("a", CTRL), Some(TextKey::SelectAll));
+    assert_eq!(text_key("a", CTRL | TYPES), None, "AltGr");
   }
 
   #[test]

@@ -189,6 +189,15 @@ reports.
   here yet (M20-9). It shows nothing; a lasso around it selects it, and Delete removes it. Caret positions
   are (top-level paragraph, char offset); up/down and line-wise home/end need the layout, so the host sends
   `text_set_caret`.
+- Selecting text with a pointer (M25-7): the host gives the events of the text tool to `TextPointer` and hands the steps
+  that come back to `text_press` and `text_drag`, with the canvas's `text_hit` for the place in the text. All decisions
+  are there: two presses within 500 ms and 4 (mouse), 12 (pen) or 24 (finger) screen pixels take a word, three a
+  paragraph, a drag goes on by what the press took, and a finger does nothing until a second one cannot join any more
+  (300 ms and 16 px). `text_pick` is the right button or a held finger with any tool: it opens the box of the text that
+  shows there, and `ToolKeys::picked` lends the text tool until it closes. None of this writes, so it also works in a
+  notebook that is read-only or paused. Words are those of Unicode (UAX #29, `unicode-segmentation`, which
+  cosmic-text has in the build anyway); there is no dictionary, so each Han or Hiragana character is its own.
+  `Canvas::text_marks` draws the caret or the selection, of a long one only what is within a screen of the view.
 - Images: `insert_image(bytes, pixel_size, at, max_width, file_name)`: the host passes the pixel size (decoding stays
   in the canvas), 96 dpi scaled down to `max_width`.
 - Undo is per session, not per page; a step on another page changes the store but reports no delta for the open

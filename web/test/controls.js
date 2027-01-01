@@ -594,10 +594,10 @@ async function enter(page, state, control) {
       await page.evaluate(() => window.oxnote.setTool("text"));
       const [x, y] = await blank();
       await page.mouse.click(x, y);
-      await page.keyboard.type("hello");
+      // the right button takes the word by itself
+      await page.keyboard.type(control.label === "select_all" ? "hello you" : "hello");
       if (control.label !== "select_all") {
-        // no key does this in a text box
-        await page.evaluate(() => window.oxnote.viewer().text_select_all());
+        await page.keyboard.press("Control+a");
         await page.waitForFunction(() => window.oxnote.viewer().text_copy() === "hello");
       }
       await page.waitForFunction(() => window.oxnote.quiet());

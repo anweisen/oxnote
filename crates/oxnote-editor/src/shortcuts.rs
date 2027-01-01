@@ -162,6 +162,7 @@ pub enum Action {
   Cut,
   Copy,
   Paste,
+  SelectAll,
   FitWidth,
   Zoom,
   Pan,
@@ -214,6 +215,7 @@ impl Action {
       Action::Cut => "Cut",
       Action::Copy => "Copy",
       Action::Paste => "Paste",
+      Action::SelectAll => "SelectAll",
       Action::FitWidth => "FitWidth",
       Action::Zoom => "Zoom",
       Action::Pan => "Pan",
@@ -442,6 +444,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
       on(Action::Cut, CTRL, Key::Char('x')),
       on(Action::Copy, CTRL, Key::Char('c')),
       on(Action::Paste, CTRL, Key::Char('v')),
+      on(Action::SelectAll, CTRL, Key::Char('a')),
     ],
   ),
   row(

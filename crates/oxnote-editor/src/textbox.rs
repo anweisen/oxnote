@@ -2,10 +2,11 @@
 //! paragraphs take the caret; tables and inline objects between them are kept (and removed by a selection that spans
 //! them).
 
-use oxnote_core::{BlockId, PageId, Paragraph, Point, TextContent, TextItem, TextStyle};
+use oxnote_core::{BlockId, PageId, Paragraph, Point, TextContent, TextHit, TextItem, TextStyle};
 use oxnote_store::text::TextBase;
 
-use crate::text;
+use crate::text_pointer::TextUnit;
+use crate::{text, words};
 
 /// Caret position: index of a paragraph in the block's top-level items, and a character offset in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,6 +33,14 @@ pub enum Motion {
   End,
   DocStart,
   DocEnd,
+}
+
+/// What a press took first. It stays selected while the pointer drags on, by `unit`.
+#[derive(Clone, Copy, Debug)]
+struct Grip {
+  unit: TextUnit,
+  from: TextPos,
+  to: TextPos,
 }
 
 /// What the host draws for the active text box.
@@ -62,6 +71,7 @@ pub struct TextBox {
   pub last_edit: i64,
   /// The stored text that `content` was typed into; `None` for a box that was never written.
   pub base: Option<TextBase>,
+  grip: Option<Grip>,
   /// Whether it is this user's doing if nothing is in the box: they made it in this visit, or something was in it when
   /// they opened it, when another device last changed it, or since.
   ours_if_empty: bool,
@@ -82,6 +92,7 @@ impl TextBox {
       dirty: false,
       last_edit: 0,
       base: None,
+      grip: None,
       ours_if_empty: !stored,
     };
     t.ours_if_empty |= !t.is_empty();
@@ -173,6 +184,84 @@ impl TextBox {
     }
     self.caret = pos;
     self.typing = None;
+    self.grip = None;
+  }
+
+  /// What `unit` takes at a place of the text.
+  fn taken(&self, hit: TextHit, unit: TextUnit) -> (TextPos, TextPos) {
+    let pos = self.clamp(TextPos::new(hit.item, hit.offset));
+    let p = self.para(pos.item);
+    let (from, to) = match unit {
+      TextUnit::Char => (pos.offset, pos.offset),
+      TextUnit::Word => words::around(p, hit.under),
+      TextUnit::Paragraph => (0, text::len(p)),
+    };
+    (TextPos::new(pos.item, from), TextPos::new(pos.item, to))
+  }
+
+  /// A pointer went down at `hit` and takes `unit` there; `extend`: from where the selection began up to there.
+  pub fn press(&mut self, hit: TextHit, unit: TextUnit, extend: bool) {
+    let first = match self.anchor.unwrap_or(self.caret) {
+      at if extend => TextHit {
+        item: at.item,
+        offset: at.offset,
+        under: at.offset,
+        inside: true,
+      },
+      _ => hit,
+    };
+    let (from, to) = self.taken(first, unit);
+    self.grip = Some(Grip { unit, from, to });
+    self.drag(hit);
+  }
+
+  /// The pointer that pressed is at `hit` now. Whether that changed the selection.
+  pub fn drag(&mut self, hit: TextHit) -> bool {
+    let at = self.anchor.unwrap_or(self.caret);
+    // typed meanwhile: on from there
+    let grip = *self.grip.get_or_insert(Grip {
+      unit: TextUnit::Char,
+      from: at,
+      to: at,
+    });
+    let (from, to) = self.taken(hit, grip.unit);
+    let (anchor, caret) = match from < grip.from {
+      true => (grip.to, from),
+      false => (grip.from, to.max(grip.to)),
+    };
+    let anchor = Some(anchor).filter(|a| *a != caret);
+    let moved = (self.caret, self.anchor) != (caret, anchor);
+    if moved {
+      self.typing = None;
+    }
+    (self.caret, self.anchor) = (caret, anchor);
+    moved
+  }
+
+  /// A menu is asked for at `hit`: the word there is selected, or the selection that it is in stays. A drag goes on by
+  /// words.
+  pub fn pick(&mut self, hit: TextHit) {
+    let under = TextPos::new(hit.item, hit.under);
+    match self.selection().filter(|(a, b)| (*a..*b).contains(&under)) {
+      Some((from, to)) => {
+        self.grip = Some(Grip {
+          unit: TextUnit::Word,
+          from,
+          to,
+        })
+      }
+      None => self.press(hit, TextUnit::Word, false),
+    }
+  }
+
+  pub fn select_all(&mut self) {
+    self.motion(Motion::DocStart, false);
+    self.motion(Motion::DocEnd, true);
+  }
+
+  /// The text is another one: what was pressed in it is no place any more.
+  pub fn edited(&mut self) {
+    self.grip = None;
   }
 
   pub fn motion(&mut self, m: Motion, extend: bool) {
@@ -217,6 +306,9 @@ impl TextBox {
       n => pairs[n - 1].1 + 1,
     };
     let (caret, anchor) = (map(self.linear(self.caret)), self.anchor.map(|p| map(self.linear(p))));
+    let grip = self
+      .grip
+      .map(|g| (g.unit, map(self.linear(g.from)), map(self.linear(g.to))));
     let was_empty = self.is_empty();
     self.content = content;
     self.ours_if_empty = match self.is_empty() {
@@ -228,6 +320,11 @@ impl TextBox {
     }
     self.caret = self.pos_at(caret);
     self.anchor = anchor.map(|p| self.pos_at(p)).filter(|p| *p != self.caret);
+    self.grip = grip.map(|(unit, from, to)| Grip {
+      unit,
+      from: self.pos_at(from),
+      to: self.pos_at(to),
+    });
     self.typing = None;
   }
 

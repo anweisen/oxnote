@@ -1038,6 +1038,17 @@ shell({
     viewer.text_select_all();
     afterEdit();
   },
+  boxEdits: () => viewer.editable() && !viewer.paused(),
+  // a menu is asked for at a place of the window: whether the word there is selected for it
+  pickText: (x, y, finger) => {
+    const picked = !!viewer && selected >= 0 && viewer.text_pick(...inCanvas(x, y), finger);
+    if (picked) afterEdit();
+    return picked;
+  },
+  pickOn: (x, y) => {
+    viewer?.text_pick_on(...inCanvas(x, y));
+    redrawInput();
+  },
   copy,
   fingerPans: () => !!viewer && !inking && pointersDown.size === 0 && (selectedTool() === "hand" || !viewer.touch_draws()),
   letGo: (id) => pointersDown.drop(id),
@@ -1770,6 +1781,15 @@ const deviceOf = (e) => DEVICES[e.pointerType] ?? DEVICES.mouse;
 const [IGNORED, , PANS, GESTURE] = [0, 1, 2, 3];
 const SAMPLE = 6;
 
+/** @param {number} x
+ * @param {number} y
+ * @returns {[number, number]} */
+function inCanvas(x, y) {
+  const dpr = window.devicePixelRatio || 1;
+  const r = rectOf();
+  return [(x - r.left) * dpr, (y - r.top) * dpr];
+}
+
 // writes where and how `e` was into `to` from `at` on: x, y, pressure, tilt, azimuth, time
 /** @param {PointerEvent} e
  * @param {any} to
@@ -1965,6 +1985,12 @@ function afterEdit(requestDraw = true) {
   // keys and IME input reach an open text box through the off-screen textarea
   const text = $("text-input");
   if (viewer.editing_text()) {
+    const mode = viewer.text_quiet() ? "none" : "";
+    if (text.inputMode !== mode) {
+      text.inputMode = mode;
+      // the screen keyboard comes with the focus only
+      if (!mode && document.activeElement === text) text.blur();
+    }
     if (document.activeElement !== text && !document.activeElement.closest("aside, nav, dialog, #menu")) {
       text.focus({ preventScroll: true });
     }
@@ -2762,13 +2788,14 @@ function input() {
     if (seen !== viewer.pen_seen()) saveSettings(true);
     if (route === IGNORED) return;
     stage.setPointerCapture(e.pointerId);
-    // a read-only notebook takes no edits (the pen does nothing there)
-    const draws = route !== GESTURE && route !== PANS && selected >= 0 && viewer.editable() && !paused();
+    // a read-only notebook takes no edits (the pen does nothing there), but text in it can be selected
+    const draws = route !== GESTURE && route !== PANS && selected >= 0 &&
+      (viewer.selects_at(x, y) || (viewer.editable() && !paused()));
     pointersDown.begin(e, draws ? DRAWS : RESTS, at);
     if (route === GESTURE) afterEdit();
     if (!draws) return;
     beginStroke();
-    viewer.pointer_down(deviceOf(e), e.buttons, ...at);
+    viewer.pointer_down(deviceOf(e), e.buttons, ...at, e.shiftKey);
     afterEdit();
   });
   stage.addEventListener("pointermove", (e) => {

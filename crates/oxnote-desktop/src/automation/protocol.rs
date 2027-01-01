@@ -62,6 +62,8 @@ pub enum Request {
     /// The second click of two.
     #[serde(default)]
     again: bool,
+    #[serde(default)]
+    shift: bool,
     /// What Windows made the mouse event from, while it is handled.
     #[serde(default)]
     by: Option<WireKind>,

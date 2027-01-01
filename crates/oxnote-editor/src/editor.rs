@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
-  Page, PageBackground, PageId, PdfPageRef, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle,
+  Page, PageBackground, PageId, PdfPageRef, Point, Rect, Size, Stroke, StrokeId, TextContent, TextHit, TextStyle,
   asset::sniff_media_type,
 };
 use oxnote_ink::{
@@ -22,6 +22,7 @@ use crate::change::{Change, Placed, TextSwap, compact, inverse};
 use crate::geom;
 use crate::hold::{Finished, InkGesture};
 use crate::marks::Marks;
+use crate::text_pointer::TextPress;
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 use held::{Erased, Lifted, Tried, Work};
 
@@ -43,7 +44,7 @@ pub use tree::{TreeEdit, TreeFacts};
 
 /// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to
 /// fit.
-const PT_PER_PX: f32 = 0.75;
+pub(crate) const PT_PER_PX: f32 = 0.75;
 /// Radius around a tap that selects a stroke, points.
 const TAP_RADIUS: f32 = 3.0;
 
@@ -2335,34 +2336,74 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Text tool click: keeps the open box if `p` is inside it (the host then places the caret with
   /// [`Editor::text_set_caret`]), opens the topmost text block under `p` with the caret at its end, or starts a new
-  /// box at `p` (written to the store with its first pause in typing; an empty new box is never written).
+  /// box at `p` (written to the store with its first pause in typing; an empty new box is never written). A notebook
+  /// that can only be read opens its texts, to select in them, and no new box.
   pub fn text_click(&mut self, p: Point) -> Result<(), EditorError> {
-    self.writable()?;
     if self.gesture.is_some() {
       // text the user left is not written before it ends
       self.end_gesture()?;
     }
-    let page = self.page.ok_or(EditorError::NoPage)?;
-    if let Some(id) = self.text.as_ref().map(|t| t.block)
-      && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p))
-    {
+    if self.in_open_text(p)? {
       self.text_waits_no_more();
       return Ok(());
     }
-    self.text_blur()?;
-    let mut hit = None;
-    for b in self.cache()?.order.clone().into_iter().rev() {
-      if matches!(self.loaded(b).map(|s| &s.block.content), Some(BlockContent::Text(_)))
-        && self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p))
-      {
-        hit = Some(b);
-        break;
+    let hit = self.text_at(p)?;
+    if hit.is_none() {
+      self.writable()?;
+    }
+    self.open_text(hit, p)
+  }
+
+  fn in_open_text(&mut self, p: Point) -> Result<bool, EditorError> {
+    self.page.ok_or(EditorError::NoPage)?;
+    let Some(id) = self.text.as_ref().map(|t| t.block) else {
+      return Ok(false);
+    };
+    Ok(self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p)))
+  }
+
+  /// The topmost text block at `p`, also below an image.
+  fn text_at(&mut self, p: Point) -> Result<Option<BlockId>, EditorError> {
+    let cache = self.cache()?;
+    let texts: Vec<_> = cache.texts.iter().rev().map(|i| cache.order[*i]).collect();
+    for b in texts {
+      if self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p)) {
+        return Ok(Some(b));
       }
     }
+    Ok(None)
+  }
+
+  /// Whether a press of the text tool at `p` only goes into text that is there. That changes nothing, so it also works
+  /// where edits are refused.
+  pub fn has_text_at(&mut self, p: Point) -> bool {
+    self.in_open_text(p).unwrap_or(false) || self.text_at(p).is_ok_and(|b| b.is_some())
+  }
+
+  /// The text block that shows at `p`: nothing but ink is above it.
+  pub fn text_shown_at(&mut self, p: Point) -> Option<BlockId> {
+    if self.in_open_text(p).ok()? {
+      return self.typing().map(|t| t.block);
+    }
+    let cache = self.cache().ok()?;
+    let solid: Vec<_> = cache.solid.iter().rev().map(|i| cache.order[*i]).collect();
+    for b in solid {
+      if self.block_rect(b).ok()?.is_some_and(|r| geom::contains(&r, p)) {
+        let block = self.loaded(b).map(|s| &s.block.content);
+        return matches!(block, Some(BlockContent::Text(_))).then_some(b);
+      }
+    }
+    None
+  }
+
+  /// Opens text block `hit`, or a new box at `p`, once the one before is closed.
+  fn open_text(&mut self, hit: Option<BlockId>, p: Point) -> Result<(), EditorError> {
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    self.text_blur()?;
     let tb = match hit.and_then(|b| self.placed(b)).map(Arc::unwrap_or_clone) {
       Some(Placed { pos, block }) => {
         let BlockContent::Text(content) = block.content else {
-          unreachable!("checked above")
+          return Ok(());
         };
         let mut t = TextBox::new(block.id, page, true, pos, block.position, content);
         if let Some(store) = self.store_mut() {
@@ -2370,18 +2411,83 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         t
       }
-      None => TextBox::new(
-        BlockId::new(),
-        page,
-        false,
-        self.key_on_top()?,
-        p,
-        TextContent::default(),
-      ),
+      None => {
+        self.writable()?;
+        TextBox::new(
+          BlockId::new(),
+          page,
+          false,
+          self.key_on_top()?,
+          p,
+          TextContent::default(),
+        )
+      }
     };
     self.delta.changed_blocks.push(tb.block);
     self.text = Some(tb);
     Ok(())
+  }
+
+  /// A press of the text tool ([`crate::TextPointer`]): [`Editor::text_click`], then it takes what it asks for at the
+  /// place that `hit` finds for it in the layout of the block (none in a new box).
+  pub fn text_press(
+    &mut self,
+    press: &TextPress,
+    hit: impl FnOnce(BlockId, Point) -> Option<TextHit>,
+  ) -> Result<(), EditorError> {
+    let before = self.typing().map(|t| t.block);
+    self.text_click(press.at)?;
+    let Some(block) = self.typing().map(|t| t.block) else {
+      return Ok(());
+    };
+    match hit(block, press.at) {
+      Some(hit) => self.with_text(|t| t.press(hit, press.unit, press.extend && before == Some(block))),
+      None => Ok(()),
+    }
+  }
+
+  /// The pointer that pressed or picked goes on to `p`. Whether the selection is another one.
+  pub fn text_drag(
+    &mut self,
+    p: Point,
+    hit: impl FnOnce(BlockId, Point) -> Option<TextHit>,
+  ) -> Result<bool, EditorError> {
+    let Some(block) = self.typing().map(|t| t.block) else {
+      return Ok(false);
+    };
+    hit(block, p).map_or(Ok(false), |hit| self.with_text(|t| t.drag(hit)))
+  }
+
+  /// A menu is asked for at `p`, whatever the tool: where typed text shows there, its box is open afterwards with the
+  /// word selected, or with the selection that it is in as it was. False, with nothing changed, anywhere else.
+  pub fn text_pick(
+    &mut self,
+    p: Point,
+    hit: impl FnOnce(BlockId, Point) -> Option<TextHit>,
+  ) -> Result<bool, EditorError> {
+    if self.gesture.is_some() {
+      return Ok(false);
+    }
+    let Some(block) = self.text_shown_at(p) else {
+      return Ok(false);
+    };
+    let Some(hit) = hit(block, p).filter(|h| h.inside) else {
+      return Ok(false);
+    };
+    if self.typing().is_none_or(|t| t.block != block) {
+      self.open_text(Some(block), p)?;
+    }
+    self.with_text(|t| t.pick(hit))?;
+    Ok(true)
+  }
+
+  pub fn text_select_all(&mut self) -> Result<(), EditorError> {
+    self.with_text(TextBox::select_all)
+  }
+
+  /// Whether `p` is in the open text box.
+  pub fn typing_at(&mut self, p: Point) -> bool {
+    self.typing().is_some() && self.in_open_text(p).unwrap_or(false)
   }
 
   /// The text box that takes what is typed.
@@ -2417,9 +2523,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn edit_text(&mut self, f: impl FnOnce(&mut TextBox)) -> Result<(), EditorError> {
     let now = self.now;
+    self.writable()?;
     self.typing().ok_or(EditorError::NoText)?;
     let t = self.text.as_mut().ok_or(EditorError::NoText)?;
     f(t);
+    t.edited();
     self.text_edits += 1;
     let first = t.stored && !t.dirty;
     t.dirty = true;

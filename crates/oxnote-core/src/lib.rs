@@ -30,5 +30,5 @@ pub use notebook::{BlockCounts, FORMAT_VERSION, Notebook, Page, Section, Section
 pub use pdf::{PdfDocument, PdfPage, PdfPageRef, RemovedPdfPage, RemovedReason};
 pub use text::{
   Alignment, ListKind, ListMarker, Paragraph, Table, TableCell, TableRow, Tag, TextBlockLines, TextBoxLine,
-  TextContent, TextItem, TextRun, TextStyle, text_layout,
+  TextContent, TextHit, TextItem, TextRun, TextStyle, text_layout,
 };

@@ -1,0 +1,214 @@
+//! Selecting typed text on the page, with the mouse, a pen, a finger and the keys.
+
+use super::*;
+
+pub const LINE: f32 = 248.0;
+
+/// The app with these words in a text box at (520, 240), which is closed.
+fn with_words(name: &str, words: &str) -> (TempDir, PathBuf, App, Client) {
+  let (dir, notebook, _, app, mut c) = open_fixture(name);
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": words}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(state(&mut c)["text_caret"].is_null());
+  (dir, notebook, app, c)
+}
+
+/// The point of the window over page point `at`.
+fn over(c: &mut Client, at: (f32, f32)) -> (f32, f32) {
+  let s = state(c);
+  let ([left, top, ..], (x, y), k) = (rect_of(&s["canvas"]), origin(&s), px_per_pt(&s));
+  (
+    (left + (f64::from(at.0) - x) * k) as f32,
+    (top + (f64::from(at.1) - y) * k) as f32,
+  )
+}
+
+fn button(c: &mut Client, phase: &str, at: (f32, f32), extra: Value) {
+  let (x, y) = over(c, at);
+  let mut event = json!({"cmd": "mouse", "phase": phase, "x": x, "y": y});
+  event
+    .as_object_mut()
+    .unwrap()
+    .extend(extra.as_object().unwrap().clone());
+  c.ok(event);
+}
+
+pub fn press(c: &mut Client, at: (f32, f32), extra: Value) {
+  button(c, "down", at, extra.clone());
+  button(c, "up", at, extra);
+}
+
+fn selected(c: &mut Client) -> Option<String> {
+  c.ok(json!({"cmd": "wait_idle"}));
+  state(c)["text_caret"]["selected"].as_str().map(String::from)
+}
+
+fn apart() {
+  std::thread::sleep(Duration::from_millis(600));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_mouse_selects_by_characters_words_and_paragraphs() {
+  let (_dir, _, app, mut c) = with_words("text-mouse", "one two three");
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  let (start, end) = ((520.5, LINE), (700.0, LINE));
+  button(&mut c, "down", start, json!({}));
+  button(&mut c, "move", (560.0, LINE), json!({}));
+  button(&mut c, "move", end, json!({}));
+  assert_eq!(selected(&mut c).as_deref(), Some("one two three"));
+  button(&mut c, "up", end, json!({}));
+  apart();
+  press(&mut c, start, json!({}));
+  assert_eq!(selected(&mut c), None, "one press");
+  press(&mut c, start, json!({}));
+  assert_eq!(selected(&mut c).as_deref(), Some("one"), "two");
+  press(&mut c, start, json!({}));
+  assert_eq!(selected(&mut c).as_deref(), Some("one two three"), "three");
+  apart();
+  press(&mut c, start, json!({}));
+  button(&mut c, "down", start, json!({}));
+  button(&mut c, "move", end, json!({}));
+  assert_eq!(
+    selected(&mut c).as_deref(),
+    Some("one two three"),
+    "on by words from the second press"
+  );
+  button(&mut c, "up", end, json!({}));
+  apart();
+  press(&mut c, start, json!({}));
+  apart();
+  press(&mut c, (565.0, LINE), json!({"shift": true}));
+  let more = selected(&mut c).unwrap();
+  assert!(more.starts_with("one t"), "Shift: {more}");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn ctrl_a_takes_the_whole_text_box() {
+  let (_dir, notebook, app, mut c) = with_words("text-all", "one two");
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  press(&mut c, (524.0, LINE), json!({}));
+  c.ok(json!({"cmd": "key", "keys": "end"}));
+  c.ok(json!({"cmd": "key", "keys": "enter"}));
+  c.ok(json!({"cmd": "key", "keys": "x->x"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-a"}));
+  assert_eq!(selected(&mut c).as_deref(), Some("one two\nx"));
+  c.ok(json!({"cmd": "key", "keys": "y->y"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-a"}));
+  assert_eq!(selected(&mut c).as_deref(), Some("y"), "what is typed takes its place");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  stop(app, c);
+  assert!(has_text(&notebook, "y"));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_right_button_takes_the_word_with_any_tool_which_comes_back() {
+  let (_dir, notebook, app, mut c) = with_words("text-right", "one two three");
+  let before = strokes(&notebook);
+  let right = json!({"button": "right"});
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  press(&mut c, (524.0, LINE), right.clone());
+  assert_eq!(selected(&mut c).as_deref(), Some("one"));
+  assert_eq!(state(&mut c)["tool"], "text");
+  c.ok(json!({"cmd": "key", "keys": "ctrl-a"}));
+  press(&mut c, (524.0, LINE), right.clone());
+  assert_eq!(
+    selected(&mut c).as_deref(),
+    Some("one two three"),
+    "what it is in stays"
+  );
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!((&s["tool"], &s["text_caret"]), (&json!("pen"), &Value::Null));
+  // beside the text nothing happens
+  press(&mut c, (700.0, 500.0), right.clone());
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!((&s["tool"], &s["text_caret"]), (&json!("pen"), &Value::Null));
+  // the next press there draws
+  press(&mut c, (524.0, LINE), right);
+  button(&mut c, "down", (700.0, 500.0), json!({}));
+  button(&mut c, "move", (720.0, 510.0), json!({}));
+  button(&mut c, "up", (720.0, 510.0), json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!((&s["tool"], &s["text_caret"]), (&json!("pen"), &Value::Null));
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+/// With the hand a pen writes and a finger does not: so it is for the press that closes the box as well.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn beside_text_picked_with_the_hand_a_pen_writes_and_a_finger_does_not() {
+  let (_dir, notebook, app, mut c) = with_words("text-hand", "one two three");
+  let before = strokes(&notebook);
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  for kind in ["touch", "pen"] {
+    press(&mut c, (524.0, LINE), json!({"button": "right"}));
+    assert_eq!(selected(&mut c).as_deref(), Some("one"));
+    for (phase, x) in [("down", 700.0), ("move", 740.0), ("up", 740.0)] {
+      c.ok(pointer(kind, phase, &[(x, 500.0)], json!({})));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    assert_eq!((&s["tool"], &s["text_caret"]), (&json!("hand"), &Value::Null), "{kind}");
+  }
+  assert_eq!(quit(app, c, &notebook), before + 1, "the pen alone");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pen_and_a_finger_take_words_with_two_presses() {
+  let (_dir, _, app, mut c) = with_words("text-twice", "one two three");
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  for (kind, from) in [("touch", 1000.0), ("pen", 5000.0)] {
+    for t in [from, from + 250.0] {
+      for (phase, t) in [("down", t), ("up", t + 40.0)] {
+        c.ok(json!({"cmd": "pointer", "kind": kind, "phase": phase,
+          "samples": [{"x": 524.0, "y": LINE, "t_ms": t}]}));
+      }
+    }
+    assert_eq!(selected(&mut c).as_deref(), Some("one"), "{kind}");
+    c.ok(json!({"cmd": "key", "keys": "escape"}));
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn while_edits_are_paused_text_is_selected_and_nothing_is_typed() {
+  let (dir, notebook, app, c) = with_words("text-select-paused", "one two three");
+  stop(app, c);
+  // part of the own log is only in the cloud
+  let own = std::fs::read_dir(notebook.join("log"))
+    .unwrap()
+    .map(|e| e.unwrap().path())
+    .find(|p| !p.ends_with(DEVICE))
+    .unwrap();
+  std::fs::write(own.join(".00000009.jsonl.icloud"), "").unwrap();
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  for _ in 0..2 {
+    press(&mut c, (524.0, LINE), json!({}));
+  }
+  assert_eq!(selected(&mut c).as_deref(), Some("one"));
+  press(&mut c, (700.0, 500.0), json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(
+    state(&mut c)["text_caret"]["selected"].as_str(),
+    Some("one"),
+    "no new box"
+  );
+  c.ok(json!({"cmd": "key", "keys": "x->x"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-a"}));
+  assert_eq!(selected(&mut c).as_deref(), Some("one two three"), "nothing is typed");
+  let status = state(&mut c)["status"].clone();
+  assert!(status.as_str().unwrap().contains("paused"), "{status}");
+  stop(app, c);
+}

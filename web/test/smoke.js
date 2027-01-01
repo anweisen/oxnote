@@ -1390,7 +1390,18 @@ server.listen(0, async () => {
         document.getElementById("status").textContent = "";
       }, tool);
       const box = await pausedPage.locator("#canvas").boundingBox();
-      await pausedPage.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.4);
+      // text that is there can be selected all the same, so beside it
+      const at = await pausedPage.evaluate(({ x, y, width, height }) => {
+        for (let fy = 0.05; fy < 0.95; fy += 0.05) {
+          for (let fx = 0.4; fx < 0.95; fx += 0.05) {
+            const [px, py] = [width * fx, height * fy];
+            const free = document.elementFromPoint(x + px, y + py)?.closest("#stage");
+            if (free && !window.oxnote.viewer().selects_at(px * devicePixelRatio, py * devicePixelRatio)) return [px, py];
+          }
+        }
+        throw Error("text everywhere");
+      }, box);
+      await pausedPage.mouse.click(box.x + at[0], box.y + at[1]);
       pausedTries.push([tool, await pausedPage.textContent("#status")]);
     }
     for (const [label, action] of [

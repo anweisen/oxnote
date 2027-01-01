@@ -26,6 +26,8 @@ mod counts;
 #[cfg(target_os = "linux")]
 #[path = "automation/layout.rs"]
 mod layout;
+#[path = "automation/text.rs"]
+mod text;
 #[cfg(target_os = "linux")]
 #[path = "automation/times.rs"]
 mod times;
@@ -3479,20 +3481,20 @@ fn text_tool_touch_on_paused_notebook_pans_and_refuses_cleanly() {
     "pinch must not refuse edits: {status_after_pinch}"
   );
 
-  // single-finger drag past 16 px and 300 ms is refused once: inking clears and later moves do not redraw
-  c.ok(touch("down", 0, (400.0, 300.0), 3000.0));
-  let committed = c.ok(touch("move", 0, (460.0, 300.0), 3400.0));
+  // single-finger drag past 16 px and 300 ms where no text is is refused once: inking clears and later moves do not redraw
+  c.ok(touch("down", 0, (800.0, 560.0), 3000.0));
+  let committed = c.ok(touch("move", 0, (860.0, 560.0), 3400.0));
   assert_eq!(
     committed["inking"], false,
     "refused drag must clear inking: {committed}"
   );
   c.ok(json!({"cmd": "wait_idle"}));
   let before_extra = c.ok(json!({"cmd": "stats", "reset": true}));
-  let extra1 = c.ok(touch("move", 0, (480.0, 300.0), 3450.0));
-  let extra2 = c.ok(touch("move", 0, (500.0, 300.0), 3500.0));
+  let extra1 = c.ok(touch("move", 0, (880.0, 560.0), 3450.0));
+  let extra2 = c.ok(touch("move", 0, (900.0, 560.0), 3500.0));
   assert_eq!(extra1["inking"], false);
   assert_eq!(extra2["inking"], false);
-  c.ok(touch("up", 0, (500.0, 300.0), 3550.0));
+  c.ok(touch("up", 0, (900.0, 560.0), 3550.0));
   c.ok(json!({"cmd": "wait_idle"}));
   let after_extra = c.ok(json!({"cmd": "stats"}));
   assert_eq!(
@@ -8532,6 +8534,9 @@ fn one_page_has_a_singular_opening_status() {
 fn the_keys_of_the_tools_do_what_the_shared_cases_say() {
   let (_dir, notebook, _, app, mut c) = open_fixture("tool-keys");
   let cases: Value = serde_json::from_str(include_str!("../../oxnote-editor/contracts/tool-keys.json")).unwrap();
+  // for the cases that pick it
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 240.0, "text": "typed"}));
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
   for case in cases["cases"].as_array().unwrap() {
     c.ok(json!({"cmd": "tool", "name": case["start"]}));
     for e in case["events"].as_array().unwrap() {
@@ -8563,6 +8568,8 @@ fn the_keys_of_the_tools_do_what_the_shared_cases_say() {
         let canvas = rect_of(&state(&mut c)["canvas"]);
         let (x, y) = (canvas[0] + canvas[2] - 120., canvas[1] + canvas[3] - 160.);
         c.ok(json!({"cmd": "click", "x": x, "y": y}));
+      } else if e["text"] == "picked" {
+        text::press(&mut c, (526.0, text::LINE), json!({"button": "right"}));
       } else if e["text"] == "closes" || e["settings"] == "closes" {
         c.ok(json!({"cmd": "key", "keys": "escape"}));
       } else if e["settings"] == "opens" {
@@ -8594,7 +8601,7 @@ fn the_keys_of_the_tools_do_what_the_shared_cases_say() {
       if e.get("text").is_some() {
         assert_eq!(
           s["text_caret"].is_object(),
-          e["text"] == "opens",
+          e["text"] != "closes",
           "{}: {e}",
           case["name"]
         );

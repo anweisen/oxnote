@@ -39,6 +39,15 @@ const events = (page) => page.evaluate(() => {
       pressure: up ? 0 : 0.5 }), ms));
   };
   const v = window.oxnote.viewer();
+  // the right button on text that is typed there first; the menu that it opens is closed again
+  window.pick = async () => {
+    const r = stage.getBoundingClientRect();
+    const at = { clientX: r.left + 806, clientY: r.top + 48, button: 2, bubbles: true, cancelable: true };
+    stage.dispatchEvent(new PointerEvent("pointerdown", { ...at, pointerId: 1, pointerType: "mouse", buttons: 2 }));
+    stage.dispatchEvent(new PointerEvent("pointerup", { ...at, pointerId: 1, pointerType: "mouse" }));
+    await new Promise((done) => setTimeout(done, 50));
+    (await import("./menu.js")).closeMenu();
+  };
   window.opsNow = () => v.changed_files().filter((f) => f.endsWith("jsonl"))
     .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n"))
     .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
@@ -69,6 +78,10 @@ exports.cases = {
     await editable(page, tools);
     await events(page);
     const steps = contract("tool-keys");
+    await choose(page, "text");
+    await page.evaluate(() => (window.point("down", 800, 40, 0, "mouse"), window.point("up", 800, 40, 1, "mouse")));
+    await page.keyboard.type("typed");
+    await page.keyboard.press("Escape");
     for (const [i, { name, start, events }] of steps.entries()) {
       await choose(page, start);
       const y = 100 + 18 * i;
@@ -83,6 +96,7 @@ exports.cases = {
             if (e.choose) return document.getElementById(`t-${e.choose}`).click();
             if (e.focus) return window.dispatchEvent(new Event("blur"));
             if (e.text === "opens") return point("down", 640, y, e.t, "mouse"), point("up", 640, y, e.t + 1, "mouse");
+            if (e.text === "picked") return window.pick();
             if (e.settings === "opens") {
               key("keydown", ",", e.t, "ctrl", { code: "Comma" });
               return document.getElementById("options").focus();
@@ -106,7 +120,7 @@ exports.cases = {
         const said = `${name}: ${JSON.stringify(e)}`;
         assert.equal(await tool(page), e.tool, said);
         const typing = await page.evaluate(() => window.oxnote.viewer().editing_text());
-        if (e.text) assert.equal(typing, e.text === "opens", said);
+        if (e.text) assert.equal(typing, e.text !== "closes", said);
         const ops = (await page.evaluate(() => window.opsNow())).slice(before);
         if (e.drew) assert.deepEqual(ops.flatMap((op) => op.strokes ?? []).map((s) => s.tool), [e.drew], said);
         if (e.undone) assert.deepEqual(ops.map((op) => op.type), ["remove_strokes"], said);

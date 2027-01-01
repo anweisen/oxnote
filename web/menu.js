@@ -324,7 +324,9 @@ function keys(e) {
 
 // keeps a press from everything, with its moves, its release, its click and those of fingers that join it. It ends with
 // the release, or where that may never be seen: another window, a hidden page, a pointer that is gone
-export function swallow({ pointerId, pointerType }) {
+/** @param {{pointerId: number, pointerType: string}} press
+ * @param {{move: (e: PointerEvent) => void, up: (e: PointerEvent) => void} | null} [follow] who it goes on for */
+export function swallow({ pointerId, pointerType }, follow = null) {
   const ids = new Set([pointerId]);
   const all = new Set(ids);
   const pointers = ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture"];
@@ -357,6 +359,10 @@ export function swallow({ pointerId, pointerType }) {
     }
     if (!ids.has(e.pointerId)) return;
     if (e.type !== "lostpointercapture") e.stopImmediatePropagation();
+    if (follow && e.pointerId === pointerId) {
+      if (e.type === "pointermove") follow.move(e);
+      else if (e.type === "pointerup") follow.up(e);
+    }
     // no buttons in a move: the release happened where the page did not see it
     if (["pointerup", "pointercancel"].includes(e.type) || !e.buttons) ids.delete(e.pointerId);
     if (!ids.size) stop();
@@ -368,7 +374,7 @@ export function swallow({ pointerId, pointerType }) {
 }
 
 // `open(target, {x, y, keyboard})` opens the menu for an element; `mayHold(e)`: whether a long touch there asks for it;
-// `held(e)`: the menu took this touch
+// `held(e)`: the menu took this touch. It can return who the finger goes on for: then the menu opens when it lifts
 export function menuInput({ open: opens, mayHold, held }) {
   open = (target, at) => {
     asked = { target, at };
@@ -407,9 +413,11 @@ export function menuInput({ open: opens, mayHold, held }) {
         const { target, x, y } = press;
         press = null;
         if (!target.isConnected) return;
-        held(e);
-        swallow(e);
-        open(target, { x, y });
+        const move = held(e);
+        // after the click of the lift
+        const up = (e) => setTimeout(() => open(target, { x: e.clientX, y: e.clientY, picked: true }));
+        swallow(e, move ? { move, up } : null);
+        if (!move) open(target, { x, y });
       }), LONG_PRESS_MS);
     // the side button of a pen erases
     } else if (e.button === 2 && e.pointerType !== "pen") press = at;

@@ -323,9 +323,9 @@ Open:
 
 ### M25-7 Select typed text on the page (user, 2027-01-01)
 
-Status: open. Selecting typed text is a must on every platform. Today only the desktop selects by dragging, and there only
-with the text tool. On the web a drag with the text tool does nothing; the keyboard (Shift and arrows) and "Select all" in
-the menu are the only ways. A double click selects no word anywhere, and Ctrl+A does nothing (M18-17).
+Status: done on web and desktop (2027-01-02), but for the open points below. Before, only the desktop selected by dragging,
+with the text tool, and nothing showed what was selected. On the web a drag did nothing. A double click selected no word
+anywhere, and Ctrl+A did nothing (M18-17).
 
 What a press means is decided once, in `oxnote-editor`; a host only says where in the text it was (`Canvas::text_hit`):
 
@@ -343,6 +343,27 @@ What a press means is decided once, in `oxnote-editor`; a host only says where i
 
 Not part of it: handles at the ends of a selection, scrolling while a drag reaches the edge, one selection across several
 text boxes (the lasso takes those).
+
+Done:
+
+- Shared: `text_pointer.rs`, `words.rs`, `Editor::text_press`, `text_drag` and `text_pick`, `ToolKeys::picked`; rules and
+  reasons in `specs/2026-12-04-m4-editor-design.md` ("Selecting text with a pointer"). `TextTouch` is gone.
+- What is selected is drawn now, by the canvas for both hosts (`Canvas::text_marks`). The caret stood in the wrong line after
+  a soft line break, and a click there missed: repaired (`caret_rect`, `text_hit`).
+- A press beside text that was picked for its menu closes the box and belongs to the tool from before: a pen draws with it.
+- Speed: canvas bench `--matrix --quick` against the base, 195 cells, nothing slower. A move of a drag on the web takes
+  0.2 ms (p95 0.3) in a text of 10 lines and of 3000.
+- Tests: `text_select.rs` and the contracts in `oxnote-editor`, `web/test/text.js` (part `overlays`),
+  `tests/automation/text.rs` on the desktop.
+
+Open:
+
+- Desktop: the right button selects the word, but there is no menu of a text box (the cards there hang on buttons). A
+  finger that is held does nothing there, as no hold opens a menu on the page.
+- Desktop: a finger that only moves the page leaves a picked text box open; on the web it closes.
+- To check on a phone and a tablet: the screen keyboard stays away after a hold and comes with a tap (`inputmode`, tried in
+  Chromium only).
+- To check on Windows with a pen and fingers.
 
 ### M25-8 What the check on Windows found (2027-01-01)
 

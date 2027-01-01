@@ -7,7 +7,7 @@ use oxnote_core::{Block, BlockContent, InkTool, Notebook, Page, Point, Section, 
 use oxnote_editor::capability::{Host, Need, missing};
 use oxnote_editor::pen::{PenButtons, PenFlags, PenStep, PenTip, usages_erase};
 use oxnote_editor::shortcuts::{ALT, Action, CTRL, Key, Place, SHIFT, TYPES, find, mods};
-use oxnote_editor::{Editor, PointerKind, Sample, Tool, ToolKeys};
+use oxnote_editor::{Editor, PointerKind, Sample, TextHit, Tool, ToolKeys};
 use oxnote_store::{MemoryStorage, Store, into_ops};
 use serde_json::Value;
 
@@ -246,6 +246,21 @@ fn tool_keys() {
         keys.used();
         ed.text_click(Point::new(50., 50.)).unwrap();
         None
+      } else if e["text"] == "picked" {
+        let text = [Point::new(50., 50.), Point::new(54., 54.)];
+        ed.text_click(text[0]).unwrap();
+        ed.text_insert("word").unwrap();
+        ed.text_blur().unwrap();
+        let under = |_, _| {
+          Some(TextHit {
+            item: 0,
+            offset: 1,
+            under: 1,
+            inside: true,
+          })
+        };
+        assert!(ed.text_pick(text[1], under).unwrap(), "{at}");
+        keys.picked(selected).map(Some)
       } else if e["text"] == "closes" {
         ed.text_blur().unwrap();
         (!is(e, "at_once")).then(|| keys.freed()).flatten()
@@ -268,9 +283,15 @@ fn tool_keys() {
         assert!(!ed.in_gesture(), "{at}");
         (!is(e, "at_once")).then(|| keys.freed()).flatten()
       } else if e["stroke"] == "begins" {
+        let mut back = None;
+        if keys.has_picked() && !ed.typing_at(Point::new(100., 100.)) {
+          ed.text_blur().unwrap();
+          back = keys.freed();
+          set(&mut ed, back.unwrap());
+        }
         keys.used();
         ed.pointer_down(PointerKind::Pen, Sample::new(100., 100., t)).unwrap();
-        None
+        back
       } else {
         ed.pointer_move(&[Sample::new(160., 120., t)]).unwrap();
         ed.pointer_up().unwrap();

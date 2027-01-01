@@ -25,6 +25,8 @@ pub struct ToolKeys {
   held: Option<Held>,
   /// The tool to give back once nothing keeps the other one any more.
   later: Option<Option<Tool>>,
+  /// The text tool is lent for a text box that a menu was asked for in ([`ToolKeys::picked`]).
+  picked: bool,
 }
 
 impl ToolKeys {
@@ -37,6 +39,7 @@ impl ToolKeys {
     let last = self.held;
     // a tool that waited for the end of a drag or a text box is the user's own, `selected` was lent
     let waited = self.later.take();
+    self.picked = false;
     self.held = Some(Held {
       tool,
       before: last.map(|h| h.before).or(waited).unwrap_or(selected),
@@ -85,8 +88,26 @@ impl ToolKeys {
     *self = Self::default();
   }
 
+  /// Whatever tool was `selected`, text was picked for a menu ([`crate::Editor::text_pick`]): the text tool is lent
+  /// until its box closes, as with its key held.
+  pub fn picked(&mut self, selected: Option<Tool>) -> Option<Tool> {
+    if selected == Some(Tool::Text) {
+      return None;
+    }
+    self.picked = true;
+    self.later = Some(selected);
+    Some(Tool::Text)
+  }
+
+  /// Whether the text tool is there for picked text only: a press elsewhere closes the box and is for the tool from
+  /// before.
+  pub fn has_picked(&self) -> bool {
+    self.picked && self.later.is_some()
+  }
+
   /// The text box is closed or the drag is over: the tool that waited for that.
   pub fn freed(&mut self) -> Option<Option<Tool>> {
+    self.picked = false;
     self.later.take()
   }
 
