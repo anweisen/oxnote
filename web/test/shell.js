@@ -469,6 +469,26 @@ const cases = {
     assert.ok(["stage", "text-input"].includes((await focused(page)).id), JSON.stringify(await focused(page)));
   },
 
+  async "the picture of a stroke does not wait for Undo to be painted anew"(page, { pickFolder, notebook, penStroke }) {
+    await pickFolder(page, notebook);
+    await page.evaluate(() => {
+      window.oxnote.setTool("pen");
+      const [log, viewer, undo] = [window.__log = [], window.oxnote.viewer(), document.getElementById("undo")];
+      const draw = viewer.frame.bind(viewer);
+      viewer.frame = (...a) => {
+        // what is drawn has the whole stroke in it
+        if (viewer.can_undo()) log.push("stroke");
+        return draw(...a);
+      };
+      new MutationObserver(() => log.push(undo.disabled ? "off" : "on")).observe(undo, { attributeFilter: ["disabled"] });
+    });
+    await penStroke(page, 0.4, 0.4);
+    await page.waitForFunction(() => !document.getElementById("undo").disabled);
+    const log = await page.evaluate(() => window.__log);
+    assert.equal(log[0], "stroke", log.join());
+    assert.deepEqual(log.filter((what) => what !== "stroke"), ["on"], log.join());
+  },
+
   async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {
     await pickFolder(page, notebook);
     await page.setViewportSize({ width: 360, height: 800 });

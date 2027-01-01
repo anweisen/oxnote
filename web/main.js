@@ -196,7 +196,7 @@ const pointersDown = contacts({
       // A clean stroke starts Pending and can still be Pending at lift. Paint its deferred change once.
       syncStale ||= changed;
       if (!inking && syncStale) updateSync(false);
-      if (!inking) historyButtons();
+      if (!inking) historySoon();
     }
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
@@ -1917,6 +1917,18 @@ function historyButtons() {
   turnOn($("redo"), !!viewer?.can_redo());
 }
 
+// After a lift, in the frame after the one with the stroke: a button that changes is painted anew, and the picture of
+// the stroke would wait for that, by one frame. Also if the next stroke has begun: the button works during it
+let historyDue = false;
+function historySoon() {
+  if (historyDue) return;
+  historyDue = true;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    historyDue = false;
+    historyButtons();
+  }));
+}
+
 // the eraser while the pen erases or would, else the selected tool; true if another one is selected than before
 function showTool() {
   const now = viewer.tools();
@@ -3151,11 +3163,11 @@ async function main() {
     // ends with the last save that was asked for
     saves: () => saving,
     save,
-    // no frame asked for, no page being laid out or waiting for a pause, no strokes being made ready, no typed text to be
-    // written, no tile or asset under way
+    // no frame asked for, Undo and Redo up to date, no page being laid out or waiting for a pause, no strokes being
+    // made ready, no typed text to be written, no tile or asset under way
     quiet: () =>
-      !(pending || stepping || tickTimer || presenter.busy() || viewer.preparing() || viewer.hits_waiting() ||
-        viewer.places_waiting()) &&
+      !(pending || historyDue || stepping || tickTimer || presenter.busy() || viewer.preparing() ||
+        viewer.hits_waiting() || viewer.places_waiting()) &&
       workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,
