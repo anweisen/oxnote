@@ -489,6 +489,21 @@ const cases = {
     assert.deepEqual(log.filter((what) => what !== "stroke"), ["on"], log.join());
   },
 
+  // an opacity makes a layer of its own, and every picture with a change in the header takes longer
+  async "Undo and Redo that are off are faded by their colour"(page) {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      const [undo, redo, on] = await page.evaluate(() => ["undo", "redo", "settings-button"].map((id) => {
+        const button = document.getElementById(id);
+        const { color } = getComputedStyle(button.querySelector("svg"));
+        return { off: button.disabled, opacity: getComputedStyle(button).opacity, color };
+      }));
+      assert.deepEqual([undo.off, redo.off, undo.opacity, redo.opacity], [true, true, "1", "1"], colorScheme);
+      assert.equal(undo.color, redo.color, colorScheme);
+      assert.notEqual(undo.color, on.color, colorScheme);
+    }
+  },
+
   async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {
     await pickFolder(page, notebook);
     await page.setViewportSize({ width: 360, height: 800 });
