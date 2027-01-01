@@ -104,6 +104,7 @@
 <header>
   <button id="navigation" data-icon="rail" data-i18n-hint="notebook_navigation" aria-controls="pane"
     aria-expanded="true"></button>
+  <button id="more" data-icon="more" data-i18n-hint="more" aria-haspopup="menu" aria-expanded="false"></button>
   <div class="commands">
     <label role="button" tabindex="0" data-icon="folder" data-i18n-hint="cmd_open_folder" data-i18n="cmd_open_folder"><input id="pick-folder"
       type="file" webkitdirectory multiple hidden></label>
@@ -124,13 +125,13 @@
 <main>
   <div id="dock" role="group" data-i18n-aria="writing_tools">
     <div id="strip">
-      <button id="t-hand" data-action="Hand" data-icon="hand" data-i18n-hint="tool_hand" aria-pressed="true"></button>
-      <button id="t-pen" data-action="Pen" data-icon="pen" data-i18n-hint="tool_pen" aria-pressed="false"></button>
-      <button id="t-pencil" data-action="Pencil" data-icon="pencil" data-i18n-hint="tool_pencil" aria-pressed="false"></button>
-      <button id="t-marker" data-action="Highlighter" data-icon="marker" data-i18n-hint="tool_marker" aria-pressed="false"></button>
-      <button id="t-eraser" data-action="Eraser" data-icon="eraser" data-i18n-hint="tool_eraser" aria-pressed="false"></button>
-      <button id="t-lasso" data-action="Lasso" data-icon="lasso" data-i18n-hint="tool_lasso" aria-pressed="false"></button>
-      <button id="t-text" data-action="Text" data-icon="text" data-i18n-hint="tool_text" aria-pressed="false"></button>
+      <button id="t-hand" data-action="Hand" data-icon="hand" data-i18n-hint="tool_hand" data-i18n-aria="tool_hand" aria-pressed="true"><span class="name" data-i18n="tool_hand"></span></button>
+      <button id="t-pen" data-action="Pen" data-icon="pen" data-i18n-hint="tool_pen" data-i18n-aria="tool_pen" aria-pressed="false"><span class="name" data-i18n="tool_pen"></span></button>
+      <button id="t-pencil" data-action="Pencil" data-icon="pencil" data-i18n-hint="tool_pencil" data-i18n-aria="tool_pencil" aria-pressed="false"><span class="name" data-i18n="tool_pencil"></span></button>
+      <button id="t-marker" data-action="Highlighter" data-icon="marker" data-i18n-hint="tool_marker" data-i18n-aria="tool_marker" aria-pressed="false"><span class="name" data-i18n="tool_marker"></span></button>
+      <button id="t-eraser" data-action="Eraser" data-icon="eraser" data-i18n-hint="tool_eraser" data-i18n-aria="tool_eraser" aria-pressed="false"><span class="name" data-i18n="tool_eraser"></span></button>
+      <button id="t-lasso" data-action="Lasso" data-icon="lasso" data-i18n-hint="tool_lasso" data-i18n-aria="tool_lasso" aria-pressed="false"><span class="name" data-i18n="tool_lasso"></span></button>
+      <button id="t-text" data-action="Text" data-icon="text" data-i18n-hint="tool_text" data-i18n-aria="tool_text" aria-pressed="false"><span class="name" data-i18n="tool_text"></span></button>
       <i class="sep" aria-hidden="true"></i>
       <button id="touch" aria-haspopup="menu" aria-expanded="false"><span class="glyph" id="touch-glyph"></span></button>
       <div id="pen-row" role="group" data-i18n-aria="pen_settings"></div>

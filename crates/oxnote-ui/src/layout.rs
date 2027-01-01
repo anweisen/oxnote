@@ -23,7 +23,11 @@ pub const PANEL_WIDTH: f32 = 304.;
 pub const COMMANDS_NAMED: f32 = 1120.;
 /// Up to this they are under "More".
 pub const COMMANDS_SHOWN: f32 = 672.;
-pub const TOOLS_NAMED: f32 = 1050.;
+/// Undo and Redo stay in the bar down to this. Below it the title and the buttons of the window need their room.
+pub const HISTORY_SHOWN: f32 = 360.;
+/// From this width on the tools have their names. With the colours of a pen the row takes 1181 in German, 1268 with the
+/// larger buttons for fingers in English.
+pub const TOOLS_NAMED: f32 = 1280.;
 pub const NOTICE_WIDTH: f32 = 480.;
 /// Of the page.
 pub const NOTICES_SHARE: f32 = 0.4;
@@ -107,7 +111,10 @@ pub struct Plan {
   /// Over the page it closes with a press beside it or on a page.
   pub list: Place,
   pub panel: Place,
+  /// See [`Plan::command`].
   pub commands: Labels,
+  /// Undo and Redo are in the bar while the other commands are under "More".
+  pub history: bool,
   pub tools: Labels,
   pub notices: Notices,
 }
@@ -120,6 +127,17 @@ fn narrow(i: &Input) -> bool {
 fn list_beside(i: &Input) -> f32 {
   let width = i.list.width.unwrap_or(LIST_WIDTH * i.text).clamp(LIST_MIN, LIST_MAX);
   width.min(i.width / 2.).min(i.width - i.beside - PAGE_WIDTH * i.text)
+}
+
+/// Of the title bar. Where its commands are does not depend on what lies below.
+pub fn commands(width: f32, text: f32) -> Labels {
+  if width > COMMANDS_NAMED * text {
+    Labels::Named
+  } else if width > COMMANDS_SHOWN * text {
+    Labels::Icons
+  } else {
+    Labels::More
+  }
 }
 
 pub fn plan(i: Input) -> Plan {
@@ -156,13 +174,8 @@ pub fn plan(i: Input) -> Plan {
   Plan {
     list,
     panel,
-    commands: if i.width > COMMANDS_NAMED * i.text {
-      Labels::Named
-    } else if i.width > COMMANDS_SHOWN * i.text {
-      Labels::Icons
-    } else {
-      Labels::More
-    },
+    commands: commands(i.width, i.text),
+    history: from(HISTORY_SHOWN),
     tools: if from(TOOLS_NAMED) {
       Labels::Named
     } else {
@@ -304,6 +317,7 @@ mod tests {
       let (one, two) = (plan(i), plan(large));
       assert_eq!([twice(one.list), twice(one.panel)], [two.list, two.panel], "{i:?}");
       assert_eq!([one.commands, one.tools], [two.commands, two.tools]);
+      assert_eq!(one.history, two.history);
     }
   }
 
@@ -332,9 +346,10 @@ mod tests {
     let labels = |w| (plan(window(w, 800.)).commands, plan(window(w, 800.)).tools);
     assert_eq!(labels(672.), (Labels::More, Labels::Icons));
     assert_eq!(labels(673.), (Labels::Icons, Labels::Icons));
-    assert_eq!(labels(1050.), (Labels::Icons, Labels::Named));
-    assert_eq!(labels(1120.), (Labels::Icons, Labels::Named));
-    assert_eq!(labels(1121.), (Labels::Named, Labels::Named));
+    assert_eq!(labels(1120.), (Labels::Icons, Labels::Icons));
+    assert_eq!(labels(1121.), (Labels::Named, Labels::Icons));
+    assert_eq!(labels(1279.), (Labels::Named, Labels::Icons));
+    assert_eq!(labels(1280.), (Labels::Named, Labels::Named));
   }
 
   #[test]

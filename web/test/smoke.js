@@ -163,7 +163,11 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false }
     },
     [files, more],
   );
-  await page.click("label:has(#pick-folder)");
+  // in a narrow window it is under More
+  if (await page.isVisible("#more")) {
+    await page.click("#more");
+    await page.click("#menu>button");
+  } else await page.click("label:has(#pick-folder)");
   if (lose) await page.click("#ask .danger");
   await page.waitForFunction(
     () =>

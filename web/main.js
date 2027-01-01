@@ -1183,6 +1183,7 @@ function showAccess() {
   $("access").textContent = word;
   const more = say(right.reason) ?? (!folder && editable ? t.temporary_title : "");
   $("access").dataset.hint = more;
+  $("access").dataset.hintCut = word;
   $("access").setAttribute("aria-description", more);
   $("access").hidden = !opens || writes;
   $("access").classList.toggle("warn", paused);

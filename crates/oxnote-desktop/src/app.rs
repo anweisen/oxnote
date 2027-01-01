@@ -1,6 +1,6 @@
 //! The GPUI window: notebook tree on the left, canvas on the right.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,9 +29,10 @@ use oxnote_editor::{
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
+use oxnote_ui::bars::Command;
 use oxnote_ui::focus::{Event, Goes, goes};
 use oxnote_ui::hint::Side;
-use oxnote_ui::layout::{self, List, Place as Spot, Plan};
+use oxnote_ui::layout::{self, Labels, List, Place as Spot, Plan};
 use oxnote_ui::values::size;
 use press::OnPress;
 
@@ -195,8 +196,6 @@ const PAUSE_LOOK: Duration = Duration::from_millis(25);
 
 /// In lower windows the caps of the keys would take a row of the canvas: the controls there have tooltips.
 const MENU_KEYS_MIN_HEIGHT: f32 = 480.;
-/// In narrower windows the commands are under "More".
-const COMMANDS_IN_BAR: f32 = 1140.;
 /// In the order of the dock.
 const TOOLS: [Option<Tool>; 7] = [
   None,
@@ -333,10 +332,9 @@ struct Viewer {
   page_bounds: Option<oxnote_core::Rect>,
   host: Box<dyn Host>,
   canvas_bounds: Bounds<Pixels>,
-  /// Bounds of the toolbar's buttons, for automation.
-  toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
   /// Names and bounds of the pen row's controls, for automation.
   pen_row: Rc<RefCell<NamedBounds>>,
+  strip: chrome::Strip,
   lang: Lang,
   system_lang: Lang,
   activation: u64,
@@ -4409,7 +4407,7 @@ impl Viewer {
     }
   }
 
-  fn tool_button(s: &chrome::DockState, tool: Option<Tool>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+  fn tool_button(&self, s: &chrome::DockState, tool: Option<Tool>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let id = match tool {
       None => "t-hand",
       Some(Tool::Pen) => "t-pen",
@@ -4420,7 +4418,8 @@ impl Viewer {
       Some(Tool::Text) => "t-text",
     };
     let label = format::tool(s.lang, tool);
-    let compact = s.place == Dock::Top && s.width < 610.;
+    let compact = s.labels == Labels::Icons;
+    let index = TOOLS.iter().position(|t| *t == tool).unwrap();
     let button = Palette::new(s.light)
       .toggle(
         id,
@@ -4440,6 +4439,7 @@ impl Viewer {
       })
       .when(tool == Some(Tool::Eraser), |d| d.w(px(if compact { 44. } else { 84. })))
       .when(s.place != Dock::Top, |d| d.w(px(92.)))
+      .track_focus(&self.strip.focus[index])
       .on_press(
         format_args!("{id}:0"),
         cx.listener(move |this, _, _, cx| this.choose_tool(tool, cx)),
@@ -4455,100 +4455,111 @@ impl Viewer {
     )
   }
 
-  /// The commands of the title bar and of the row that More opens: with their keys at the right, else with tooltips.
-  fn commands(&self, show_keys: bool, [undo, redo]: [bool; 2], cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, lang) = (self.palette(), self.lang);
-    let command = |button: gpui::Stateful<gpui::Div>,
-                   id: &'static str,
-                   label: &'static str,
-                   action,
-                   on: bool,
-                   cx: &Context<Self>| {
-      let keys = Option::and_then(action, hints::keys_of);
-      match show_keys {
-        true => hints::says_keys(button, keys)
-          .children(keys.map(|keys| p.key_caps(lang, keys).opacity(if on { 1. } else { chrome::OFF })))
-          .map(|d| {
-            #[cfg(gui_test)]
-            let d = {
-              let key = format!("{id}:0"); // i18n-ok: control id
-              let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
-              // the padding, and the gap before the keys
-              let beside = if keys.is_some() { 18. + around } else { 14. };
-              let text = [label, &caps].concat();
-              automation::layout::button(d, key, 2., automation::layout::Text::Line(&text, beside))
-            };
-            d
-          }),
-        false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
-      }
-    };
-    let button = |id: &'static str, label: &'static str, action: Option<Action>, on: bool, cx: &Context<Self>| {
-      let button = if on { p.button(id, label) } else { p.off(id, label) };
-      command(button, id, label, action, on, cx)
-    };
+  /// The commands that `plan` puts into the title bar, or those of the row that More opens. `keys`: of that row, whether
+  /// it has room for the keys at the right. Without them a tooltip tells.
+  fn commands(
+    &self,
+    plan: &Plan,
+    keys: Option<bool>,
+    history: [bool; 2],
+    cx: &mut Context<Self>,
+  ) -> impl IntoElement + use<> {
+    let all = Command::ALL.into_iter();
+    let here = all.filter(|c| (plan.command(*c) == Labels::More) == keys.is_some());
     div()
-      .on_children_prepainted({
-        let toolbar = self.toolbar.clone();
-        move |bounds, _, _| *toolbar.borrow_mut() = bounds
-      })
       .id("commands")
       .flex()
       .flex_none()
       .items_center()
       .flex_wrap()
       .min_w_0()
-      .child(
-        button("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), true, cx)
-          .on_press("open-file:0", cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
-      )
-      .child(
-        button(
+      .children(here.filter_map(|c| {
+        let named = keys.is_some() || plan.command(c) == Labels::Named;
+        self.command_button(c, named, keys == Some(true), history, cx)
+      }))
+  }
+
+  /// `None` for what the desktop does not have: it saves by itself.
+  fn command_button(
+    &self,
+    command: Command,
+    named: bool,
+    shows_keys: bool,
+    [undo, redo]: [bool; 2],
+    cx: &mut Context<Self>,
+  ) -> Option<gpui::Stateful<gpui::Div>> {
+    type Run = fn(&mut Viewer, &mut Window, &mut Context<Viewer>);
+    let (p, lang) = (self.palette(), self.lang);
+    let (id, label, action, on, run): (&'static str, &'static str, Option<Action>, bool, Run) = match command {
+      Command::OpenFolder => {
+        let run: Run = |this, _, cx| this.prompt_open(true, cx);
+        (
           "open-folder",
           msg::cmd_open_folder(lang),
           Some(Action::OpenFolder),
           true,
-          cx,
+          run,
         )
-        .on_press(
-          "open-folder:0",
-          cx.listener(|this, _, _, cx| this.prompt_open(true, cx)),
-        ),
+      }
+      Command::OpenFile => {
+        let run: Run = |this, _, cx| this.prompt_open(false, cx);
+        ("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), true, run)
+      }
+      Command::Insert => ("insert", msg::cmd_insert(lang), None, true, |this, _, cx| {
+        this.prompt_insert(cx)
+      }),
+      Command::ReplacePdf => {
+        let run: Run = |this, _, cx| this.prompt_replace_pdf(cx);
+        ("replace-pdf", msg::cmd_replace_pdf(lang), None, true, run)
+      }
+      Command::Save => return None,
+      Command::Undo => {
+        let run: Run = |this, _, cx| this.queue_undo(false, cx);
+        ("undo", msg::cmd_undo(lang), Some(Action::Undo), undo, run)
+      }
+      Command::Redo => {
+        let run: Run = |this, _, cx| this.queue_redo(false, cx);
+        ("redo", msg::cmd_redo(lang), Some(Action::Redo), redo, run)
+      }
+      Command::FitWidth => {
+        let run: Run = |this, window, cx| {
+          this.fit_width(window);
+          cx.notify();
+        };
+        ("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), true, run)
+      }
+    };
+    let text = if named { label } else { "" };
+    let button = if on { p.button(id, text) } else { p.off(id, text) }.aria_label(label);
+    let button = if shows_keys {
+      let keys = action.and_then(hints::keys_of);
+      let button = hints::says_keys(button, keys)
+        .children(keys.map(|keys| p.key_caps(lang, keys).opacity(if on { 1. } else { chrome::OFF })));
+      #[cfg(gui_test)]
+      let button = {
+        let key = format!("{id}:0"); // i18n-ok: control id
+        let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
+        // the padding, and the gap before the keys
+        let beside = if keys.is_some() { 18. + around } else { 14. };
+        let text = [label, &caps].concat();
+        automation::layout::button(button, key, 2., automation::layout::Text::Line(&text, beside))
+      };
+      button
+    } else {
+      hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx)
+    };
+    Some(button.when(on, |d| {
+      d.on_press(
+        format_args!("{id}:0"), // i18n-ok: control id
+        cx.listener(move |this, _, window, cx| run(this, window, cx)),
       )
-      .child(
-        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), true, cx).on_press(
-          "fit:0",
-          cx.listener(|this, _, window, cx| {
-            this.fit_width(window);
-            cx.notify();
-          }),
-        ),
-      )
-      .child(
-        button("insert", msg::cmd_insert(lang), None, true, cx)
-          .on_press("insert:0", cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
-      )
-      .child(
-        button("replace-pdf", msg::cmd_replace_pdf(lang), None, true, cx).on_press(
-          "replace-pdf:0",
-          cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx)),
-        ),
-      )
-      .child(
-        button("undo", msg::cmd_undo(lang), Some(Action::Undo), undo, cx).when(undo, |d| {
-          d.on_press("undo:0", cx.listener(|this, _, _, cx| this.queue_undo(false, cx)))
-        }),
-      )
-      .child(
-        button("redo", msg::cmd_redo(lang), Some(Action::Redo), redo, cx).when(redo, |d| {
-          d.on_press("redo:0", cx.listener(|this, _, _, cx| this.queue_redo(false, cx)))
-        }),
-      )
+    }))
   }
 
-  /// Reserve the same space for every tool, even when it has no presets.
+  /// The tools and what the pen has to choose, in one row or column. What does not fit scrolls, by the wheel and by two
+  /// buttons at its end.
   fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, width) = (Palette::new(s.light), s.width);
+    let (p, focus) = (Palette::new(s.light), &self.strip.focus[TOOLS.len()..]);
     let side = s.place != Dock::Top;
     let tips = chrome::hint_side(s.place);
     let mut names = Vec::new();
@@ -4563,7 +4574,7 @@ impl Viewer {
           hints::hinted(
             div()
               .id(("color", i))
-              .tab_index(12)
+              .track_focus(&focus[i])
               .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
               .role(gpui::Role::Button)
               .aria_label(format::color(s.lang, color))
@@ -4604,7 +4615,7 @@ impl Viewer {
           hints::hinted(
             div()
               .id(("width", i))
-              .tab_index(13)
+              .track_focus(&focus[presets.colors.len() + i])
               .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
               .role(gpui::Role::Button)
               .aria_label(format::width(s.lang, width))
@@ -4659,128 +4670,123 @@ impl Viewer {
           .into_any_element(),
       );
     }
-    let bounds = self.pen_row.clone();
+    let gap = px(if s.labels == Labels::Named { 4. } else { 2. });
+    let separator = || {
+      let d = div().flex_none().bg(rgb(p.line));
+      if side {
+        d.w(px(20.)).h(px(1.)).my(px(4.))
+      } else {
+        d.w(px(1.)).h(px(20.)).mx(px(4.))
+      }
+    };
+    let touch = s.touch.map(|(draws, mode)| {
+      let now = Instant::now();
+      let auto = matches!(mode, TouchMode::Auto);
+      let label = format::touch_tooltip(s.lang, draws, auto);
+      let color = if draws { p.on } else { p.muted };
+      let glyph = glyph::touch_glyph(
+        draws,
+        self.glyphs.touch_morph.as_ref(),
+        color,
+        self.glyphs.press_scale(card::CardKind::Touch, now),
+        now,
+      );
+      let [base, hover] = p.fills(draws);
+      let btn = div()
+        .id("touch")
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .aria_selected(draws)
+        .aria_expanded(self.card.kind == card::CardKind::Touch)
+        .track_focus(&self.touch_focus)
+        .on_mouse_down(
+          MouseButton::Left,
+          cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+            window.prevent_default();
+            this.begin_card_long_press(card::CardKind::Touch, e.position, window, cx);
+          }),
+        )
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
+        .on_mouse_down(
+          MouseButton::Right,
+          cx.listener(|this, _, window, cx| {
+            window.prevent_default();
+            this.open_touch_card(cx);
+          }),
+        )
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .rounded(px(size::RADIUS))
+        .cursor_pointer()
+        .border_2()
+        .border_color(rgba(0))
+        .bg(base)
+        .hover(move |d| d.bg(hover))
+        .active(move |d| d.bg(rgb(p.selected)))
+        .focus_visible(move |s| s.border_color(rgb(p.accent)))
+        .relative()
+        .child(bounds_probe(self.touch_button.clone()))
+        .child(glyph)
+        .on_press(
+          "touch:0",
+          cx.listener(|this, _, _, cx| {
+            if !this.take_card_long_pressed() {
+              this.close_card(cx);
+              this.dismiss_tooltip(cx);
+              this.toggle_touch(cx);
+            }
+          }),
+        );
+      hints::hinted(btn, ("touch", 0), label, None, (tips, 2.), cx)
+    });
+    let before = TOOLS.len() + 2 * usize::from(touch.is_some());
+    let (bounds, scroll) = (self.pen_row.clone(), self.strip.scroll.clone());
+    // a part that scrolls tells only its handle where its children are
+    let told = canvas(
+      move |_, _, _| {
+        let items = (before + 1..).map_while(|i| scroll.bounds_for_item(i));
+        let items = items.map(|b| b + scroll.offset());
+        *bounds.borrow_mut() = names.iter().cloned().zip(items).collect();
+      },
+      |_, (), _, _| {},
+    );
+    let strip = div()
+      .id("strip")
+      .flex()
+      .flex_1()
+      .items_center()
+      .gap(gap)
+      .map(|d| match side {
+        true => d.flex_col().min_h_0().w_full().overflow_y_scroll(),
+        false => d.min_w_0().h_full().overflow_x_scroll(),
+      })
+      .track_scroll(&self.strip.scroll)
+      .children(TOOLS.map(|tool| self.tool_button(s, tool, cx)))
+      .children(touch.is_some().then(separator))
+      .children(touch)
+      .when(!items.is_empty(), |d| d.child(separator()).children(items));
     div()
       .id("dock")
       .flex()
       .flex_none()
       .items_center()
-      .gap(px(2.))
+      .gap(gap)
       .border_color(rgb(p.line))
-      .map(|d| {
-        if side {
-          d.flex_col()
-            .w(px(s.thickness()))
-            .h_full()
-            .py_1()
-            .overflow_y_scroll()
-            .border_x_1()
-        } else {
-          d.h(px(s.thickness()))
-            .w_full()
-            .px_2()
-            .overflow_x_scroll()
-            .border_b_1()
-            .when(width < 1050., |d| d.flex_col().items_start().justify_center())
-        }
+      .map(|d| match side {
+        true => d.flex_col().w(px(s.thickness())).h_full().py(px(4.)).border_x_1(),
+        false => d.h(px(s.thickness())).w_full().px(px(8.)).border_b_1(),
       })
-      .child(
-        div()
-          .flex()
-          .flex_none()
-          .items_center()
-          .gap(px(2.))
-          .when(side, |d| d.flex_col())
-          .children(TOOLS.map(|tool| Self::tool_button(s, tool, cx)))
-          .when_some(s.touch, |d, (draws, mode)| {
-            let now = Instant::now();
-            let auto = matches!(mode, TouchMode::Auto);
-            let label = format::touch_tooltip(s.lang, draws, auto);
-            let color = if draws { p.on } else { p.muted };
-            let glyph = glyph::touch_glyph(
-              draws,
-              self.glyphs.touch_morph.as_ref(),
-              color,
-              self.glyphs.press_scale(card::CardKind::Touch, now),
-              now,
-            );
-            let [base, hover] = p.fills(draws);
-            let sep = if side {
-              div().w(px(20.)).h(px(1.)).my(px(4.)).bg(rgb(p.line)).flex_none()
-            } else {
-              div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(rgb(p.line)).flex_none()
-            };
-            let btn = div()
-              .id("touch")
-              .role(gpui::Role::Button)
-              .aria_label(label)
-              .aria_selected(draws)
-              .aria_expanded(self.card.kind == card::CardKind::Touch)
-              .track_focus(&self.touch_focus)
-              .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
-                  window.prevent_default();
-                  this.begin_card_long_press(card::CardKind::Touch, e.position, window, cx);
-                }),
-              )
-              .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
-              .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_card_press(cx)))
-              .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
-                  window.prevent_default();
-                  this.open_touch_card(cx);
-                }),
-              )
-              .flex_none()
-              .flex()
-              .items_center()
-              .justify_center()
-              .size(px(32.))
-              .rounded(px(size::RADIUS))
-              .cursor_pointer()
-              .border_2()
-              .border_color(rgba(0))
-              .bg(base)
-              .hover(move |d| d.bg(hover))
-              .active(move |d| d.bg(rgb(p.selected)))
-              .focus_visible(move |s| s.border_color(rgb(p.accent)))
-              .relative()
-              .child(bounds_probe(self.touch_button.clone()))
-              .child(glyph)
-              .on_press(
-                "touch:0",
-                cx.listener(|this, _, _, cx| {
-                  if !this.take_card_long_pressed() {
-                    this.close_card(cx);
-                    this.dismiss_tooltip(cx);
-                    this.toggle_touch(cx);
-                  }
-                }),
-              );
-            d.child(sep)
-              .child(hints::hinted(btn, ("touch", 0), label, None, (tips, 2.), cx))
-          }),
-      )
-      .child(
-        div()
-          .flex()
-          .flex_none()
-          .items_center()
-          .gap(px(if width < 490. && !side { 1. } else { 4. }))
-          .map(|d| {
-            if side {
-              d.flex_col().mt_2()
-            } else if width < 1050. {
-              d.h(px(32.))
-            } else {
-              d.ml_3()
-            }
-          })
-          .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
-          .children(items),
-      )
+      .child(strip)
+      .child(told.absolute().size_0())
+      .child(self.strip.probe(side, cx))
+      .when(s.scrolls, |d| {
+        d.child(self.strip_arrow("previous", s, cx))
+          .child(self.strip_arrow("next", s, cx))
+      })
   }
 
   fn bench_step(&mut self, t0: Instant, rendered: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
@@ -5143,7 +5149,6 @@ impl Render for Viewer {
     {
       window.focus(&self.focus, cx);
     }
-    let width = f32::from(window.viewport_size().width);
     self.give_tool_back(cx);
     self.settle(window, cx);
     self.glyphs.set_gpui_reduce_motion(cx.reduce_motion());
@@ -5154,7 +5159,6 @@ impl Render for Viewer {
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
     let p = self.palette();
-    let compact = width < COMMANDS_IN_BAR;
     let dock = self.settings_file.appearance.dock;
     let awaits_page = self.awaits_page();
     #[cfg(gui_test)]
@@ -5164,9 +5168,7 @@ impl Render for Viewer {
     let plan = self.around.plan;
     let paint_entity = entity.clone();
     // a pen stroke draws a frame per sample, in which none of these changes
-    let title_bar = self
-      .title_bar
-      .show(self.title_state(plan.list.shown(), compact, window), window);
+    let title_bar = self.title_bar.show(self.title_state(window), window);
     let list = self.page_list(plan.list, window, cx);
     let [list_beside, list_over] = if plan.list.is_over() {
       [None, list]
@@ -5179,7 +5181,9 @@ impl Render for Viewer {
     } else {
       [panel, None]
     };
-    let mut place = |at| (dock == at).then(|| self.dock.show(self.dock_state(width), window));
+    let tools = self.dock_state(plan.tools, window);
+    let mut tools = Some(self.dock.show(tools, window));
+    let mut place = |at| tools.take_if(|_| dock == at);
     let (top, left, right) = (place(Dock::Top), place(Dock::Left), place(Dock::Right));
     div()
       .track_focus(&self.focus)
@@ -5371,9 +5375,9 @@ impl Render for Viewer {
       }))
       .child(title_bar)
       .when(cfg!(any(windows, gui_test)), |d| d.child(self.caption_areas(cx)))
-      .when(compact && self.more, |d| {
+      .when(plan.commands == Labels::More && self.more, |d| {
         let keys = window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT);
-        d.child(self.commands(keys, self.history(), cx))
+        d.child(self.commands(&plan, Some(keys), self.history(), cx))
       })
       .child(
         div()
@@ -5593,8 +5597,8 @@ pub fn run(mut opts: Options) {
               shown_zoom: 1.0,
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
-              toolbar: Rc::default(),
               pen_row: Rc::default(),
+              strip: chrome::Strip::new(cx),
               settings,
               lang,
               system_lang,

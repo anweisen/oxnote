@@ -270,7 +270,7 @@ canvas.
 | List and panel together | if the page would get less than 320, the list gives way first: it closes and comes back when the panel closes |
 | Commands of the title bar | above 1120 with text; above 672 as icons with their hint; up to 672 under "More", Undo and Redo stay in the bar as the last ones to go |
 | Title | shortens before any button goes, and goes before the window buttons, which never give way |
-| Tools | one row on both hosts, names from 1050 on, else icons; what does not fit scrolls and an arrow at the edge says so |
+| Tools | one row on both hosts, names from 1280 on, else icons; what does not fit scrolls and an arrow at the edge says so |
 | Notices | over the page at the bottom, at most 480 wide, never higher than 40 % of the page, on both hosts |
 | Emergency (page under 200 high with all this) | the open panel takes the whole window but the title bar and scrolls |
 
@@ -300,11 +300,12 @@ with file and line is in the notes of the supervisor.
 
 ### Task 12: One set of bars
 
-- [ ] The commands go from text to icons to "More" on both hosts by the same rule; the web gets the "More" menu instead
+- [x] The commands go from text to icons to "More" on both hosts by the same rule; the web gets the "More" menu instead
   of a second row, the desktop gets the icons between.
-- [ ] The tools are one row on the desktop too, with the arrows of the web; names by the plan.
-- [ ] Title and window buttons: the window buttons stay in the window at 320 px and 200 % text.
-- [ ] Commit `feat(ui): the bars give way in the same order everywhere (M25-3)`.
+- [x] The tools are one row on the desktop too, with the arrows of the web; names by the plan (from 1280 on, not 1050:
+  with names the row takes 1181 in German, 1268 with a finger).
+- [x] Title and window buttons: the window buttons stay in the window at 320 px and 200 % text.
+- [x] Commit `feat(ui): the bars give way in the same order everywhere (M25-3)`.
 
 ### Task 13: Fingers hit what they aim at
 

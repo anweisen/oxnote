@@ -296,6 +296,7 @@ pub(super) mod layout {
         "size":frame.size, "controls":hits.collect::<Vec<_>>(), "not_once":not_once,
         "overlays":viewer.shown_overlays.iter().map(|b| rect(*b)).collect::<Vec<_>>(), "canvas":rect(viewer.canvas_bounds),
         "corner":code(frame.seq % 512), "scale":window.scale_factor(),
+        "scrolls":viewer.strip.scroll.max_offset().x > px(0.),
         "lang":format!("{:?}", viewer.lang), "rows":viewer.doc.as_ref().map(|d| d.tree.visible.len()),
       }))
     })
@@ -847,6 +848,7 @@ impl Viewer {
         self.close_card(cx);
         self.dismiss_settings();
         self.tree_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.strip.scroll.set_offset(gpui::Point::default());
         self.more = state == "more";
         let list = state == "list";
         self.list = oxnote_ui::layout::List {
@@ -1354,6 +1356,7 @@ impl Viewer {
       "failure": self.failures.newest().map(|m| m.text.as_ref()),
       "close_error": self.close_error.as_ref().map(|t|t.get(self.lang).to_string()),
       "more": self.more,
+      "strip": f32::from(self.strip.scroll.offset().x).round(),
       "preview": preview,
       "text_caret": text_caret,
       "zoom": self.view.zoom,
@@ -1386,7 +1389,6 @@ impl Viewer {
       "settings_items": settings_items,
       "focus": focus,
       "pen_row": pen_row,
-      "toolbar": self.toolbar.borrow().iter().map(|b| rect(*b)).collect::<Vec<_>>(),
     });
     #[cfg(gui_test)]
     {

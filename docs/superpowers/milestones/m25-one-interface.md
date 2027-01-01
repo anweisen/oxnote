@@ -105,7 +105,27 @@ Open from this task:
   no later, with 20,000 strokes 6 ms sooner. Not looked into: the page, hidden at 640, comes back in this step.
 - Windows: nothing of it was run there, neither the look nor the speed, nor the page cache that outlives a new size.
 - The edge of the page list is 5 px wide and only for the mouse (with the page list, task 13).
-- `plan.commands` and `plan.tools` are not read by the hosts yet, and the desktop has its own edge for "More" (task 12).
+
+**The bars give way in the same order** (task 12, 2027-01-01). Order and icons of the commands are in
+`oxnote_ui::bars`, `Plan::command` says for each of them: with its name, as an icon or under "More".
+
+- Commands: names above 1120 px, icons above 672, below that under "More". Undo and Redo stay in the bar down to 360.
+  The desktop went from names to "More" at 1140 before, the web wrapped into a second row.
+- Tools: one row on both hosts, names from 1280 on, icons below; what does not fit scrolls, with two arrows at the end.
+  The plan had 1050 (from the desktop, which wrapped into a second row below it). With names the row takes 1156 px on
+  the web in English, 1181 in German and 1268 with a finger, so at 1050 it would have scrolled. Beside the page the
+  desktop keeps its column with names, the web its column of icons (one place for both: M25-4).
+- "More" is the menu of the web. On the desktop it is still the row below the title bar, until the menus are one (M25-4).
+- On the web the command to save is under "More" up to 672 px; the icon of "More" has the accent while there is something
+  to save, and Ctrl+S works. The word beside the title ("Read-only", "Temporary edits") takes the place of the title there.
+- At 320 px and 200 % text all buttons of the header and of the window are inside it: on the web they get narrower than
+  a finger wants (but never than their icon) before one leaves the window. The title is what gets short first.
+- A tool that Tab comes to is scrolled into view on both hosts.
+- macOS and Windows: the same code, not run there; the room that macOS keeps for its own window buttons is not measured.
+
+Entries of `known` in the layout that went: the close button outside of the window, the end of the row of tools cut off
+(three entries), the gear of 28 px, the menu wider than the window at 200 % text. None is new; the entries of "More" and
+the two arrows are now named in those for menus and for buttons under a finger (28 and 40 px, 32 px, task 13).
 
 Where the focus goes (done; the rule is `oxnote-ui/src/focus.rs`, its cases `contracts/focus.json`; web and desktop follow
 it, the same mistakes on both had been found by pressing every control):

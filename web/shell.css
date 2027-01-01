@@ -116,7 +116,10 @@ header svg { color: var(--dim); }
 #identity { font-weight: normal; flex: 1; width: 0; text-align: center; }
 #identity, .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 #access {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 1px 7px;
   border-radius: 5px;
   color: var(--dim);
@@ -149,6 +152,7 @@ main {
 #strip { flex: 1; overflow: auto; scrollbar-width: none; gap: 2px; overscroll-behavior: contain; }
 #strip, #pen-row { flex-direction: inherit; }
 #strip > button { color: var(--dim); }
+#strip .name { display: none; }
 #strip > button[aria-pressed="true"] { color: var(--on); }
 #strip #t-eraser.temporary { color: var(--warn); outline: 2px dashed currentColor; outline-offset: -3px; }
 #strip .sep { display: block; flex: none; width: 1px; height: 1.25rem; background: var(--line); margin: 0 4px; }
@@ -756,7 +760,7 @@ kbd {
   margin: 0;
   padding: 4px;
   border: 0;
-  min-width: 12.5rem;
+  min-width: min(12.5rem, 100vw - 16px);
   max-width: min(22rem, 100vw - 16px);
   max-height: calc(100dvh - 16px);
   overflow: auto;
@@ -809,7 +813,7 @@ kbd {
 }
 #menu button:focus .key { color: inherit; }
 #menu .caps, #shortcuts .caps { flex-wrap: wrap; max-width: 100%; justify-content: end; }
-#menu .caps { padding-left: 14px; max-width: 60%; }
+#menu .caps { padding-left: 14px; max-width: 65%; }
 #shortcuts .keys { min-width: 0; }
 #menu .icons { display: flex; gap: 2px; padding: 0 0 2px; }
 #menu .icons button { flex: 1; min-width: 1.875rem; justify-content: center; padding: 0; }
@@ -820,6 +824,10 @@ kbd {
 #menu .tick { width: 1rem; }
 
 /* the widths are those of crates/oxnote-ui/src/layout.rs, whose tests compare them */
+#more { display: none; }
+@media (width >= 80rem) {
+  [data-dock="top"] #strip .name { display: inline; }
+}
 @media (width <= 70rem) {
   .commands label { font-size: 0; gap: 0; }
   #save span { display: none; }
@@ -833,11 +841,14 @@ kbd {
     z-index: 3;
     box-shadow: var(--lift);
   }
-  #resize, #identity { display: none; }
-  header { flex-wrap: wrap; gap: 2px; }
-  #title { flex: 1; padding-inline: 0; }
-  .commands { flex: 1 0 calc(100% - var(--target) - 2px); flex-wrap: wrap; }
-  #undo, #redo { order: -1; }
+  #resize { display: none; }
+  header { gap: 2px; }
+  #title { flex: 1; padding-inline: 4px; }
+  /* there is no room for both, and this one tells what may get lost */
+  #title:has(#access:not([hidden])) #identity { display: none; }
+  #more { display: inline-flex; }
+  .commands > :not(#undo, #redo) { display: none; }
+  header:has(#save:enabled) #more svg { color: var(--accent); }
   #settings { margin: 0; width: 100vw; height: 100dvh; }
   #settings .window {
     border-radius: 0;
@@ -860,6 +871,11 @@ kbd {
   .setting-option { grid-template-columns: 14px minmax(0, 1fr); }
   .setting-option { row-gap: 0; align-content: center; padding-block: 8px; }
   .opt-desc { grid-column: 2; }
+}
+@media (width < 22.5rem) {
+  .commands { display: none; }
+  /* with large text and a finger they are wider than the window */
+  header > button { flex: 0 1 var(--target); min-width: calc(var(--icon) + 4px); padding: 0; }
 }
 @media (pointer: coarse) {
   .add { width: 34px; }

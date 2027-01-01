@@ -257,6 +257,7 @@ impl Test {
       ("settings", s["settings_open"].clone()),
       ("menu", s["card"].clone()),
       ("more", s["more"].clone()),
+      ("strip", s["strip"].clone()),
       ("notice", s["notice"].clone()),
       ("failure", s["failure"].clone()),
       ("close_error", s["close_error"].clone()),
@@ -316,10 +317,10 @@ impl Test {
     }
     let list = matches!(control.state.as_str(), "list");
     let state = if list { "list" } else { "plain" };
-    let width = if matches!(control.state.as_str(), "narrow" | "more") {
-      900
-    } else {
-      1280
+    let width = match control.state.as_str() {
+      "narrow" | "more" => 640,
+      "strip" | "strip-end" => 390,
+      _ => 1280,
     };
     let tool = if control.effect == "tool:pen" { "hand" } else { "pen" };
     let calm = [
@@ -341,7 +342,8 @@ impl Test {
     }
     self.idle();
     match control.state.as_str() {
-      "plain" | "list" | "narrow" => {}
+      "plain" | "list" | "narrow" | "strip" => {}
+      "strip-end" => self.click("next:0", how),
       "more" => self.click("more:0", how),
       "edited" => self.stroke(),
       "undone" => {

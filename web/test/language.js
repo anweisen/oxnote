@@ -53,7 +53,7 @@ async function checkLayout(empty) {
         if (!(el instanceof HTMLElement) || !el.getClientRects().length) continue;
         const style = getComputedStyle(el);
         if (style.visibility === "hidden" || style.fontSize === "0px") continue;
-        const name = el.matches("#identity, .label, .within, .groups") && style.textOverflow === "ellipsis";
+        const name = el.matches("#identity, #access, .label, .within, .groups") && style.textOverflow === "ellipsis";
         if (name && el.textContent && !el.clientWidth) fail(el, "no room for name");
         if (name && el.textContent && !el.closest("[data-hint], [data-hint-cut]")) fail(el, "no tooltip");
         if (el.matches("input")) {

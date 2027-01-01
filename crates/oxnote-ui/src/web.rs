@@ -241,10 +241,24 @@ mod tests {
     }
   }
 
+  fn from(width: f32) -> String {
+    format!("(width >= {})", rem(width))
+  }
+
+  fn below(width: f32) -> String {
+    format!("(width < {})", rem(width))
+  }
+
   #[test]
   fn the_page_changes_at_the_widths_of_the_plan() {
     let sheet = include_str!("../../../web/shell.css");
-    let widths = [layout::LIST_BESIDE, layout::COMMANDS_NAMED].map(up_to);
+    assert_eq!(layout::LIST_BESIDE, layout::COMMANDS_SHOWN, "two queries if not");
+    let widths = [
+      up_to(layout::LIST_BESIDE),
+      up_to(layout::COMMANDS_NAMED),
+      below(layout::HISTORY_SHOWN),
+      from(layout::TOOLS_NAMED),
+    ];
     let queries = sheet
       .split("@media ")
       .skip(1)

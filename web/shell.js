@@ -305,6 +305,19 @@ function pageMenu() {
   ];
 }
 
+// What the bar has no room for: the style sheet hides it, by the widths of the shared plan
+const moreMenu = () => [...document.querySelectorAll(".commands > *")]
+  .filter((el) => !el.getClientRects().length)
+  .map((/** @type {any} */ el) => ({
+    label: el.textContent.trim() || el.dataset.hint,
+    icon: el.dataset.icon,
+    action: el.dataset.action,
+    off: el.matches(':disabled, [aria-disabled="true"]'),
+    run: () => el.click(),
+  }));
+const openMore = (keyboard) =>
+  openMenu(moreMenu(), { anchor: $("more"), label: t.more, keyboard, renew: () => openMore(keyboard) });
+
 const pasteRefused = () => notice(() => t.paste_refused(keysOf("Paste").text), { about: "clipboard" });
 
 // what is in the clipboard as text, null (and says so) if the browser does not give it
@@ -560,6 +573,7 @@ export function shell(actions) {
     if (e.relatedTarget && e.target.isConnected && !e.target.closest(".editing")) leavePane(e.relatedTarget);
   });
   $("new-page").onclick = newPage;
+  $("more").onclick = (e) => openMore(!e.detail);
   // beside the controls the browser would take the focus away from everything
   for (const bar of [document.querySelector("header"), $("dock")]) {
     bar.addEventListener("mousedown", (e) => {
@@ -637,7 +651,8 @@ export function shell(actions) {
     // another side for the tools leaves the panel another width
     if (!$("sync").hidden) arrange();
   });
-  for (const id of ["dock", "pen-row", "touch"]) resize.observe($(id));
+  // the names of the tools are as long as the language makes them
+  for (const el of [$("dock"), ...strip.children]) resize.observe(el);
   for (const [id, sign] of [["previous", -1], ["next", 1]]) {
     /** @ts-expect-error The second column is always a number. */
     $(id).onclick = () => strip.scrollBy(horizontal() ? strip.clientWidth * sign : 0,

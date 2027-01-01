@@ -3642,8 +3642,7 @@ fn centre(r: &Value) -> (f32, f32) {
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn fit_width_keeps_the_finger_stroke_before_it() {
-  // toolbar: Open file, Open folder, Fit width, ...
-  let (added, before, after) = finger_stroke_then_click("palm-fit", |s| centre(&s["toolbar"][2]));
+  let (added, before, after) = finger_stroke_then_click("palm-fit", |s| centre(&s["controls"]["fit:0"]));
   assert_ne!(before, after, "the click hit Fit width");
   assert_eq!(added, 2, "the finger stroke and the pen stroke");
 }
@@ -4215,7 +4214,7 @@ fn settings_close_restores_viewer_focus_and_shortcuts() {
   c.ok(json!({"cmd": "wait_idle"}));
   click_settings_button(&mut c);
   assert_eq!(state(&mut c)["settings_open"], true);
-  let (fx, fy) = centre(&state(&mut c)["toolbar"][2]);
+  let (fx, fy) = centre(&state(&mut c)["controls"]["fit:0"]);
   c.ok(json!({"cmd": "click", "x": fx, "y": fy}));
   c.ok(json!({"cmd": "wait_idle"}));
   let after_chrome = state(&mut c);
@@ -4980,7 +4979,7 @@ fn a_hovering_mouse_shows_its_tip() {
 
   // over the zoom badge, the toolbar and the page list
   let badge = (canvas[0] + canvas[2] - 25.0, canvas[1] + canvas[3] - 25.0);
-  let toolbar = centre(&s["toolbar"][0]);
+  let toolbar = centre(&s["controls"]["open-folder:0"]);
   for (what, at) in [
     ("badge", badge),
     ("toolbar", toolbar),
@@ -5314,8 +5313,8 @@ fn shell_hidden_navigation_feedback() {
   let (_dir, _, _, app, mut c) = open_fixture("feedback");
   let nav = state(&mut c)["nav_button"].clone();
   shell_click(&mut c, &nav);
-  let toolbar = state(&mut c)["toolbar"].as_array().unwrap().clone();
-  shell_click(&mut c, &toolbar[toolbar.len() - 3]);
+  let replace = state(&mut c)["controls"]["replace-pdf:0"].clone();
+  shell_click(&mut c, &replace);
   assert!(state(&mut c)["notice"].as_str().is_some_and(|s| s.contains("PDF page")));
   stop(app, c);
 }
@@ -5353,7 +5352,7 @@ fn shell_notice_during_stroke_keeps_the_canvas_origin() {
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn shell_missing_settings_opener_returns_to_gear() {
   let (_dir, _, _, app, mut c) = open_fixture("removed-opener");
-  c.ok(json!({"cmd":"resize","width":800.,"height":700.}));
+  c.ok(json!({"cmd":"resize","width":640.,"height":700.}));
   c.ok(json!({"cmd":"wait_idle"}));
   for key in ["tab", "tab", "tab", "ctrl-,"] {
     shell_key(&mut c, key);
@@ -5641,14 +5640,15 @@ fn check_lost_focus(name: &str, selected: bool, lose: impl Fn(&mut Client)) {
 }
 
 fn close_more_with_focus_in_it(c: &mut Client) {
+  c.ok(json!({"cmd": "resize", "width": 640.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
   for key in ["tab", "tab", "tab"] {
     shell_key(c, key);
   }
   press_button(c, "enter");
   assert_eq!(state(c)["more"], true);
-  for key in ["tab", "tab", "escape"] {
-    shell_key(c, key);
-  }
+  tab_until(c, "open-file:0");
+  shell_key(c, "escape");
   assert_eq!(state(c)["more"], false);
 }
 
@@ -6493,6 +6493,10 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
     ("sync", sync, escape),
     ("more", more, escape),
   ] {
+    if name == "more" {
+      c.ok(json!({"cmd": "resize", "width": 640.0, "height": 700.0}));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
     let before = state(&mut c);
     c.ok(pen("down", &[(180.0, 200.0)]));
     c.ok(pen("move", &[(190.0, 220.0)]));
@@ -6518,6 +6522,8 @@ fn commands_that_move_the_canvas_wait_for_the_end_of_a_stroke() {
     undo(&mut c, &before);
     assert_eq!(around(&state(&mut c)), around(&before), "{name} and back");
   }
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
   // twice is there and back, Escape twice is one
   let before = state(&mut c);
   c.ok(pen("down", &[(180.0, 200.0)]));
@@ -8619,12 +8625,13 @@ fn tooltips_name_the_controls_and_their_keys() {
       ("t-lasso:0", "Lasso", json!(["L"])),
       ("t-text:0", "Text", json!(["T"])),
       ("color:1", "Dark grey", Value::Null),
-      ("width:0", "0.25 mm", Value::Null),
+      ("redo:0", "Redo", json!(["Ctrl", "Shift", "Z"])),
       ("settings:0", "Settings", json!(["Ctrl", ","])),
       ("navigation:0", "Notebook navigation", Value::Null),
     ];
-    if width > 1140.0 {
-      controls.push(("redo:0", "Redo", json!(["Ctrl", "Shift", "Z"])));
+    // there it is under More, and the widths are scrolled away
+    if width > 600.0 {
+      controls.push(("width:0", "0.25 mm", Value::Null));
       controls.push(("insert:0", "Insert…", Value::Null));
     }
     for (control, name, keys) in controls {
@@ -8642,13 +8649,61 @@ fn tooltips_name_the_controls_and_their_keys() {
     assert_eq!(canvas_frames(&mut c), frames, "the canvas is not drawn again for them");
   }
   // a low window has no room for key caps in the row of commands
-  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 400.0}));
+  c.ok(json!({"cmd": "resize", "width": 640.0, "height": 400.0}));
   c.ok(json!({"cmd": "wait_idle"}));
   click_control(&mut c, "more:0");
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["more"], true);
-  hover_control(&mut c, "undo:0");
-  assert_eq!(tooltip(&mut c, "Undo")["keys"], json!(["Ctrl", "Z"]));
+  hover_control(&mut c, "fit:0");
+  assert_eq!(tooltip(&mut c, "Fit width")["keys"], json!(["Ctrl", "0"]));
+  stop(app, c);
+}
+
+/// Presses Tab until the focus is on this control.
+fn tab_until(c: &mut Client, key: &str) {
+  c.ok(json!({"cmd": "layout_again"}));
+  for _ in 0..60 {
+    shell_key(c, "tab");
+    if state(c)["focus_key"] == key {
+      return;
+    }
+  }
+  panic!("Tab does not come to {key}");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_tool_out_of_sight_comes_into_view_with_the_focus() {
+  let (_dir, _, _, app, mut c) = open_fixture("strip-focus");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "resize", "width": 440.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let seen = |c: &mut Client, control: &str| {
+    let controls = state(c)["controls"].clone();
+    let [x, _, w, _] = rect_of(&controls[control]);
+    let end = rect_of(&controls["previous:0"])[0];
+    (x >= 0.0 && x + w <= end, side(&controls["width:4"], 0))
+  };
+  assert!(!seen(&mut c, "width:4").0, "the row does not fit");
+  tab_until(&mut c, "width:4");
+  c.ok(json!({"cmd": "wait_idle"}));
+  let (shown, at) = seen(&mut c, "width:4");
+  assert!(shown);
+  // a wheel over the row scrolls it, and the focus does not hold it
+  let (x, y) = center_of(&mut c, "width:4");
+  c.ok(json!({"cmd": "scroll_window", "x": x - 60.0, "y": y, "dy": 90.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(seen(&mut c, "width:4").1 > at, "held by the focus");
+  tab_until(&mut c, "t-hand:0");
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(seen(&mut c, "t-hand:0").0);
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let dock = state(&mut c)["dock"].clone();
+  assert!(
+    dock.as_str().unwrap().contains("scrolls: false"),
+    "all of it fits: {dock}"
+  );
   stop(app, c);
 }
 

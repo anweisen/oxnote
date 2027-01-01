@@ -378,6 +378,46 @@ const cases = {
     assert.equal(/--rail: (.*);/.exec(values)[1], content, "before a script has run: the dark one");
   },
 
+  async "the commands go from names to icons to More, and keep their names"(page) {
+    const bar = () => page.evaluate(() => [...document.querySelectorAll(".commands > *, #more")]
+      .filter((el) => el.getClientRects().length)
+      .map((el) => (getComputedStyle(el).fontSize !== "0px" && el.innerText.trim() ? "" : "icon ") + (el.id || "label")));
+    const at = async (width) => {
+      await page.setViewportSize({ width, height: 800 });
+      return bar();
+    };
+    const icons = ["icon undo", "icon redo", "icon fit"];
+    assert.deepEqual(await at(1121), ["label", "label", "insert", "save", ...icons]);
+    assert.deepEqual(await at(1120), ["icon label", "icon label", "icon insert", "icon save", ...icons]);
+    assert.deepEqual(await at(672), ["icon more", "icon undo", "icon redo"]);
+    assert.deepEqual(await at(359), ["icon more"]);
+    const names = (role, all) => Promise.all(all.map((name) => page.getByRole(role, { name, exact: true }).count()));
+    const tools = { en: ["Hand", "Pen", "Pencil", "Highlighter", "Eraser", "Lasso", "Text"], de: ["Hand", "Stift", "Textmarker"] };
+    for (const width of [1280, 1279]) {
+      await at(width);
+      const shown = await page.evaluate(() => document.querySelector("#t-pen").innerText.trim());
+      assert.equal(shown, width === 1280 ? "Pen" : "");
+      assert.deepEqual(await names("button", tools.en), tools.en.map(() => 1), `${width}`);
+    }
+    await at(340);
+    await page.focus("#more");
+    await page.keyboard.press("Enter");
+    const entries = ["Open folder", "Open files", "Insert", "Save", "Undo", "Redo", "Fit width"];
+    assert.deepEqual(await page.locator("#menu .text").allTextContents(), entries);
+    assert.deepEqual(await names("menuitem", entries.map((name) => new RegExp("^" + name))), entries.map(() => 1));
+    await page.keyboard.press("Escape");
+    assert.equal((await focused(page)).id, "more", "Escape");
+    await page.evaluate(() => window.oxLang.change("de"));
+    await page.click("#more");
+    assert.equal(await page.getAttribute("#more", "aria-label"), "Mehr");
+    assert.equal(await page.getAttribute("#menu", "aria-label"), "Mehr");
+    assert.equal(await page.locator("#menu .text").nth(2).textContent(), "Einfügen");
+    await at(1280);
+    await painted(page);
+    assert.ok(await page.isHidden("#menu"), "the menu goes with its button");
+    assert.deepEqual(await names("button", tools.de), [1, 1, 1]);
+  },
+
   async "Tab leaves an empty drawer"(page) {
     await page.setViewportSize({ width: 360, height: 800 });
     await page.click("#navigation");

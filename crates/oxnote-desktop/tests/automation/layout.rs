@@ -141,6 +141,17 @@ fn controls(frame: &Value) -> &Vec<Value> {
   frame["controls"].as_array().unwrap()
 }
 
+fn has(frame: &Value, key: &str) -> bool {
+  controls(frame).iter().any(|v| v["key"] == key)
+}
+
+/// The first control in the row of tools.
+const STRIP: &str = "t-hand:";
+/// All that are in it.
+const TOOLS: [&str; 10] = [
+  "hand", "pen", "pencil", "marker", "eraser", "lasso", "text", "touch", "color", "width",
+];
+
 const MESSAGES: [&str; 3] = ["give-up", "dismiss-failure", "dismiss-notice"];
 
 /// Shows all messages that there are below the page. That the app cannot close is held: it takes that back once it sees
@@ -195,6 +206,8 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
     "settings" => "language:",
     "sync" => "sync-panel",
     "notice" => "give-up",
+    // without the arrows nobody sees that the row of tools scrolls
+    "plain" if has(&frame, "next:0") => STRIP,
     _ => "",
   };
   let scrolls = controls(&frame)
@@ -209,7 +222,12 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
       return frames;
     };
     let (x, y) = (x + w / 2.0, y + h / 2.0);
-    c.ok(json!({"cmd": "trackpad", "pad": "scroll", "phase": "move", "x": x, "y": y, "d": -(h - 160.0).max(h / 2.0)}));
+    let d = if inside == STRIP {
+      w / 2.0
+    } else {
+      (h - 160.0).max(h / 2.0)
+    };
+    c.ok(json!({"cmd": "trackpad", "pad": "scroll", "phase": "move", "x": x, "y": y, "d": -d}));
     c.ok(json!({"cmd": "layout_again"}));
     frame = drawn(c, size);
     let places = |f: &Value| {
@@ -330,10 +348,11 @@ impl Results<'_> {
     self
   }
 
-  /// Whether the control is to be there: `at` names the widths in which it is not always.
-  fn expected(control: &Value, width: f64) -> bool {
+  /// Whether the control is to be there: `at` names the widths in which it is not always, and what is there only while
+  /// the tools do not fit.
+  fn expected(control: &Value, width: f64, scrolls: bool) -> bool {
     let at = &control["at"]["desktop"];
-    at["below"].as_f64().is_none_or(|w| width < w)
+    at["below"].as_f64().is_none_or(|w| width < w) && (at["scrolls"] != true || scrolls)
   }
 
   fn named(&self, what: &str, state: &str, id: &str, width: f64) -> bool {
@@ -415,6 +434,7 @@ impl Results<'_> {
         }
         // wider than what it scrolls in, up and down
         if a.clip[2] < window[2] - 0.5
+          && !TOOLS.contains(&a.id.as_str())
           && (a.rect[0] < a.clip[0] - 0.5 || a.rect[0] + a.rect[2] > a.clip[0] + a.clip[2] + 0.5)
         {
           issues.add("sideways", &a.id, &a.part);
@@ -428,12 +448,16 @@ impl Results<'_> {
         }
       }
     }
+    let scrolls = frames[0].0["scrolls"] == true;
     for control in known
       .iter()
-      .filter(|c| !c["desktop"].is_null() && Self::expected(c, window[2]))
+      .filter(|c| !c["desktop"].is_null() && Self::expected(c, window[2], scrolls))
     {
       let id = text(&control["id"]);
-      let under = control["via"].as_str().filter(|_| id_below(self.contract, window[2]));
+      let under = control["via"].as_str().filter(|_| match control["via_below"].as_f64() {
+        Some(w) => window[2] < w,
+        None => id_below(self.contract, window[2]),
+      });
       let own = under.or(control["state"].as_str()).unwrap();
       let stays = own == "plain" && !self.named("hidden", state, id, window[2]);
       let sync = control["sync"]
@@ -457,7 +481,9 @@ impl Results<'_> {
       }
     }
     for (whole, a) in best.values() {
-      if !whole {
+      // scrolled away, and read in the state that scrolls it
+      let away = state != "plain" && TOOLS.contains(&a.id.as_str()) && has(&frames[0].0, "next:0");
+      if !whole && !away {
         issues.add("outside", &a.id, &a.part);
       }
       if a.region {
@@ -501,7 +527,7 @@ impl Results<'_> {
 /// Whether the commands are under "More" in this width.
 fn id_below(contract: &Value, width: f64) -> bool {
   let more = list(&contract["controls"]).iter().find(|c| c["id"] == "more").unwrap();
-  Results::expected(more, width)
+  Results::expected(more, width, false)
 }
 
 /// The mistakes that are known, each case by its name; `sets` has names for lists of them.
@@ -624,6 +650,13 @@ fn layout_at_every_size() {
     let lanes = lanes.map(|lane| lane.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
     lanes.into_iter().reduce(Results::and).unwrap()
   });
+  if let Some(path) = std::env::var_os("OXNOTE_LAYOUT_ISSUES") {
+    std::fs::write(
+      path,
+      results.issues.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+  }
   let skipped = &results.skipped;
   // xvfb gives every size
   assert!(
@@ -646,13 +679,6 @@ fn layout_at_every_size() {
     }
   }
   let known = known(&contract, &results.cases, skipped);
-  if let Some(path) = std::env::var_os("OXNOTE_LAYOUT_ISSUES") {
-    std::fs::write(
-      path,
-      results.issues.iter().map(|v| format!("{v}\n")).collect::<String>(),
-    )
-    .unwrap();
-  }
   let list = |v: Vec<&String>| v.iter().map(|v| format!("\n  {v}")).collect::<String>();
   let (new, gone) = (results.issues.difference(&known), known.difference(&results.issues));
   let (new, gone) = (list(new.collect()), list(gone.collect()));

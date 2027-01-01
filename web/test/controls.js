@@ -51,7 +51,7 @@ async function install(controls) {
 
   function menuName() {
     if (!$("#menu")) return null;
-    const by = { "sync-button": "sync", touch: "touch" }[$("[aria-controls=menu]")?.id];
+    const by = { "sync-button": "sync", touch: "touch", more: "more" }[$("[aria-controls=menu]")?.id];
     if (by) return by;
     if ($(".entry.target")) return $(".entry.target").item.kind;
     if ($("#notebook.target")) return "notebook";
@@ -156,10 +156,10 @@ async function install(controls) {
   // the names in the list of what can be pressed: of a menu only its own count, or those of the one it is a variant of
   me.names = (el, state) => {
     const whole = { undone: "canvas", selection: "canvas", first: "row", subpage: "row", "window-list": "window",
-      retry: "sync", seen: "sync" };
+      retry: "sync", seen: "sync", "edited-more": "more" };
     const at = (el.matches("input") && el.closest("label")) || el;
     const menu = !!at.closest("#menu");
-    const of = (some) => [...new Set(some.filter((c) => c.web.startsWith("#menu") === menu)
+    const of = (some) => [...new Set(some.filter((c) => c.web.includes("#menu") === menu)
       .filter((c) => (c.label ? me.elements(c).includes(at) : at.matches(c.web))).map((c) => c.id))];
     const own = of(controls.filter((c) => c.in === state));
     const all = whole[state.replace(/-menu$/, "")] + "-menu";
@@ -427,6 +427,11 @@ async function enter(page, state, control) {
     await page.click("#settings-button");
     if (category) await page.click(`#categories [data-category=${category}]`);
   };
+  // a new size closes a menu, and the page hears of it a frame later
+  const narrow = async (width) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  };
   switch (state) {
     case "plain":
     case "list":
@@ -442,6 +447,20 @@ async function enter(page, state, control) {
       break;
     case "moved":
       await fit(true);
+      break;
+    case "narrow":
+      await narrow(390);
+      break;
+    case "more-menu":
+      if (control.id === "more.fit") await fit(true);
+      await narrow(390);
+      await page.click("#more");
+      break;
+    case "edited-more-menu":
+      await stroke();
+      // here Undo and Redo are in it too
+      await narrow(340);
+      await page.click("#more");
       break;
     case "strip":
     case "strip-end":
@@ -704,7 +723,7 @@ async function press(page, how, control, el, { touches, value }) {
 }
 
 const groups = {
-  "the bars": /^(plain|edited|undone|moved|strip|strip-end|panel|(sync|touch)-menu|(retry|seen)-(menu|panel))$/,
+  "the bars": /^(plain|edited|undone|moved|narrow|more-menu|edited-more-menu|strip|strip-end|panel|(sync|touch)-menu|(retry|seen)-(menu|panel))$/,
   "the page list": /^(list|filtered|rename|here|hovered-page|hovered-section|row-menu|first-menu|subpage-menu)$/,
   "sections, groups and questions": /^(section-menu|group-menu|list-menu|question|delete-question|problem|offer)$/,
   "the settings": /^(settings|appearance|writing|about|searched)$/,
@@ -810,7 +829,7 @@ module.exports = async (tools) => {
             if (control.disabled) {
               const off = await els[i].evaluate((el) => el.disabled || el.getAttribute("aria-disabled") === "true");
               if (!off) fail(control, how, "enabled");
-              else if (["enter", "space"].includes(how) && control.web !== "#menu button") continue;
+              else if (["enter", "space"].includes(how) && !control.web.includes("#menu")) continue;
             }
             const value = kind ? control.values?.[i] ?? "target" : null;
             const result = await press(page, how, control, els[i], { touches, value });

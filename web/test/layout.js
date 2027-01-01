@@ -9,9 +9,9 @@ const contract = require("../../crates/oxnote-editor/contracts/layout.json");
 // what a state is opened on top of: what is wrong there already is told once
 const BEFORE = { list: "plain", settings: "plain", menu: "plain", "menu-seen": "plain", sync: "plain",
   "sync-seen": "plain", filter: "list", rename: "list", "hovered-page": "list", "hovered-section": "list", here: "list",
-  search: "settings", question: "plain", notice: "plain" };
+  search: "settings", question: "plain", notice: "plain", more: "plain" };
 const STATES = ["plain", "list", "hovered-page", "hovered-section", "here", "filter", "rename", "settings", "search",
-  "menu", "sync", "menu-seen", "sync-seen", "question", "notice"];
+  "menu", "sync", "menu-seen", "sync-seen", "more", "question", "notice"];
 // more than fit into the highest window, so that the list scrolls
 const PAGES = 60;
 
@@ -120,7 +120,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
 
   // reads what scrolls from its start to its end
   async function readings(state) {
-    const inside = { list: "#tree", settings: "#options", sync: "#sync", menu: "#menu", notice: "#notices" }[state.replace("-seen", "")];
+    const inside = { list: "#tree", settings: "#options", sync: "#sync", menu: "#menu", more: "#menu", notice: "#notices" }[state.replace("-seen", "")];
     // without the arrows nobody can scroll the row of tools
     const arrows = !$("#previous").hidden || !$("#next").hidden;
     const scroll = state === "plain" ? arrows && $("#strip") : inside && $(inside);
@@ -181,7 +181,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     for (const { id, web, state: inState, at, count, sync } of controls) {
       if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
       const when = at?.web ?? {};
-      if (width / scale <= (when.above ?? 0)) continue;
+      if (width / scale <= (when.above ?? 0) || width / scale > (when.up_to ?? Infinity)) continue;
       if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
       // the list stays in these
       const listed = ["rename", "hovered-page", "hovered-section", "here"].includes(state) && "list";
@@ -197,7 +197,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     }
     for (const a of best.values()) {
       // scrolled away, and read in the state that scrolls it
-      const here = { plain: "strip", list: "tree", settings: "options", sync: "sync", menu: "menu" };
+      const here = { plain: "strip", list: "tree", settings: "options", sync: "sync", menu: "menu", more: "menu" };
       const away = a.scroll && a.scroll.id !== here[state.replace("-seen", "")];
       if (!a.whole && !away) fail("outside", a.id, a.part);
       if (a.region) continue;
@@ -357,6 +357,16 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
         delete viewer.sync_status;
         await drawn();
         break;
+      case "more": {
+        // elsewhere the commands are in the bar
+        if (width / scale > controls.find((c) => c.id === "more").at.web.up_to) break;
+        $("#more").click();
+        await drawn();
+        await scan(state);
+        $("#menu").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await drawn();
+        break;
+      }
       case "question": {
         // the longest one
         const { t } = window.oxLang;

@@ -1,6 +1,6 @@
 use super::hints::hinted;
 use super::*;
-use gpui::WindowControlArea;
+use gpui::{ScrollHandle, Transformation, WindowControlArea, radians};
 use oxnote_ui::icons::{self, Icon};
 use oxnote_ui::values::{DARK, LIGHT, size};
 
@@ -159,7 +159,8 @@ pub(super) struct TitleState {
   pub lang: Lang,
   light: bool,
   nav: bool,
-  compact: bool,
+  /// Only what is said there of the commands.
+  plan: Plan,
   more: bool,
   name: SharedString,
   sync: Option<SyncButton>,
@@ -200,13 +201,80 @@ pub(super) struct DockState {
   pub lang: Lang,
   pub light: bool,
   pub place: Dock,
-  pub width: f32,
+  /// Of the tools.
+  pub labels: Labels,
+  /// They do not fit and have the buttons that scroll them.
+  pub scrolls: bool,
+  /// Which of them has the focus, in the order of [`Strip::focus`].
+  pub focused: Option<usize>,
   pub tool: Option<Tool>,
   pub shown: Option<Tool>,
   pub pen: Option<(InkTool, ToolSettings)>,
   /// Whether a finger draws and the active touch mode, when pen/touch input is present.
   pub touch: Option<(bool, TouchMode)>,
   pub touch_anim_tick: u64,
+}
+
+/// The row of the tools.
+pub(super) struct Strip {
+  pub scroll: ScrollHandle,
+  /// Of the tools, then of the colours and widths.
+  pub focus: Vec<FocusHandle>,
+  /// The one that was scrolled into view.
+  focused: Option<usize>,
+  /// Measured in the last frame.
+  scrolls: Rc<Cell<bool>>,
+}
+
+impl Strip {
+  pub fn new(cx: &App) -> Self {
+    let of_pen = |tool| {
+      let presets = Presets::of(tool);
+      presets.colors.len() + presets.widths_mm.len()
+    };
+    let most = [InkTool::Pen, InkTool::Pencil, InkTool::Highlighter].map(of_pen);
+    let all = TOOLS.len() + most.into_iter().max().unwrap_or(0);
+    Self {
+      scroll: ScrollHandle::new(),
+      focus: (0..all)
+        .map(|i| {
+          cx.focus_handle()
+            .tab_stop(true)
+            .tab_index(if i < TOOLS.len() { 10 } else { 12 })
+        })
+        .collect(),
+      focused: None,
+      scrolls: Rc::default(),
+    }
+  }
+
+  /// Looks whether all of it fits into the dock, in which it is the first child. Another answer changes the next frame.
+  pub fn probe(&self, side: bool, cx: &Context<Viewer>) -> impl IntoElement + use<> {
+    let (scroll, scrolls, viewer) = (self.scroll.clone(), self.scrolls.clone(), cx.weak_entity());
+    canvas(
+      move |dock, window, _| {
+        let last = (0..).map_while(|i| scroll.bounds_for_item(i)).last();
+        let (Some(first), Some(last)) = (scroll.bounds_for_item(0), last) else {
+          return;
+        };
+        let more = if side {
+          last.bottom() - first.top() > dock.size.height - px(8.)
+        } else {
+          last.right() - first.left() > dock.size.width - px(16.)
+        };
+        if scrolls.replace(more) != more {
+          window.on_next_frame(move |_, cx| {
+            let _ = viewer.update(cx, |_, cx| cx.notify());
+          });
+        }
+      },
+      |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+  }
 }
 
 pub(super) const TITLE_HEIGHT: f32 = 36.;
@@ -231,9 +299,8 @@ const CAPTION: [WindowControlArea; 4] = [
 ];
 
 /// Of the tools: their width beside the canvas, their height above it.
-pub(super) fn dock_thickness(place: Dock, window: f32) -> f32 {
+pub(super) fn dock_thickness(place: Dock) -> f32 {
   match place {
-    Dock::Top if window < 1050. => 78.,
     Dock::Top => 40.,
     _ => 96.,
   }
@@ -256,7 +323,7 @@ impl PartState for TreeState {
 
 impl DockState {
   pub fn thickness(&self) -> f32 {
-    dock_thickness(self.place, self.width)
+    dock_thickness(self.place)
   }
 }
 
@@ -278,6 +345,8 @@ fn icon_of(id: &str) -> Option<Icon> {
     "open-folder" => Icon::Folder,
     "fit" => Icon::Fit,
     "insert" => Icon::Insert,
+    "replace-pdf" => Icon::Replace,
+    "more" => Icon::More,
     "undo" => Icon::Undo,
     "redo" => Icon::Redo,
     "settings" => Icon::Gear,
@@ -451,7 +520,7 @@ impl Palette {
 }
 
 impl Viewer {
-  pub(super) fn title_state(&self, nav: bool, compact: bool, window: &Window) -> TitleState {
+  pub(super) fn title_state(&self, window: &Window) -> TitleState {
     let fullscreen = window.is_fullscreen();
     #[cfg_attr(not(gui_test), allow(unused_mut, reason = "tests ask for the buttons"))]
     let mut client = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
@@ -469,8 +538,12 @@ impl Viewer {
     TitleState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
-      nav,
-      compact,
+      nav: self.around.plan.list.shown(),
+      plan: Plan {
+        commands: self.around.plan.commands,
+        history: self.around.plan.history,
+        ..Plan::default()
+      },
       more: self.more,
       name: match &self.doc {
         Some(d) => d.title.clone(),
@@ -515,7 +588,20 @@ impl Viewer {
     }
   }
 
-  pub(super) fn dock_state(&self, width: f32) -> DockState {
+  pub(super) fn dock_state(&mut self, labels: Labels, window: &Window) -> DockState {
+    let focused = self.strip.focus.iter().position(|f| f.is_focused(window));
+    if std::mem::replace(&mut self.strip.focused, focused) != focused
+      && let Some(i) = focused
+    {
+      // behind the tools there are a line, and the touch switch with one
+      let beside = if i < TOOLS.len() {
+        0
+      } else {
+        1 + 2 * usize::from(self.host.pen_input().is_some())
+      };
+      self.strip.scroll.scroll_to_item(i + beside);
+    }
+    let place = self.settings_file.appearance.dock;
     let pen = self.tool.and_then(Tool::ink);
     let touch = self.host.pen_input().map(|p| {
       let router = p.router.borrow();
@@ -524,8 +610,11 @@ impl Viewer {
     DockState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
-      place: self.settings_file.appearance.dock,
-      width,
+      place,
+      // at a side there is always room for the names
+      labels: if place == Dock::Top { labels } else { Labels::Named },
+      scrolls: self.strip.scrolls.get(),
+      focused,
       tool: self.tool,
       shown: self.shown_tool(),
       pen: pen.map(|t| (t, *self.settings.tool(t))),
@@ -574,12 +663,15 @@ impl Viewer {
         (Side::Below, 2.),
         cx,
       ))
-      .when(s.compact, |d| {
+      .when(s.plan.commands == Labels::More, |d| {
         d.child(hinted(
-          p.toggle("more", msg::more(s.lang), s.more).on_press(
-            "more:0",
-            cx.listener(|this, _, window, cx| this.toggle_more(window, cx)),
-          ),
+          p.toggle("more", "", s.more)
+            .aria_label(msg::more(s.lang))
+            .aria_expanded(s.more)
+            .on_press(
+              "more:0",
+              cx.listener(|this, _, window, cx| this.toggle_more(window, cx)),
+            ),
           ("more", 0),
           msg::more(s.lang),
           None,
@@ -587,7 +679,7 @@ impl Viewer {
           cx,
         ))
       })
-      .when(!s.compact, |d| d.child(self.commands(false, s.history, cx)))
+      .child(self.commands(&s.plan, None, s.history, cx))
       .child(self.drag_area(&s.name))
       .when_some(s.sync.as_ref(), |d, sync| {
         let now = Instant::now();
@@ -661,7 +753,7 @@ impl Viewer {
           .toggle("settings", "", s.settings_open)
           .relative()
           .track_focus(&self.settings_button_focus)
-          .size(px(28.0))
+          .size(px(32.))
           .px_0()
           .when(s.gear_focused, |d| d.border_color(rgb(p.accent)))
           .aria_label(msg::settings(s.lang))
@@ -773,6 +865,46 @@ impl Viewer {
       Some(s) => self.pen_row(&s, cx).into_any_element(),
       None => div().into_any_element(),
     }
+  }
+
+  /// A button that scrolls the tools by what is seen of them.
+  pub(super) fn strip_arrow(&self, id: &'static str, s: &DockState, cx: &Context<Self>) -> impl IntoElement + use<> {
+    let (p, side, back) = (Palette::new(s.light), s.place != Dock::Top, id == "previous");
+    let name = if back {
+      msg::previous_tools(s.lang)
+    } else {
+      msg::more_tools(s.lang)
+    };
+    let turn = f32::from(u8::from(back)) * 180. + if side { 90. } else { 0. };
+    let arrow = svg()
+      .text_color(rgb(p.muted))
+      .data(glyph::static_icon_svg_bytes(Icon::Arrow))
+      .size(px(size::ICON))
+      .flex_none()
+      .with_transformation(Transformation::rotate(radians(turn.to_radians())));
+    let button = p
+      .button(id, "")
+      .aria_label(name)
+      .tab_index(14)
+      .size(px(32.))
+      .px_0()
+      .child(arrow)
+      .on_press(
+        format_args!("{id}:0"), // i18n-ok: control id
+        cx.listener(move |this, _, _, cx| {
+          let scroll = &this.strip.scroll;
+          let (seen, most, mut at) = (scroll.bounds().size, scroll.max_offset(), scroll.offset());
+          let by = if back { 1. } else { -1. };
+          if side {
+            at.y = (at.y + seen.height * by).clamp(-most.y, px(0.));
+          } else {
+            at.x = (at.x + seen.width * by).clamp(-most.x, px(0.));
+          }
+          scroll.set_offset(at);
+          this.dock.notify(cx);
+        }),
+      );
+    hinted(button, (id, 0), name, None, (hint_side(s.place), 2.), cx)
   }
 
   pub(super) fn palette(&self) -> Palette {
@@ -972,7 +1104,7 @@ impl Viewer {
     div()
       .id("drag")
       .flex_1()
-      .min_w(px(44.))
+      .min_w(px(40.))
       .h_full()
       .flex()
       .items_center()

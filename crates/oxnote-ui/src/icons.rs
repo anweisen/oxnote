@@ -145,6 +145,7 @@ icons! {
   Folder "folder" "M2 19V5h7l3 3h8v3M2 19l3-8h17l-3 8z";
   File "file" "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4";
   Insert "insert" "M11 4H3v16h18v-8M3 17l6-6 5 5 2-2 5 5M18 2v8m-4-4h8";
+  Replace "replace" "M5 10V3h9l5 5v2M14 3v5h5M3 14h16l-3-3M21 19H5l3 3";
   Save "save" "M3 3h14l4 4v14H3zM8 3v6h8V3M7 21v-8h10v8";
   Undo "undo" "M9 5l-6 6 6 6M3 11h11q7 0 7 8";
   Redo "redo" "M15 5l6 6-6 6m6-6H10q-7 0-7 8";
@@ -160,6 +161,7 @@ icons! {
   Text "text" "M4 8V4h16v4M12 4v16m-4 0h8";
   Touch "touch" "M7 10a6 6 0 1 1 11-2M10 14V8a2 2 0 0 1 4 0v4l5 1q2 1 1 4l-2 5h-8l-5-7q0-3 3-1l2 2";
   Arrow "arrow" "M9 6l6 6-6 6";
+  More "more" "M5.6 12a.6.6 0 1 1-1.2 0 .6.6 0 1 1 1.2 0M12.6 12a.6.6 0 1 1-1.2 0 .6.6 0 1 1 1.2 0M19.6 12a.6.6 0 1 1-1.2 0 .6.6 0 1 1 1.2 0";
   Close "close" "M5 5l14 14M19 5 5 19";
   Plus "plus" "M12 5v14M5 12h14";
   Subpage "subpage" "M5 4v11h9M18 9v12M12 15h12";

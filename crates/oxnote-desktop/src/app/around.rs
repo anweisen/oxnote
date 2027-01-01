@@ -13,9 +13,9 @@ impl Viewer {
     let size = window.viewport_size();
     let (width, height) = (f32::from(size.width), f32::from(size.height));
     let appearance = &self.settings_file.appearance;
-    let tools = chrome::dock_thickness(appearance.dock, width);
+    let tools = chrome::dock_thickness(appearance.dock);
     let top = appearance.dock == Dock::Top;
-    let more = self.more && width < COMMANDS_IN_BAR;
+    let more = self.more && layout::commands(width, 1.) == Labels::More;
     layout::Input {
       width,
       height,

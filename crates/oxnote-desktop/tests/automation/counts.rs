@@ -56,7 +56,7 @@ const LIMITS: [Limit; 9] = [
   limit("new name", [2, 2, 0, 2, 0], 2, &["title_bar", "tree_walked"]),
   limit("new page", [0, 2, 0, 2, 0], 2, &["tree_walked"]),
   limit("resize inside", [0, 1, 1, 10, 10], 0, &["canvas_draws", "refreshes"]),
-  limit("resize over", [0, 1, 1, 10, 10], 0, &["canvas_draws", "dock"]),
+  limit("resize over", [1, 1, 1, 10, 10], 0, &["canvas_draws", "dock"]),
   limit("menu", [2, 0, 0, 0, 3], 0, &["title_bar"]),
   // the last one: what tells that it came to the end is collected in each frame from then on
   limit(JUMP, [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
@@ -158,7 +158,7 @@ impl Run {
           .ok(json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": 200.0, "unit": "pixels"}));
       }
       "resize inside" => self.width(890.0),
-      "resize over" => self.width(1080.0),
+      "resize over" => self.width(1290.0),
       _ => {}
     }
   }
@@ -210,12 +210,15 @@ impl Run {
         let to = state(&mut self.c)["canvas"].clone();
         assert_eq!([&from[0], &from[1]], [&to[0], &to[1]], "the layout stays");
       }
-      // the dock has one line from 1050 on and two below
+      // below 1280 the tools lose their names, up to 1120 the commands
       "resize over" => {
-        let from = side(&state(c)["canvas"], 1);
-        (1..=10).for_each(|i| self.width(1080.0 - 6.0 * i as f32));
-        let to = side(&state(&mut self.c)["canvas"], 1);
-        assert!(to > from + 1.0, "the layout changes: {from} and {to}");
+        let bars = |c: &mut Client| {
+          let s = state(c);
+          ["title_bar", "dock"].map(|bar| s[bar].as_str().unwrap().contains(": Icons"))
+        };
+        assert_eq!(bars(c), [false; 2]);
+        (1..=10).for_each(|i| self.width(1290.0 - 18.0 * i as f32));
+        assert_eq!(bars(&mut self.c), [true; 2], "the layout changes");
       }
       "menu" => {
         let closed = state(c)["card"].clone();
