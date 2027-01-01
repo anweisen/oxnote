@@ -2495,6 +2495,36 @@ fn another_size_draws_only_what_comes_into_sight() {
   }
 }
 
+/// A light page is drawn whole when the target grows, which is faster than a copy, and kept when it shrinks.
+#[test]
+fn a_light_page_is_drawn_again_only_when_the_target_grows() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let drawn = |strokes: usize, lines: usize| {
+    let (_, pen, ..) = incremental_scene();
+    let strokes = vec![pen; strokes];
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
+    let line = || TextItem::Paragraph(para(vec![TextRun::plain("a line of text")]));
+    let text = text_block(10.0, 0.0, 150.0, (0..lines).map(|_| line()).collect());
+    let p = page(vec![text, ink]);
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    [(240, 400), (200, 400), (240, 400)].map(|size| {
+      let before = canvas.page_renders();
+      let got = render_to_rgba(d, q, &mut canvas, &view(size, 1.0, Point::ZERO));
+      let mut fresh = plain_canvas(&gpu);
+      fresh.set_page(d, q, &p, &nb, &store);
+      let want = render_to_rgba(d, q, &mut fresh, &view(size, 1.0, Point::ZERO));
+      assert_close(&got, &want, 1, &format!("{size:?}"));
+      canvas.page_renders() - before
+    })
+  };
+  assert_eq!(drawn(1, 1), [1, 0, 1]);
+  assert_eq!(drawn(100, 1), [1, 0, 0]);
+  assert_eq!(drawn(1, 40), [1, 0, 0]);
+}
+
 /// A PDF page that comes into sight at the edge, or leaves it, has nothing else drawn again.
 #[test]
 fn another_size_keeps_the_page_beside_a_pdf_page_that_comes_or_goes() {

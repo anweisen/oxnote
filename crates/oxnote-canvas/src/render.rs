@@ -509,6 +509,11 @@ const CARRIED: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
   .union(wgpu::TextureUsages::COPY_SRC)
   .union(wgpu::TextureUsages::COPY_DST);
 
+/// A page without pictures and with less than this in sight is drawn faster than copied: by up to 0.4 ms in Mesa's
+/// llvmpipe, where 50 to 100 strokes of 30 points or 15 lines of text are even (M25-3).
+const LIGHT_SHAPES: u64 = 1000;
+const LIGHT_TEXT_PX: f32 = 300.0;
+
 /// Offscreen copy of everything below the overlays (`delta`, `wet`), at the target's size and format.
 struct PageCache {
   texture: wgpu::Texture,
@@ -520,6 +525,8 @@ struct PageCache {
   drawn: PixelRect,
   /// The images and PDF tiles in it, with their places on the page.
   pictures: Vec<(Rect, u64)>,
+  /// See [`LIGHT_SHAPES`].
+  light: bool,
 }
 
 /// Everything the page picture depends on. Content still to come is not part of it: the picture stays good until
@@ -657,6 +664,14 @@ fn page_rect(view: &View, px: PixelRect) -> Rect {
   let k = view.px_per_pt();
   let at = view.to_page(Point::new(px[0] as f32, px[1] as f32));
   Rect::new(at.x, at.y, px[2] as f32 / k, px[3] as f32 / k)
+}
+
+/// Whether pixels `px` show no pictures and little text.
+fn little_else(scene: &Scene, view: &View, px: PixelRect) -> bool {
+  let area = page_rect(view, px);
+  let height = |r: Rect| r.bottom().min(area.bottom()) - r.origin.y.max(area.origin.y);
+  let texts = scene.texts.iter().map(|t| t.rect()).filter(|r| intersects(*r, area));
+  scene.images.is_empty() && scene.pdf.is_empty() && texts.map(height).sum::<f32>() * view.px_per_pt() < LIGHT_TEXT_PX
 }
 
 /// The pixels both cover; `None` if there are none.
@@ -3330,6 +3345,7 @@ impl Renderer {
         key: None,
         drawn: [0, 0, size.0, size.1],
         pictures: Vec::new(),
+        light: false,
       });
     }
     self
@@ -3347,6 +3363,7 @@ impl Renderer {
     &mut self,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
     key: PageKey,
     scene: Option<&Scene>,
     fonts: &mut Fonts,
@@ -3389,34 +3406,25 @@ impl Renderer {
     }
     let right = (part[2] > done[2]).then(|| [done[2], 0, part[2] - done[2], done[3]]);
     let below = (part[3] > done[3]).then(|| [0, done[3], done[2].max(part[2]), part[3] - done[3]]);
-    let strips: Vec<_> = [right, below].into_iter().flatten().collect();
     // a smaller one only loses pixels
-    let steps = strips
-      .iter()
-      .copied()
-      .map(Some)
-      .chain(strips.is_empty().then_some(None));
-    for strip in steps {
+    let light = cache.light;
+    if light && (right.is_some() || below.is_some()) {
+      return false;
+    }
+    let steps = match (right, below) {
+      (Some(right), Some(below)) => vec![Some(right), Some(below)],
+      (right, below) => vec![right.or(below)],
+    };
+    for (i, strip) in steps.iter().copied().enumerate() {
       let old = self.cache.take().expect("page cache");
       let old_layer = self.layer.take_if(|_| highlighter);
       let target = self.cache(device, size);
-      let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("oxnote resize"),
-      });
+      // what the next strip writes into the buffers must not reach this one
+      let mut early = (i + 1 < steps.len()).then(|| device.create_command_encoder(&Default::default()));
+      let encoder = early.as_mut().unwrap_or(&mut *encoder);
       if let Some(strip) = strip {
         self.render_page(
-          device,
-          queue,
-          &mut encoder,
-          &target,
-          &view,
-          scene,
-          fonts,
-          pdf,
-          images,
-          strip,
-          part,
-          false,
+          device, queue, encoder, &target, &view, scene, fonts, pdf, images, strip, part, false,
         );
       }
       // after the pass, which clears all of its target
@@ -3433,7 +3441,7 @@ impl Renderer {
         let layer = sized_layer(&mut self.layer, device, &self.composite_layout, size);
         copy(old.view.texture(), layer.view.texture());
       }
-      queue.submit([encoder.finish()]);
+      queue.submit(early.map(wgpu::CommandEncoder::finish));
       if let Some(strip) = strip {
         self.page_patches += 1;
         self.patched_px += u64::from(strip[2]) * u64::from(strip[3]);
@@ -3442,8 +3450,9 @@ impl Renderer {
       let cache = self.cache.as_mut().expect("page cache");
       (cache.key, cache.drawn) = (Some(key), done);
     }
-    self.cache.as_mut().expect("page cache").pictures = pictures;
-    !strips.is_empty()
+    let cache = self.cache.as_mut().expect("page cache");
+    (cache.pictures, cache.light) = (pictures, light);
+    steps[0].is_some()
   }
 
   /// Whether the page has highlighter ink, added or in progress too, and so a layer of it.
@@ -3509,7 +3518,14 @@ impl Renderer {
     let part = self
       .part
       .map_or(full, |(w, h)| [0, 0, w.clamp(1, size.0), h.clamp(1, size.1)]);
-    let grown = dirty.is_none() && self.carry_over(device, queue, key, scene, fonts, pdf, images, part);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+      label: Some("oxnote canvas"),
+    });
+    let gpu_ms = self.timer.as_mut().and_then(GpuTimer::take);
+    if let Some(timer) = &mut self.timer {
+      timer.start(&mut encoder);
+    }
+    let grown = dirty.is_none() && self.carry_over(device, queue, &mut encoder, key, scene, fonts, pdf, images, part);
     let cached = self.cache.as_ref().filter(|c| c.size == size);
     // why to draw it again
     let redraw = match cached.and_then(|c| Some((c.key?, c.drawn))) {
@@ -3539,14 +3555,8 @@ impl Renderer {
       ink_missing: self.ink_missing,
       images_pending: self.pending_images.len() + self.pending_image_uploads.len(),
       submit_ms: 0.0,
-      gpu_ms: self.timer.as_mut().and_then(GpuTimer::take),
+      gpu_ms,
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-      label: Some("oxnote canvas"),
-    });
-    if let Some(timer) = &mut self.timer {
-      timer.start(&mut encoder);
-    }
     self.staged.iter().for_each(|t| t.copy(&mut encoder));
     if let Some((clip, _)) = redraw.or(patch) {
       let cache = self.cache(device, size);
@@ -3571,8 +3581,10 @@ impl Renderer {
       } else {
         self.page_renders += 1;
         let pictures = self.placed(scene, pdf, images);
+        let light = self.shape_stats.instances < LIGHT_SHAPES && scene.is_none_or(|s| little_else(s, view, clip));
         let cache = self.cache.as_mut().expect("page cache");
-        (cache.key, cache.drawn, cache.pictures) = (Some(key), clip, pictures);
+        (cache.key, cache.drawn) = (Some(key), clip);
+        (cache.pictures, cache.light) = (pictures, light);
       }
     }
     self.fill_levels(queue, self.shape_stats.level);
