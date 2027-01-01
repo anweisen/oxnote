@@ -1160,7 +1160,8 @@ impl Viewer {
     if drawn && let Some(a) = &mut self.automation {
       a.uploaded(uploaded);
     }
-    if loading {
+    // nothing loads in frames that are not drawn
+    if loading && !self.host.covered() {
       self.redraw = true;
       window.request_animation_frame();
     }

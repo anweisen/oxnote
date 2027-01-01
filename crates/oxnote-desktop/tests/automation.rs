@@ -4379,6 +4379,38 @@ fn another_notebook_keeps_the_selected_tool() {
   assert_eq!(tools, [InkTool::Highlighter]);
 }
 
+/// Nobody sees the page behind a panel that fills the window, so it is drawn again when the panel goes. Windows cuts
+/// the panel out of a canvas that has the size of the screen.
+#[cfg(not(windows))]
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_page_behind_a_whole_panel_is_not_drawn() {
+  let (_dir, _, _, app, mut c) = open_fixture("covered");
+  let resize = |c: &mut Client, width: f64| {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  };
+  resize(&mut c, 640.0);
+  click_settings_button(&mut c);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let frames = canvas_frames(&mut c);
+  for width in [600.0, 640.0, 660.0] {
+    resize(&mut c, width);
+  }
+  assert_eq!(canvas_frames(&mut c), frames, "drawn behind the settings");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!(s["settings_open"], false);
+  assert!(canvas_frames(&mut c) > frames, "the page has its new size");
+  // beside the panel it is in sight
+  click_settings_button(&mut c);
+  let frames = canvas_frames(&mut c);
+  resize(&mut c, 700.0);
+  assert!(canvas_frames(&mut c) > frames);
+  stop(app, c);
+}
+
 /// Resizing the window only uncovers what is drawn already: no frame is rendered for it and the canvas window, which
 /// the surface is bound to, stays as it is.
 #[cfg(windows)]

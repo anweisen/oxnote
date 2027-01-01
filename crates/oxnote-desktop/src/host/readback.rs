@@ -18,6 +18,9 @@ pub struct ReadbackHost {
   gpu: Option<(Gpu, Canvas)>,
   image: Option<Arc<RenderImage>>,
   size: (u32, u32),
+  covered: bool,
+  /// A paint asked for a new image while the canvas was covered.
+  outdated: bool,
   /// `OXNOTE_PEN_INPUT=1`: automation pens and fingers come in like those of the Windows child window, for tests.
   pen: Option<Rc<PenInput>>,
   hover: Rc<Hover>,
@@ -32,6 +35,8 @@ impl Default for ReadbackHost {
       gpu: None,
       image: None,
       size: (0, 0),
+      covered: false,
+      outdated: false,
       pen: pen.then(Rc::default),
       hover: Rc::default(),
       #[cfg(gui_test)]
@@ -48,6 +53,11 @@ impl ReadbackHost {
       (gpu, canvas)
     })
   }
+}
+
+/// Whether `over` hides all of `under`, both x, y, width, height.
+fn covers(over: [i32; 4], under: [i32; 4]) -> bool {
+  (0..2).all(|i| over[i] <= under[i] && over[i] + over[i + 2] >= under[i] + under[i + 2])
 }
 
 impl Host for ReadbackHost {
@@ -80,17 +90,24 @@ impl Host for ReadbackHost {
     window: &mut Window,
     bounds: Bounds<Pixels>,
     view: &View,
-    _: &[Bounds<Pixels>],
+    overlays: &[Bounds<Pixels>],
     redraw: bool,
   ) -> Option<Duration> {
     let phys = physical(bounds, window.scale_factor());
+    self.outdated |= redraw;
+    self.covered = overlays
+      .iter()
+      .any(|o| covers(physical(*o, window.scale_factor()), phys));
+    if self.covered {
+      return None;
+    }
     let size = (phys[2].max(1) as u32, phys[3].max(1) as u32);
     let mut took = None;
     let preview = self.hover.preview();
     let canvas = &mut self.ensure().1;
     let hovered = canvas.preview() != preview;
     canvas.set_preview(preview);
-    if redraw || hovered || size != self.size || self.image.is_none() {
+    if std::mem::take(&mut self.outdated) || hovered || size != self.size || self.image.is_none() {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
       canvas.time_gpu(&gpu.device, &gpu.queue, trace::on());
@@ -144,6 +161,10 @@ impl Host for ReadbackHost {
 
   fn hover(&self) -> &Rc<Hover> {
     &self.hover
+  }
+
+  fn covered(&self) -> bool {
+    self.covered
   }
 
   fn wait_gpu(&self) {

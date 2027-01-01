@@ -1042,7 +1042,7 @@ impl Viewer {
     self
       .host
       .with_canvas(&mut |_, _, canvas| uploading = canvas.is_loading());
-    if uploading {
+    if uploading && !self.host.covered() {
       return Some("uploading images");
     }
     (self.for_pause != ForPause::No || page_open && self.places_waiting()).then_some(FOR_PAUSE)
