@@ -7761,7 +7761,9 @@ fn giving_up_loses_only_what_was_asked_about() {
       c.ok(json!({"cmd": "tool", "name": "pen"}));
     }
     assert_eq!(c.send(&json!({"cmd": "quit"})).unwrap()["ok"], false);
-    let at = give_up_button(&mut c);
+    give_up_button(&mut c);
+    let first = state(&mut c)["at_stake"].clone();
+    assert!(!first.is_null());
     let mut more = "";
     let file = (newer == "file").then(|| {
       let file = SlowFile::new(dir.join("late.png"));
@@ -7787,9 +7789,18 @@ fn giving_up_loses_only_what_was_asked_about() {
       }
       _ => {}
     }
+    // Delete can move the button when the failure message changes. Pending text prevents wait_idle.
+    c.ok(json!({"cmd": "layout_again"}));
+    let start = Instant::now();
+    while c.ok(json!({"cmd": "read_layout"}))["size"].is_null() {
+      assert!(start.elapsed() < QUICK, "{newer}: no layout");
+    }
+    let at = give_up_button(&mut c);
     c.ok(mouse("down", at));
     c.ok(mouse("up", at));
     let s = state(&mut c);
+    assert_ne!(s["at_stake"], first, "{newer}: still the first question");
+    assert!(!s["at_stake"].is_null());
     assert!(
       s["close_error"]
         .as_str()

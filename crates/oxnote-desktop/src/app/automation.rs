@@ -1443,6 +1443,7 @@ impl Viewer {
           .map(rect)
       );
       state["give_up_open"] = json!(self.closing.is_some() && self.around.close_error.is_some());
+      state["at_stake"] = json!(self.at_stake);
       state["banners"] = banners.map(|(b, on)| b.borrow().filter(|_| on).map(rect)).collect();
       let marked = self.doc.as_ref().and_then(|d| {
         let rows = d.tree.visible.iter().map(|i| &d.tree.rows[*i]);

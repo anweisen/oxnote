@@ -257,3 +257,13 @@ To do, apart from M25: run the same tests many times with this version of Mesa, 
 `--test-threads=1`, and keep a core file with its backtrace, to learn which test it is and whether the fault is in the
 driver, in wgpu or in our code. Until then a new case is added here with its run, and a green second attempt does not
 close this.
+
+### M11-11 Click the close button where it is after the next edit
+
+Status: done (2027-01-01). In the desktop test `giving_up_loses_only_what_was_asked_about`, Delete changed the
+message and moved the button down 21 px on Linux. A click at its old position drew a dot. The first question still
+said the notebook was kept open, so the test took that for a second question.
+
+The test waits for the new layout, clicks the button there and checks that the question covers a different set of
+edits. The old click failed that check. Only desktop test automation changed, on all desktop systems. The web
+does not use this test.
