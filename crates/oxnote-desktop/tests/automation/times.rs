@@ -38,6 +38,7 @@ const TOUCH: (f32, f32) = (598.0, 56.0);
 const PEN_ROW: Area = (640, 44, 400, 24);
 const ENTER: u32 = 0xff0d;
 const ESCAPE: u32 = 0xff1b;
+const CONTROL: u32 = 0xffe3;
 const HOME: u32 = 0xff50;
 const END: u32 = 0xff57;
 
@@ -200,6 +201,14 @@ impl User {
     let code = self.keys[&sym];
     self.send(KEY_PRESS_EVENT, code, (0.0, 0.0));
     self.send(KEY_RELEASE_EVENT, code, (0.0, 0.0));
+  }
+
+  /// Ctrl+Z.
+  fn undo(&self) {
+    let control = self.keys[&CONTROL];
+    self.send(KEY_PRESS_EVENT, control, (0.0, 0.0));
+    self.key(u32::from(b'z'));
+    self.send(KEY_RELEASE_EVENT, control, (0.0, 0.0));
   }
 
   /// Until there are no new pixels for a while; then up to one frame on.
@@ -860,9 +869,10 @@ fn pen_samples(v: &mut Visit) {
       });
     }
   }
-  for _ in 0..6 {
-    while v.state()["undone"][0] == true {
-      v.c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  // the pen rests before the lift, so a stroke is a held shape: one undo gives the ink back, one more removes it
+  for strokes in [4, 1, 1, 1, 1, 1] {
+    for _ in 0..2 * strokes {
+      v.user.undo();
       v.idle();
     }
     let (x, y) = (f32::from(cx) + 200.0, f32::from(cy) + 400.0);
@@ -872,7 +882,6 @@ fn pen_samples(v: &mut Visit) {
       v.user.point((x + 10.0 * i as f32, y + 2.0 * i as f32));
     }
     let lifted = v.user.lift();
-    assert_eq!(v.state()["undone"][0], true, "the stroke is there");
     v.add("the pen is lifted, the first stroke to undo", lifted);
   }
 }
@@ -918,6 +927,7 @@ fn interface_times() {
     // the app writes to it
     let notebook = dir.join(source.file_name().unwrap());
     copy(source, &notebook);
+    let had = strokes(&notebook);
     let (name, run): (_, fn(&mut Visit)) = match group {
       "page" => ("page", page),
       "list" => ("list", list),
@@ -943,6 +953,9 @@ fn interface_times() {
     run(&mut v);
     rows.append(&mut v.rows);
     stop(v.app, v.c);
+    if group == "pen" {
+      assert_eq!(strokes(&notebook), had + 1, "each stroke but the last was undone");
+    }
   }
   let rows = rows.iter().map(|r| {
     let mut row = json!({"group": r.group, "scenario": r.scenario, "unit": r.unit, "values": r.values});
