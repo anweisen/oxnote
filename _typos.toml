@@ -48,3 +48,5 @@ tme = "tme"
 dne = "dne"
 # German in the language part of the web browser test
 titel = "titel"
+# identifier of an iPhone simulator (simctl)
+udid = "udid"
