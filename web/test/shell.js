@@ -80,20 +80,24 @@ const cases = {
 
   async "under the floating bar of Safari the page and the list go on, and what they hold scrolls clear of it"(page) {
     await page.emulateMedia({ reducedMotion: "reduce" });
-    // an iPhone 12 mini with the bar open: 812 high, of which Safari gives 714, and 754 as its large size
-    const [width, height, beyond, under] = [375, 714, 98, 40];
+    // an iPhone 12 mini with the bar open: 812 high, of which the window has 714 and would have 754
+    const [width, height, beyond, beside, below] = [375, 714, 98, 40, 80];
     await page.setViewportSize({ width, height });
-    await page.evaluate(([b, u]) => {
+    await page.evaluate(([b, beside, below]) => {
       const { style } = document.documentElement;
       style.setProperty("--safe-top", "50px");
       style.setProperty("--beyond", b + "px");
-      style.setProperty("--under", u + "px");
-    }, [beyond, under]);
+      style.setProperty("--beside-bar", beside + "px");
+      style.setProperty("--below-bar", below + "px");
+      style.setProperty("--corner", "18px");
+    }, [beyond, beside, below]);
     await show(page, [section("a"), ...pagesOf("a", 60)]);
     const end = (selector) => page.$eval(selector, (el) => Math.round(el.getBoundingClientRect().bottom));
     assert.equal(await end("#canvas"), height + beyond);
-    assert.equal(await end(".bar.down"), height + under - 12);
-    assert.equal(await end(".bar.across"), height + 9, "above the bar, which begins 16 px below the window");
+    assert.equal(await end(".bar.down"), height + beside - 12);
+    // between the address bar, which ends at 778, and the line for going home, which begins at 799
+    const across = await page.$eval(".bar.across", (el) => el.getBoundingClientRect().toJSON());
+    assert.ok(across.top > 778 && across.bottom < 799 && across.left === 18 && across.right === width - 18, JSON.stringify(across));
     assert.equal(await end("#notices"), height - 14);
     if (!await page.locator("#pane").isVisible()) await page.click("#navigation");
     assert.equal(await end("#pane"), height + beyond);
@@ -110,6 +114,63 @@ const cases = {
     await page.keyboard.press("Escape");
     await page.click("#settings-button");
     assert.equal(await page.$eval("#canvas", (el) => getComputedStyle(el).visibility), "hidden", "no page below Settings");
+  },
+
+  async "only what is worth copying can be selected, and every field takes text"(page) {
+    // Chromium takes either name for the other, Safari does not
+    const rules = await page.evaluate(async () => (await (await fetch("shell.css")).text()).match(/[^;{}]*user-select:[^;}]*/g));
+    const named = rules.map((rule) => rule.trim().replace(/\s+/g, " "));
+    const [safari, others] = [true, false].map((mine) => named.filter((rule) => rule.startsWith("-webkit-") === mine));
+    assert.deepEqual(safari, others.map((rule) => "-webkit-" + rule));
+    const wrong = await page.evaluate(() => {
+      // what Safari goes by where the two differ
+      const select = (el) => getComputedStyle(el).webkitUserSelect;
+      const wrong = [];
+      const expect = (value, ...selectors) => {
+        for (const name of selectors) for (const el of document.querySelectorAll(name)) {
+          if (select(el) !== value) wrong.push(`${name}: ${select(el)}`);
+        }
+      };
+      const notice = Object.assign(document.createElement("div"), { className: "notice" });
+      document.getElementById("notices").append(notice);
+      expect("text", "input[type=text]", "textarea", ".notice", "#failed span", "#sync-summary", "#sync-lines", "#ask-title",
+        "#ask-text", "#build", "#facts", "#renderer");
+      // inherited: the value there is "auto"
+      const none = (el) => select(el) === "none" || (select(el) === "auto" && el.parentElement && none(el.parentElement));
+      for (const name of ["body", "header", "#dock", "#notebook", "#tree", "#here > div", "#stage", "#canvas", "#busy", "#categories",
+        "#menu", "#tooltip", "button"]) {
+        for (const el of document.querySelectorAll(name)) if (!none(el)) wrong.push(`${name}: ${select(el)}`);
+      }
+      notice.remove();
+      return wrong;
+    });
+    assert.deepEqual(wrong, []);
+  },
+  // Safari on an iPhone stops drawing the page behind its bar then; the pictures of that are in ios.js
+  async "no menu, tooltip or dialog is fixed to the window"(page) {
+    await page.click("#touch", { button: "right" });
+    await page.waitForSelector("#menu");
+    const fixed = await page.evaluate(() => {
+      for (const dialog of document.querySelectorAll("dialog")) dialog.showModal();
+      const tip = document.getElementById("tooltip") ?? Object.assign(document.createElement("div"), { id: "tooltip", popover: "manual" });
+      if (!tip.isConnected) document.body.append(tip);
+      const found = [...document.querySelectorAll("*")].flatMap((el) => [null, "::before", "::after", "::backdrop"]
+        .filter((part) => (part !== "::backdrop" || el.matches(":modal")) && getComputedStyle(el, part).position === "fixed")
+        .map((part) => (el.id || el.tagName) + (part ?? "")));
+      for (const dialog of document.querySelectorAll("dialog")) dialog.close();
+      return found;
+    });
+    assert.deepEqual(fixed, []);
+  },
+  async "the button to add a page covers the name below it"(page) {
+    await show(page, [section("a"), ...pagesOf("a", 3)]);
+    const color = () => page.$eval("#tree .page:not(.selected)", (el) => {
+      el.append(Object.assign(document.createElement("span"), { className: "add" }));
+      const { backgroundColor } = getComputedStyle(el.lastElementChild);
+      el.lastElementChild.remove();
+      return backgroundColor;
+    });
+    assert.notEqual(await color(), "rgba(0, 0, 0, 0)");
   },
 
   async "settings on a phone keep each heading in its row and the categories in even rows"(page) {
@@ -165,11 +226,22 @@ const cases = {
     await page.waitForFunction(() => window.oxnote);
     const end = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--screen"));
     assert.equal(await end(), "792px", "Safari, whose window begins below the clock");
+    const below = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--below-bar"));
+    assert.match(await below(), /100lvh/);
+    const moved = await page.evaluate(() => {
+      const long = document.body.appendChild(document.createElement("i"));
+      long.style.cssText = "position: absolute; top: 0; width: 1px; height: 2000px";
+      scrollTo(0, 50);
+      return scrollY;
+    });
+    assert.equal(moved, 50);
+    await page.waitForFunction(() => scrollY === 0, null, { timeout: 2000 });
     await page.evaluate(() => {
       document.documentElement.style.setProperty("--safe-top", "50px");
       window.dispatchEvent(new Event("resize"));
     });
     assert.equal(await end(), "812px", "from the Home Screen");
+    assert.equal(await below(), "", "where no address bar is");
     await page.setViewportSize({ width: 812, height: 375 });
     await page.waitForFunction(() => !document.documentElement.style.getPropertyValue("--screen"));
     const after = (seen) => page.evaluate((to) => {
@@ -181,6 +253,22 @@ const cases = {
     assert.equal(await after({}), "");
     assert.equal(await after({ keyboard: 300 }), "300px");
     assert.equal(await after({ keyboard: 300, view: { offsetTop: 100 } }), "200px", "Safari moved the page up itself");
+    const seen = await page.evaluate(() => {
+      const settings = document.getElementById("settings");
+      settings.showModal();
+      const { top, bottom } = settings.getBoundingClientRect();
+      const shown = [...document.querySelectorAll("header, main")].map((el) => getComputedStyle(el).visibility);
+      settings.close();
+      return { top, bottom, shown, end: innerHeight - 200 };
+    });
+    await page.click("#touch", { button: "right" });
+    const menu = await page.waitForSelector("#menu");
+    const at = await menu.evaluate((el) => ({ top: el.offsetTop, bottom: el.offsetTop + el.offsetHeight }));
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.ok(seen.top >= 100 && seen.bottom <= seen.end + 1, `Settings in what is seen ${JSON.stringify(seen)}`);
+    assert.ok(at.top >= 100 && at.bottom <= seen.end + 1, `a menu in what is seen ${JSON.stringify(at)}`);
+    assert.deepEqual(seen.shown, ["hidden", "hidden"], "nothing shows beside or below Settings that fill the window");
+    assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue("--bar")), "0");
     assert.equal(await after({ view: { scale: 2, height: (all - 300) / 2, offsetTop: 40 } }), "300px", "zoomed in");
     assert.equal(await after({ view: { scale: 2, height: all / 2 - 1, offsetTop: 40 } }), "", "closed while zoomed in");
   },

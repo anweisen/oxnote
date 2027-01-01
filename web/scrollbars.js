@@ -31,8 +31,10 @@ export function scrollBars(app) {
   let known = null;
   let later = 0;
   new ResizeObserver(() => {
-    bars.down.track = over.clientHeight - 15;
-    bars.across.track = over.clientWidth - 15;
+    const [down, across] = [bars.down.el, bars.across.el];
+    Object.assign(bars.down, { track: down.clientHeight, before: down.offsetTop });
+    Object.assign(bars.across, { track: across.clientWidth, before: across.offsetLeft,
+      edge: across.offsetTop + across.offsetHeight + 3 });
     known = null;
     still = true;
     if (extent && (drag || all.some((bar) => bar.on))) {
@@ -139,18 +141,18 @@ export function scrollBars(app) {
   const hit = (e) => {
     const r = app.rect();
     const [right, x, y] = [r.right - e.clientX, e.clientX - r.left, e.clientY - r.top];
-    // The paper can extend below the safe area. The track ends 12 px before its lower edge and starts at 3.
-    const bottom = bars.down.track + 15 - y;
+    // the page can go on below the bar
+    const bottom = bars.across.edge - y;
     const on = (bar, side, along) =>
       side >= 0 && side < HIT && bar.on && bar.scrolls && along >= bar.from && along <= bar.from + bar.length;
     const inside = right >= 0 && bottom >= 0;
     return { down: inside && right < NEAR, across: inside && bottom < NEAR,
-      bar: on(bars.down, right, y - 3) ? bars.down : on(bars.across, bottom, x - 3) ? bars.across : null };
+      bar: on(bars.down, right, y - bars.down.before) ? bars.down : on(bars.across, bottom, x - bars.across.before) ? bars.across : null };
   };
 
   const alongOf = (bar, e) => {
     const r = app.rect();
-    return (bar.at === "y" ? e.clientY - r.top : e.clientX - r.left) - 3;
+    return (bar.at === "y" ? e.clientY - r.top : e.clientX - r.left) - bar.before;
   };
 
   return {

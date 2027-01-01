@@ -11,12 +11,16 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --clear-bottom: max(var(--safe-bottom), var(--keyboard, 0px));
-  /* how far the page goes on below the window, under Safari's floating address bar: to the end of the screen, and as far
-     as the bar leaves room beside it */
+  /* Safari can move the page up under the screen keyboard: what is above its view then is as good as covered */
+  --clear-top: max(var(--safe-top), var(--view-top, 0px));
+  /* how far the page goes on below the window, under Safari's floating address bar, and how far the scroll bars do: the
+     one at the side to the middle of it, the one across into the gap below it, clear of the round corners */
   --beyond: 0px;
-  --under: 0px;
+  --beside-bar: 0px;
+  --below-bar: 0px;
+  --corner: 0px;
   --safe-width: calc(100vw - var(--safe-left) - var(--safe-right));
-  --safe-height: calc(100dvh - var(--safe-top) - var(--clear-bottom));
+  --safe-height: calc(100dvh - var(--clear-top) - var(--clear-bottom));
 }
 :root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
@@ -32,6 +36,13 @@ body {
   font: var(--text)/1.4 Notes, system-ui, sans-serif;
   accent-color: var(--accent);
   -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* Safari knows only the prefixed name, and a field takes no text there without it */
+input, textarea, .notice, #failed span, #sync, #ask .window, #options p {
+  -webkit-user-select: text;
+  user-select: text;
 }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 h2, h3, h4, p, dialog { margin: 0; padding: 0; border: 0; font: inherit; }
@@ -55,6 +66,7 @@ button, header label {
   white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
   transition: background-color var(--click) ease, color var(--click) ease, border-color var(--click) ease;
@@ -234,7 +246,6 @@ main {
   margin: 5px 6px 0;
   padding: 0 7px;
   border-radius: 5px;
-  user-select: none;
   -webkit-touch-callout: none;
 }
 #notebook svg { width: .9375rem; height: .9375rem; color: var(--dim); }
@@ -282,7 +293,6 @@ main {
   contain: layout;
   color: var(--dim);
   cursor: pointer;
-  user-select: none;
   -webkit-touch-callout: none;
   touch-action: manipulation;
 }
@@ -404,7 +414,6 @@ main {
 }
 #here { position: sticky; top: 0; height: 0; z-index: 1; }
 #here > div {
-  user-select: none;
   -webkit-touch-callout: none;
   --under: var(--rail);
   position: relative;
@@ -441,7 +450,7 @@ main {
 @supports (-webkit-touch-callout: none) {
   :root {
     overflow: hidden;
-    --under: calc(100lvh - 100dvh);
+    --beside-bar: calc((100lvh - 100dvh) * var(--bar, 1));
     --beyond: max(0px, var(--screen, 100lvh) - 100dvh);
   }
   /* Keep focus from zooming the page when the keyboard opens. */
@@ -451,7 +460,7 @@ main {
 
 /* page */
 #stage, #over { grid-area: page; position: relative; }
-#stage { margin-bottom: calc(-1 * var(--beyond)); touch-action: none; -webkit-touch-callout: none; user-select: none; }
+#stage { margin-bottom: calc(-1 * var(--beyond)); touch-action: none; -webkit-touch-callout: none; }
 canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #text-input { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; resize: none; }
 #hint {
@@ -471,10 +480,10 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 }
 #hint strong, small { display: block; margin-block: 8px; }
 #hint strong { color: var(--fg); font-size: 1.25rem; font-weight: normal; }
-#over { margin-bottom: calc(var(--clear-bottom) - var(--under)); pointer-events: none; overflow: hidden; contain: strict; }
+#over { margin-bottom: calc(var(--clear-bottom) - var(--beyond)); pointer-events: none; overflow: hidden; contain: strict; }
 #busy {
   position: absolute;
-  inset: 0;
+  inset: 0 0 var(--beyond);
   margin: auto;
   width: fit-content;
   height: fit-content;
@@ -504,7 +513,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 @keyframes turn { to { transform: rotate(1turn); } }
 #failed {
   position: absolute;
-  inset: 0;
+  inset: 0 0 var(--beyond);
   margin: auto;
   width: fit-content;
   height: fit-content;
@@ -518,7 +527,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 #failed[hidden] { display: none; }
 #notices {
   position: absolute;
-  inset: auto 0 calc(14px + var(--under));
+  inset: auto 0 calc(14px + var(--beyond));
   max-height: var(--notices-height);
   overflow: auto;
   display: flex;
@@ -537,7 +546,6 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
   background: var(--raised);
   box-shadow: 0 0 0 1px var(--line), var(--lift);
   pointer-events: auto;
-  user-select: text;
   overflow-wrap: anywhere;
   transition: opacity 200ms ease, transform 200ms ease;
   @starting-style { opacity: 0; transform: translateY(8px); }
@@ -558,9 +566,20 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 }
 .bar.on { opacity: 1; visibility: visible; transition: none; }
 .bar.cut { transition: none; }
-.bar.down { right: 3px; top: 3px; bottom: 12px; width: 7px; }
-/* close above the floating bar, which leaves 16 px of the window free */
-.bar.across { bottom: calc(3px + max(0px, var(--under) - 12px)); left: 3px; right: 12px; height: 7px; }
+/* laid out while there is nothing to scroll: scrollbars.js measures them */
+.bar[hidden] { display: block !important; visibility: hidden; }
+.bar.down { right: 3px; top: 3px; bottom: calc(12px + var(--beyond) - var(--beside-bar)); width: 7px; }
+.bar.across {
+  bottom: max(3px, 3px + var(--beyond) - var(--below-bar) * var(--bar, 1));
+  left: max(3px, var(--corner));
+  right: max(12px, var(--corner));
+  height: 7px;
+}
+/* a finger does not take them: they only show the place */
+@media (pointer: coarse) {
+  .bar.down { width: 4px; }
+  .bar.across { height: 4px; }
+}
 /* two moving pieces with round ends: any length without layout or a stretched end */
 .bar :is(b, i) { display: block; width: 100%; height: 100%; border-radius: 4px; }
 .bar b { overflow: hidden; }
@@ -606,8 +625,11 @@ aside h2 button { color: var(--dim); }
 #sync-lines > .ok { color: var(--dim); }
 
 /* dialogs */
+/* nothing here is `fixed`, in whose presence Safari fills the end of the screen behind its bar with one colour. The
+   document stays at its top (shell.js), so `absolute` is the same place */
+dialog, dialog::backdrop { position: absolute; }
 dialog {
-  inset: var(--safe-top) var(--safe-right) var(--clear-bottom) var(--safe-left);
+  inset: var(--clear-top) var(--safe-right) var(--clear-bottom) var(--safe-left);
   color: var(--fg);
   background: transparent;
   max-width: none;
@@ -615,7 +637,7 @@ dialog {
   overflow: visible;
   overscroll-behavior: contain;
 }
-dialog::backdrop { background: var(--shade); }
+dialog::backdrop { inset: 0 0 calc(-1 * var(--beyond)); background: var(--shade); }
 dialog[open] { transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out); }
 dialog[open]::backdrop { transition: opacity 160ms var(--ease-out); }
 @starting-style {
@@ -754,7 +776,7 @@ kbd {
   background: var(--rail);
 }
 #tooltip {
-  position: fixed;
+  position: absolute;
   inset: 0 auto auto 0;
   margin: 0;
   max-width: min(var(--hint-width), 100vw - 2 * var(--hint-margin));
@@ -768,6 +790,7 @@ kbd {
   overflow: visible;
   overflow-wrap: anywhere;
   pointer-events: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 #tooltip:popover-open { display: flex; align-items: center; gap: var(--hint-gap); }
@@ -784,7 +807,7 @@ kbd {
 
 /* menus */
 #menu {
-  position: fixed;
+  position: absolute;
   inset: 0 auto auto 0;
   margin: 0;
   padding: 4px;
@@ -798,6 +821,7 @@ kbd {
   background: var(--raised);
   color: var(--fg);
   box-shadow: 0 0 0 1px var(--line), var(--lift);
+  -webkit-user-select: none;
   user-select: none;
 }
 #menu hr { border: 0; height: 1px; margin: 4px 8px; background: var(--line); }
@@ -907,9 +931,9 @@ kbd {
   #settings .window { border-radius: 0; box-shadow: none; }
   #settings .side { overflow: auto; overscroll-behavior: contain; }
 }
-/* Settings have the whole window: Safari cuts a dialog off at its end, and the page must not show below */
+/* Settings have the whole window: Safari cuts a dialog off at its end, and nothing else must show below or beside it */
 @media (width <= 42rem), (height <= 30rem) {
-  :root:has(#settings[open]) #canvas { visibility: hidden; }
+  :root:has(#settings[open]) > body > :is(header, main) { visibility: hidden; }
   #settings::backdrop { background: transparent; }
 }
 @media (width < 22.5rem) {

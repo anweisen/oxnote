@@ -236,20 +236,44 @@ Status: open. The desktop gets a text field with input methods; a sample list wo
 ### M25-6 The edges of the screen in Safari (user, 2027-01-01)
 
 Status: in progress, device checks open. On the iPhone the paper stopped above the floating address bar and the header
-below the clock. The page, the page list, the sync panel and tools at the side now go on to the end of the screen, and what they hold
-scrolls clear of the bar. Measured on an iPhone 12 mini (812 high): the window begins below the clock (50) with a top
-inset of 0, `100dvh` is 664, `100lvh` 704, so that it ends in the middle of the bar. Buttons, menus, notices and panels stay inside the safe area. The screen keyboard and the bottom inset count
-once, also when the keyboard opens or closes while the page is zoomed in. Desktop and native hosts do not use the web
-viewport.
+below the clock. The page, the page list, the sync panel and tools at the side now go on to the end of the screen, and
+what they hold scrolls clear of the bar. Measured on an iPhone 12 mini (812 high): the window begins below the clock (50)
+with a top inset of 0, `100dvh` is 664, `100lvh` 704, so that it ends in the middle of the bar. Buttons, menus, notices and
+panels stay inside the safe area. The screen keyboard and the bottom inset count once, also when the keyboard opens or
+closes while the page is zoomed in. Desktop and native hosts do not use the web viewport.
 
 Settings on a phone (web; the desktop has another layout and is not affected): WebKit put the headings of three settings
 on the line above them, because it leaves a `legend` out of a grid. They are headings like the others now. The
 categories stand two by two, and on a phone on its side the two columns use the whole safe area.
 
+The scroll bar across lies in the gap between the address bar and the line for going home, 18 px from the sides, clear
+of the round corners. The one at the side ends beside the address bar. On touch both are thinner: they only show the place.
+
+Not done: an address bar that gets small (user, 2027-01-01). Safari does that only while the document scrolls, which it
+never does here. A test page let Safari scroll first and the page take over then. On the iPhone it lagged, bounced at the
+top, showed gaps, and the bar came back at the smallest step up. From the Home Screen there is no address bar.
+
+Holding a finger down marked half of the interface as selected text (user, 2027-01-01): Safari knows only
+`-webkit-user-select`, which `shell.css` did not set. Nothing can be selected now but fields and what is worth copying:
+notices, the sync panel, questions, and the explanations and facts in Settings. The same in every browser. The desktop
+has no text that can be selected outside of fields.
+
+A menu took the page away behind the address bar again and left one colour there (user, 2027-01-01): Safari does that as
+soon as anything on the page is `position: fixed`. Menus, tooltips and dialogs are `absolute` now. That is the same place
+as long as the document is at its top, which it was not: the first pictures of the simulator showed the tools over the
+title after Settings had been open. The paper past the end of the window makes the document longer, and what gets the
+focus scrolled it. `shell.js` puts it back. Two tests keep it so: `web/test/shell.js` looks for anything that is fixed, and
+`web/test/ios.js` takes pictures of the whole screen in the Safari of an iPhone simulator (CI job `web-iphone`). The
+simulator does not show speed, the feel of scrolling or a real finger.
+
+Cost of the taller paper, only where Safari shows it (software drawing, page 757 instead of 659 high, 4 rounds, p50): one
+page step 32.4 to 33.6 ms on a page with little on it and 343 to 380 ms with 20,000 strokes; a sample of the pen 19.4 to
+20.0 and 18.8 to 19.7 ms. The extra time is the 15 % more paper that is drawn. Not measured on the iPhone.
+
 Checked with simulated insets and keyboard in Chromium (`web/test/shell.js`) and by hand in WebKit for Linux, which has
 neither the floating bar nor the iOS rules of `shell.css`. To check on an iPhone, in Safari and from the Home Screen:
 
-- the page reaches the end of the screen, also with the page list, the sync panel or Settings open;
+- the page reaches the end of the screen (user: yes), also with the page list, the sync panel or Settings open;
 - the end of a page can be scrolled clear of the address bar;
 - the keyboard, and turning the phone with it open;
 - Home Screen only: the colour of the clock, and whether settings and notebooks of Safari are there.
@@ -259,8 +283,49 @@ Open:
 - Text edited low on the page can lie behind the screen keyboard (older than this item): the paper stays still and
   nothing moves the caret into sight. Move the view just far enough, without a new size of the canvas. iPad and Android
   browsers too; the desktop has no screen keyboard of its own.
-- The address bar gets small only when the document scrolls, which it never does here (user, 2027-01-01). Idea under test
-  on the iPhone: while one finger moves the page, Safari scrolls the document until the bar is small, and the same way
-  moves the page. Never while a finger draws. Only for iOS Safari: from the Home Screen there is no bar, and Android and
-  the desktop are to be looked at if it works.
+- A phone on its side can be wider than 672 px with the edges beside the cutout and narrower without them. The style
+  sheet and `narrow` go by the first, `Around` by the second: the list then opens beside the page where it should lie
+  over it. One width for both.
+- On the desktop Tab does not scroll the touch switch into sight when the row of tools is longer than the window
+  (`touch_focus` is not in `strip.focus`).
+- "More" does not say why a command is off, and "Save" in it stays as it was when saving ends while it is open.
 - Tooltips ignore the insets (`hints.js`). Only a mouse or pen on a phone with a cutout would show it.
+
+### M25-7 Select typed text on the page (user, 2027-01-01)
+
+Status: open. Selecting typed text is a must on every platform. Today only the desktop selects by dragging, and there only
+with the text tool. On the web a drag with the text tool does nothing; the keyboard (Shift and arrows) and "Select all" in
+the menu are the only ways. A double click selects no word anywhere, and Ctrl+A does nothing (M18-17).
+
+What a press means is decided once, in `oxnote-editor`; a host only says where in the text it was (`Canvas::text_hit`):
+
+- With the text tool, mouse or pen: a press sets the caret, a drag selects, a double press selects the word, a triple
+  press the paragraph, and a drag after those goes on by words or paragraphs. Shift and a press extends. Ctrl+A (Cmd+A)
+  selects all in the text box.
+- With the text tool, a finger that draws: the same. A second finger still moves and zooms, without a caret or
+  selection left behind (`TextTouch` of the desktop moves into the shared code).
+- With any tool, the right button on typed text, or a finger held there where a hold opens a menu: selects the word and
+  opens the menu of the text box. Inside a selection that stays. The finger can go on to take more words; the menu
+  opens when it lifts. The tool from before comes back when the text box closes, as with a held T.
+- Somewhere else on the page nothing changes: the menu of the page, hold to snap while drawing.
+- A notebook that can only be read, or whose edits are paused: selecting and copying work, the rest says why not.
+- Holding to select does not bring up the screen keyboard; a tap with the text tool does.
+
+Not part of it: handles at the ends of a selection, scrolling while a drag reaches the edge, one selection across several
+text boxes (the lasso takes those).
+
+### M25-8 What the check on Windows found (2027-01-01)
+
+Status: open. `23bc6718` against `ba623ad1` on a laptop with an Intel GPU, 125 % scaling. Caption buttons, all eight edges,
+Alt+Space, Win+Left, the layouts from 440 to 1280 px, settings in both languages and a refused close with unsaved work are
+fine. To repair before M25-3 reaches `main`:
+
+- The right button on the title bar opens no system menu (before: the menu of Windows). Regression.
+- From the pen to the picture with 20,000 strokes: median 1.400 to 1.614 ms, p95 12.9 to 13.5 (1225 samples, 6 rounds, every
+  round slower). The small page is the same (1.590 and 1.596). The pen may not get slower: find out why and repair it.
+- Resizing draws the canvas 10 times in the automation test that expects none, when the page list changes its place. Say
+  whether that is meant (the page gets another width) or repair it. `MoveWindow` itself took no longer.
+
+Open, in both builds: no Snap Layouts when the pointer rests on the maximise button. 18 automation tests fail on Windows,
+several because they call Unix commands: make them run there or skip them with the reason. Not checked: 100 and 150 %
+scaling, a real pen and fingers.

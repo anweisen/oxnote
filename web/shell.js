@@ -582,6 +582,8 @@ export function shell(actions) {
       focusPage();
     });
   }
+  // in Safari the page past the end of the window makes the document longer: what gets the focus or the keyboard scrolls it
+  document.addEventListener("scroll", () => (scrollX || scrollY) && scrollTo(0, 0));
   // On iOS the keyboard shrinks only the visual viewport. Keep the paper still while the controls move up.
   const viewport = window.visualViewport;
   if (viewport && CSS.supports("-webkit-touch-callout", "none")) {
@@ -590,15 +592,26 @@ export function shell(actions) {
       const zoomed = Math.abs(viewport.scale - 1) > 0.01;
       const seen = viewport.height * viewport.scale + (zoomed ? 0 : viewport.offsetTop);
       const hidden = Math.round(document.body.clientHeight - seen);
-      if (hidden > 8) root.style.setProperty("--keyboard", hidden + "px");
-      else root.style.removeProperty("--keyboard");
+      const above = zoomed ? 0 : Math.round(viewport.offsetTop);
+      for (const [name, value] of [["--keyboard", hidden > 8 && hidden + "px"], ["--view-top", above > 0 && above + "px"],
+        // no address bar lies over the page then
+        ["--bar", hidden > 8 && "0"]]) {
+        if (value) root.style.setProperty(name, value);
+        else root.style.removeProperty(name);
+      }
     };
     // Upright on a phone Safari draws the page to the end of the screen. Its window begins below the clock and does not
     // say how high that is, 20 px at least: the rest (up to 42) is page past the end, which nobody sees
     const screenEnd = () => {
       const phone = innerWidth < innerHeight && innerWidth === screen.width && innerWidth < 500;
-      if (phone) root.style.setProperty("--screen", screen.height - (insets().top > 0 ? 0 : 20) + "px");
-      else root.style.removeProperty("--screen");
+      const safari = phone && !parseFloat(getComputedStyle(root).getPropertyValue("--safe-top"));
+      // measured: the floating bar ends 24 px below 100lvh, the line for going home begins at 45
+      for (const [name, value] of [["--screen", phone && screen.height - (safari ? 20 : 0) + "px"],
+        ["--below-bar", safari && "calc(100lvh - 100dvh + 40px)"], // i18n-ok: CSS
+        ["--corner", phone && "18px"]]) {
+        if (value) root.style.setProperty(name, value);
+        else root.style.removeProperty(name);
+      }
     };
     window.addEventListener("resize", screenEnd);
     screenEnd();

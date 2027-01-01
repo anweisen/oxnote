@@ -197,6 +197,8 @@ Status: open (2026-12-30). Each passed in every other run, most beside other par
   the first message in the status row too early, or the open notebook was not saved.
 - `tabs`: "Open again" on a folder with another notebook (`newerFormat`) never showed the number of pages. The case alone
   passed 220 times after that, up to 20 at a time. A status that does not come now fails with what the page shows.
+- `language` (2027-01-01): "a choice stored by a tab that was not heard is kept" and "tabs keep each other's choices" in the
+  same run, each after 10 seconds of waiting. Two runs of the same code after that passed all 20 cases.
 
 Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test). "The
 click of a long touch does not open the row": the page takes such a click for a second after the release, the test sent

@@ -32,7 +32,7 @@ export const menuAnchor = () => (menu ? anchorEl : null);
 export function insets() {
   const style = getComputedStyle(document.documentElement);
   const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
-  return { top: px("--safe-top"), right: px("--safe-right"), left: px("--safe-left"),
+  return { top: Math.max(px("--safe-top"), px("--view-top")), right: px("--safe-right"), left: px("--safe-left"),
     bottom: Math.max(px("--safe-bottom"), px("--keyboard")) };
 }
 
