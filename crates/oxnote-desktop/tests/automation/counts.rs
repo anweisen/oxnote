@@ -47,7 +47,7 @@ const fn limit(action: &'static str, most: [u64; 5], walks: u64, rises: &'static
 }
 
 /// The counts of today, as "at most".
-const LIMITS: [Limit; 9] = [
+const LIMITS: [Limit; 10] = [
   // two more than samples, for the timer that snaps a stroke held still
   limit("stroke", [0, 0, 0, 62, 0], 0, &["canvas_draws"]),
   limit("page scroll", [0, 0, 0, 10, 0], 0, &["canvas_draws"]),
@@ -57,6 +57,8 @@ const LIMITS: [Limit; 9] = [
   limit("new page", [0, 2, 0, 2, 0], 2, &["tree_walked"]),
   limit("resize inside", [0, 1, 1, 10, 10], 0, &["canvas_draws", "refreshes"]),
   limit("resize over", [1, 1, 1, 10, 10], 0, &["canvas_draws", "dock"]),
+  // the tools no longer fit: drawn with the arrows at once, not in a second picture
+  limit("resize to arrows", [0, 0, 1, 1, 1], 0, &["canvas_draws"]),
   limit("menu", [2, 0, 0, 0, 3], 0, &["title_bar"]),
   // the last one: what tells that it came to the end is collected in each frame from then on
   limit(JUMP, [0, 1, 0, 0, 0], 0, &["tree_pane", "tree_rows"]),
@@ -159,6 +161,7 @@ impl Run {
       }
       "resize inside" => self.width(890.0),
       "resize over" => self.width(1290.0),
+      "resize to arrows" => self.width(800.0),
       _ => {}
     }
   }
@@ -219,6 +222,12 @@ impl Run {
         assert_eq!(bars(c), [false; 2]);
         (1..=10).for_each(|i| self.width(1290.0 - 18.0 * i as f32));
         assert_eq!(bars(&mut self.c), [true; 2], "the layout changes");
+      }
+      "resize to arrows" => {
+        let arrows = |c: &mut Client| state(c)["dock"].as_str().unwrap().contains("scrolls: true");
+        assert!(!arrows(c));
+        self.width(680.0);
+        assert!(arrows(&mut self.c));
       }
       "menu" => {
         let closed = state(c)["card"].clone();

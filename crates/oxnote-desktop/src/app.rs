@@ -4782,7 +4782,7 @@ impl Viewer {
       })
       .child(strip)
       .child(told.absolute().size_0())
-      .child(self.strip.probe(side, cx))
+      .child(self.strip.probe(side, s.labels, cx))
       .when(s.scrolls, |d| {
         d.child(self.strip_arrow("previous", s, cx))
           .child(self.strip_arrow("next", s, cx))

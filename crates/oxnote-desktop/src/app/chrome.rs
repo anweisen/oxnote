@@ -222,8 +222,19 @@ pub(super) struct Strip {
   pub focus: Vec<FocusHandle>,
   /// The one that was scrolled into view.
   focused: Option<usize>,
-  /// Measured in the last frame.
   scrolls: Rc<Cell<bool>>,
+  measured: Rc<Cell<Option<Measured>>>,
+}
+
+/// The row of the tools in the last frame, along its direction.
+#[derive(Clone, Copy)]
+struct Measured {
+  side: bool,
+  labels: Labels,
+  /// Of all of it, seen or not.
+  length: Pixels,
+  /// What of the window it does not get.
+  beside: Pixels,
 }
 
 impl Strip {
@@ -245,23 +256,45 @@ impl Strip {
         .collect(),
       focused: None,
       scrolls: Rc::default(),
+      measured: Rc::default(),
     }
   }
 
-  /// Looks whether all of it fits into the dock, in which it is the first child. Another answer changes the next frame.
-  pub fn probe(&self, side: bool, cx: &Context<Viewer>) -> impl IntoElement + use<> {
+  /// Whether the row has to scroll in a window of this size. Known before it is drawn while only the size is new: to
+  /// find out from the picture costs a second one.
+  fn scrolls(&self, side: bool, labels: Labels, window: gpui::Size<Pixels>) -> bool {
+    let measured = self.measured.get();
+    if let Some(m) = measured.filter(|m| (m.side, m.labels) == (side, labels)) {
+      let all = if side { window.height } else { window.width };
+      self.scrolls.set(m.length > all - m.beside);
+    }
+    self.scrolls.get()
+  }
+
+  /// Measures the row in the dock, in which it is the first child. Another answer than the one drawn changes the next
+  /// frame.
+  pub fn probe(&self, side: bool, labels: Labels, cx: &Context<Viewer>) -> impl IntoElement + use<> {
     let (scroll, scrolls, viewer) = (self.scroll.clone(), self.scrolls.clone(), cx.weak_entity());
+    let measured = self.measured.clone();
     canvas(
       move |dock, window, _| {
         let last = (0..).map_while(|i| scroll.bounds_for_item(i)).last();
         let (Some(first), Some(last)) = (scroll.bounds_for_item(0), last) else {
           return;
         };
-        let more = if side {
-          last.bottom() - first.top() > dock.size.height - px(8.)
-        } else {
-          last.right() - first.left() > dock.size.width - px(16.)
+        let all = window.viewport_size();
+        // without the padding of the dock
+        let (length, room, all) = match side {
+          true => (last.bottom() - first.top(), dock.size.height - px(8.), all.height),
+          false => (last.right() - first.left(), dock.size.width - px(16.), all.width),
         };
+        measured.set(Some(Measured {
+          side,
+          labels,
+          length,
+          beside: all - room,
+        }));
+        let more = length > room;
         if scrolls.replace(more) != more {
           window.on_next_frame(move |_, cx| {
             let _ = viewer.update(cx, |_, cx| cx.notify());
@@ -607,13 +640,14 @@ impl Viewer {
       let router = p.router.borrow();
       (router.touch_draws(), router.mode())
     });
+    // at a side there is always room for the names
+    let labels = if place == Dock::Top { labels } else { Labels::Named };
     DockState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
       place,
-      // at a side there is always room for the names
-      labels: if place == Dock::Top { labels } else { Labels::Named },
-      scrolls: self.strip.scrolls.get(),
+      labels,
+      scrolls: self.strip.scrolls(place != Dock::Top, labels, window.viewport_size()),
       focused,
       tool: self.tool,
       shown: self.shown_tool(),
