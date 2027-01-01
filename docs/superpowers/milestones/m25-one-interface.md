@@ -91,15 +91,18 @@ and in the same way as [today's numbers](../../research/interface-baseline.md), 
 | web, 1160 to 1120 | 34 (36) | 33 (35) | 373 (389) | 34 (39) |
 
 No step of the sweep is slower beyond the distance of two equal builds, on either host and page, with nothing, the menu
-or Settings open; one is unclear (web, `one-page`, menu open, 640 to 680: the median is 51 and 51, the 95 % of 10 values
-56 and 62). The steps between 600 and 680 px were measured once more on the desktop with 96 values each: 600 to 640 is
-8.3 and 8.3 on `one-page`, 15 and 14 on `ink-20000`; the other three are equal or faster. Scrolling the list with 30,000
-pages, which none of this touches, was measured before the change of the page cache: web 89 and 86, desktop 12 and 12.
-The canvas benchmark (`--matrix --quick --against` the canvas before the change of the page cache: large pages, pen,
-scrolling, zoom) has none of its 195 cells slower.
+or Settings open. One was unclear (web, `one-page`, menu open, 640 to 680) and is not with 240 values for each build:
+median 41 and 41, 95 % 55 and 56. The steps between 600 and 680 px were measured once more on the desktop with 96 values
+each: 600 to 640 is 8.3 and 8.3 on `one-page`, 15 and 14 on `ink-20000`; the other three are equal or faster. Scrolling
+the list with 30,000 pages, which none of this touches, was measured before the change of the page cache: web 89 and 86,
+desktop 12 and 12. The canvas benchmark (`--matrix --against` the canvas before the change of the page cache: pen,
+scrolling, zoom) has no cell slower, neither of the 195 of the large pages nor of the 195 of the small ones.
 
 Open from this task:
 
+- Desktop, Settings open, 640 to 680 px: the main thread works 0.3 to 0.8 ms longer (2.9 to 3.7 ms with 20,000
+  strokes). Each run alone is hardly beyond its noise, but all seven, on both pages, lean one way. The picture comes
+  no later, with 20,000 strokes 6 ms sooner. Not looked into: the page, hidden at 640, comes back in this step.
 - Windows: nothing of it was run there, neither the look nor the speed, nor the page cache that outlives a new size.
 - The edge of the page list is 5 px wide and only for the mouse (with the page list, task 13).
 - `plan.commands` and `plan.tools` are not read by the hosts yet, and the desktop has its own edge for "More" (task 12).
@@ -138,8 +141,34 @@ with a stroke had cost the web two things, both repaired:
 | any stroke, processor slowed 6 times | 33 / 33 | 468 / 460 | | |
 | the first to undo, slowed 6 times | 21 / 22 | 453 / 449 | | |
 
-All of these are within the distance of two equal builds (up to 6 ms with few strokes, 21 ms with 20,000). Unclear: 0.3 ms
-more work for the first stroke to undo on the web at full speed, where equal builds are 0.2 ms apart.
+All of these are within the distance of two equal builds (up to 6 ms with few strokes, 21 ms with 20,000). The 0.3 ms
+more work that were unclear for the first stroke to undo on the web did not come back: 0.0 ms in 10 rounds, where equal
+builds are 0.3 ms apart.
+
+**Both together** (layout and focus, 2027-01-01), main before them (`92f322b4`) against the merged state, 5 rounds in
+turn: nothing is slower beyond the distance of two equal builds, but for the work named above. Median in ms (95 %):
+
+| What | `one-page` before | after | `ink-20000` before | after |
+|---|---:|---:|---:|---:|
+| desktop, a sample of the pen | 23 (31) | 23 (30) | 23 (31) | 23 (30) |
+| desktop, the pen is lifted | 19 (25) | 19 (24) | 30 (46) | 29 (37) |
+| desktop, the first stroke to undo | 15 (23) | 16 (22) | 31 (42) | 32 (41) |
+| desktop, 600 to 640 | 7.8 (8.5) | 8.2 (9.9) | 16 (19) | 14 (23) |
+| desktop, 640 to 600 | 14 (24) | 15 (31) | 15 (31) | 8.1 (23) |
+| desktop, 640 to 680 | 8.1 (9.2) | 7.4 (9.2) | 16 (19) | 7.9 (11) |
+| desktop, start with a notebook, cold | 512 (564) | 501 (535) | 662 (974) | 651 (1560) |
+| desktop, to the page with 20,000 strokes, first time | | | 338 (355) | 331 (349) |
+| web, a sample of the pen | 22 (30) | 22 (31) | 22 (31) | 23 (32) |
+| web, the pen is lifted | 26 (34) | 27 (34) | 428 (458) | 431 (467) |
+| web, the first stroke to undo | 21 (27) | 22 (28) | 423 (445) | 413 (441) |
+| web, to the page with 20,000 strokes, first time | | | 914 (923) | 904 (919) |
+
+Scrolling the list with 30,000 pages: web 85 and 86, desktop 12 and 12. One start of ten on the desktop took 1560 ms,
+one of the old build 974. The steps of the desktop with `ink-20000` have 96 values each, the pen of the web with
+`one-page` 10 rounds. Start on the web spreads too much to see less than about 100 ms: until the first control answers
+it leaned to slower in 5 rounds on three notebooks, and not in 15 rounds on `one-page`. The pen of the web was measured
+here before the change of the page cache; with that change alone its samples are the same (table of the layout), and
+lifting it was not measured again.
 
 Still to decide once here:
 
