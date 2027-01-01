@@ -250,10 +250,12 @@ mod tests {
   }
 
   #[test]
-  fn the_page_changes_at_the_widths_of_the_plan() {
+  fn the_page_changes_at_the_sizes_of_the_plan() {
     let sheet = include_str!("../../../web/shell.css");
     assert_eq!(layout::LIST_BESIDE, layout::COMMANDS_SHOWN, "two queries if not");
-    let widths = [
+    let low = format!("(height <= {})", rem(layout::SETTINGS_WHOLE));
+    let sizes = [
+      low,
       up_to(layout::LIST_BESIDE),
       up_to(layout::COMMANDS_NAMED),
       below(layout::HISTORY_SHOWN),
@@ -262,16 +264,16 @@ mod tests {
     let queries = sheet
       .split("@media ")
       .skip(1)
-      .map(|rest| rest.split_once(" {").unwrap().0);
+      .flat_map(|rest| rest.split_once(" {").unwrap().0.split(", "));
     let mut queries: Vec<_> = queries
       .filter(|q| q.contains("width") || q.contains("height"))
       .collect();
     queries.sort_unstable();
     queries.dedup();
     assert_eq!(queries, {
-      let mut widths = widths.each_ref().map(String::as_str);
-      widths.sort_unstable();
-      widths
+      let mut sizes = sizes.each_ref().map(String::as_str);
+      sizes.sort_unstable();
+      sizes
     });
     // before any file is there
     let stored = format!("pane >= {} && pane <= {}", layout::LIST_MIN, layout::LIST_MAX);

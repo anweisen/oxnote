@@ -28,6 +28,9 @@ pub const HISTORY_SHOWN: f32 = 360.;
 /// From this width on the tools have their names. With the colours of a pen the row takes 1181 in German, 1268 with the
 /// larger buttons for fingers in English.
 pub const TOOLS_NAMED: f32 = 1280.;
+/// Up to this height, a phone on its side, Settings take the whole window, as in a narrow one. The web alone asks so far:
+/// the desktop shows them as a panel.
+pub const SETTINGS_WHOLE: f32 = 480.;
 pub const NOTICE_WIDTH: f32 = 480.;
 /// Of the page.
 pub const NOTICES_SHARE: f32 = 0.4;

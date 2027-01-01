@@ -46,7 +46,7 @@ function show() {
     const mine = section.dataset.category === category;
     let first = true;
     for (const row of section.querySelectorAll(".setting")) {
-      const parts = [...row.querySelectorAll("h3, h4, legend, p, span, kbd, button")].map((el) => el.textContent);
+      const parts = [...row.querySelectorAll("h3, h4, p, span, kbd, button")].map((el) => el.textContent);
       const heading = section.firstElementChild;
       // the English words are found in every language
       const also = [heading, ...row.querySelectorAll("[data-i18n]")].map((el) => english()[el.dataset.i18n]);

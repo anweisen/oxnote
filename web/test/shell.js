@@ -38,6 +38,153 @@ const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
 
 // each on a page of its own
 const cases = {
+  async "safe areas keep controls reachable and leave the page edge to edge"(page) {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    for (const [width, height, top, side, bottom] of [[390, 844, 54, 0, 34], [844, 390, 0, 47, 21], [390, 664, 0, 0, 0]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(([t, s, b]) => {
+        const style = document.documentElement.style;
+        style.setProperty("--safe-top", t + "px");
+        style.setProperty("--safe-left", s + "px");
+        style.setProperty("--safe-right", s + "px");
+        style.setProperty("--safe-bottom", b + "px");
+      }, [top, side, bottom]);
+      const safe = async (selector) => {
+        const r = await page.locator(selector).boundingBox();
+        assert(r && r.x >= side && r.y >= top && r.x + r.width <= width - side && r.y + r.height <= height - bottom,
+          selector + " outside safe area: " + JSON.stringify(r));
+      };
+      await safe("#navigation");
+      await safe("#settings-button");
+      await safe("#over");
+      const canvas = await page.locator("#canvas").boundingBox();
+      assert.equal(canvas.y + canvas.height, height);
+      await page.locator("#settings-button").click();
+      await safe("#close-settings");
+      await safe("#options");
+      if (top) {
+        await page.evaluate(() => document.documentElement.style.setProperty("--keyboard", "320px"));
+        const options = await page.locator("#options").boundingBox();
+        assert.equal(options.y + options.height, height - 320);
+        await page.evaluate(() => document.documentElement.style.removeProperty("--keyboard"));
+      }
+      await page.locator("#close-settings").click();
+      if (width < 672) {
+        await page.locator("#more").click();
+        await safe("#menu");
+        await page.keyboard.press("Escape");
+      }
+    }
+    assert.match(await page.locator('meta[name="viewport"]').getAttribute("content"), /viewport-fit=cover/);
+  },
+
+  async "under the floating bar of Safari the page and the list go on, and what they hold scrolls clear of it"(page) {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    // an iPhone 12 mini with the bar open: 812 high, of which Safari gives 714, and 754 as its large size
+    const [width, height, beyond, under] = [375, 714, 98, 40];
+    await page.setViewportSize({ width, height });
+    await page.evaluate(([b, u]) => {
+      const { style } = document.documentElement;
+      style.setProperty("--safe-top", "50px");
+      style.setProperty("--beyond", b + "px");
+      style.setProperty("--under", u + "px");
+    }, [beyond, under]);
+    await show(page, [section("a"), ...pagesOf("a", 60)]);
+    const end = (selector) => page.$eval(selector, (el) => Math.round(el.getBoundingClientRect().bottom));
+    assert.equal(await end("#canvas"), height + beyond);
+    assert.equal(await end(".bar.down"), height + under - 12);
+    assert.equal(await end(".bar.across"), height + 9, "above the bar, which begins 16 px below the window");
+    assert.equal(await end("#notices"), height - 14);
+    if (!await page.locator("#pane").isVisible()) await page.click("#navigation");
+    assert.equal(await end("#pane"), height + beyond);
+    await page.$eval("#tree", (el) => { el.scrollTop = el.scrollHeight; });
+    await painted(page);
+    await page.waitForFunction(() => [...document.querySelectorAll("#tree .page")].at(-1)?.textContent.includes("59"));
+    assert.ok(await page.$$eval("#tree .page", (els) => els.at(-1).getBoundingClientRect().bottom) <= height);
+    for (const dock of ["left", "right"]) {
+      await page.evaluate((to) => { document.documentElement.dataset.dock = to; }, dock);
+      assert.equal(await end("#dock"), height + beyond, dock);
+      assert.ok(await end("#strip") <= height, dock);
+    }
+    await page.evaluate(() => { document.documentElement.dataset.dock = "top"; });
+    await page.keyboard.press("Escape");
+    await page.click("#settings-button");
+    assert.equal(await page.$eval("#canvas", (el) => getComputedStyle(el).visibility), "hidden", "no page below Settings");
+  },
+
+  async "settings on a phone keep each heading in its row and the categories in even rows"(page) {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const boxes = (selector) => page.$$eval(selector, (els) => els.filter((el) => el.checkVisibility())
+      .map((el) => el.getBoundingClientRect().toJSON()));
+    for (const lang of ["en", "de"]) {
+      for (const [width, height, perRow] of [[320, 568, 2], [390, 664, 2], [844, 390, 1]]) {
+        await page.setViewportSize({ width, height });
+        await page.click("#settings-button");
+        await page.click('#categories [data-category="appearance"]');
+        await page.click(`#languages label:has(input[value="${lang}"])`);
+        await page.waitForFunction((to) => document.documentElement.lang === to, lang);
+        const at = `${lang} ${width}x${height}`;
+        const places = await boxes("#categories button");
+        const rows = Map.groupBy(places, (b) => Math.round(b.top));
+        assert.ok([...rows.values()].every((row) => row.length === perRow), at + " categories: " + JSON.stringify(places));
+        for (const category of ["appearance", "writing"]) {
+          await page.click(`#categories [data-category="${category}"]`);
+          const settings = await page.$$eval("#options .setting", (els) => els.filter((el) => el.checkVisibility())
+            .map((el) => {
+              const [row, head] = [el, el.querySelector("h3")].map((e) => e.getBoundingClientRect());
+              const next = el.querySelector("p, .choice").getBoundingClientRect();
+              return { name: el.querySelector("h3").textContent, above: head.top - row.top, below: next.top - head.bottom,
+                beside: next.left >= head.right };
+            }));
+          for (const s of settings) {
+            assert.ok(s.above >= 8 && (s.beside || (s.below >= 0 && s.below <= 12)), at + " heading: " + JSON.stringify(s));
+          }
+        }
+        // a phone on its side with its keyboard open has about this much left
+        if (width > height) {
+          await page.evaluate(() => document.documentElement.style.setProperty("--keyboard", "260px"));
+          const [window] = await boxes("#settings");
+          assert.deepEqual([window.top, window.height], [0, height - 260], at);
+          await page.evaluate(() => document.documentElement.style.removeProperty("--keyboard"));
+        }
+        await page.keyboard.press("Escape");
+      }
+    }
+  },
+
+  async "the end of the screen and the keyboard of iOS, which is not counted after it closed while zoomed in"(page) {
+    await page.addInitScript(() => {
+      const supports = CSS.supports.bind(CSS);
+      CSS.supports = (...a) => a[0] === "-webkit-touch-callout" || supports(...a);
+      const fake = Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, height: innerHeight, width: innerWidth });
+      Object.defineProperty(window, "visualViewport", { value: fake });
+    });
+    await page.setViewportSize({ width: 375, height: 664 });
+    await page.addInitScript(() => Object.defineProperties(screen, { width: { value: 375 }, height: { value: 812 } }));
+    await page.reload();
+    await page.waitForFunction(() => window.oxnote);
+    const end = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--screen"));
+    assert.equal(await end(), "792px", "Safari, whose window begins below the clock");
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty("--safe-top", "50px");
+      window.dispatchEvent(new Event("resize"));
+    });
+    assert.equal(await end(), "812px", "from the Home Screen");
+    await page.setViewportSize({ width: 812, height: 375 });
+    await page.waitForFunction(() => !document.documentElement.style.getPropertyValue("--screen"));
+    const after = (seen) => page.evaluate((to) => {
+      Object.assign(window.visualViewport, { scale: 1, offsetTop: 0, height: innerHeight - (to.keyboard ?? 0) }, to.view);
+      window.visualViewport.dispatchEvent(new Event("resize"));
+      return document.documentElement.style.getPropertyValue("--keyboard");
+    }, seen);
+    const all = await page.evaluate(() => innerHeight);
+    assert.equal(await after({}), "");
+    assert.equal(await after({ keyboard: 300 }), "300px");
+    assert.equal(await after({ keyboard: 300, view: { offsetTop: 100 } }), "200px", "Safari moved the page up itself");
+    assert.equal(await after({ view: { scale: 2, height: (all - 300) / 2, offsetTop: 40 } }), "300px", "zoomed in");
+    assert.equal(await after({ view: { scale: 2, height: all / 2 - 1, offsetTop: 40 } }), "", "closed while zoomed in");
+  },
+
   async "a refresh keeps the keyboard row, collapsed sections and the place in the list"(page) {
     const rows = [section("a"), ...pagesOf("a", 5), section("b", "Same"), ...pagesOf("b", 5), section("c", "Same"),
       ...pagesOf("c", 300)];
@@ -258,7 +405,7 @@ const cases = {
     // Search words find Theme
     for (const word of ["auto", "system", "automatic"]) {
       await page.fill("#setting-search", word);
-      assert.ok(await page.locator('fieldset.setting:has(input[name="theme"])').isVisible(), word);
+      assert.ok(await page.locator('.setting:has(input[name="theme"])').isVisible(), word);
     }
     await page.fill("#setting-search", "");
     // Second tab stays in sync when theme changes

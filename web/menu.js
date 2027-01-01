@@ -28,6 +28,14 @@ let typedAt = 0;
 export const menuOpen = () => !!menu;
 export const menuAnchor = () => (menu ? anchorEl : null);
 
+// what the edges of the screen and the screen keyboard take from the window
+export function insets() {
+  const style = getComputedStyle(document.documentElement);
+  const px = (name) => parseFloat(style.getPropertyValue(name)) || 0;
+  return { top: px("--safe-top"), right: px("--safe-right"), left: px("--safe-left"),
+    bottom: Math.max(px("--safe-bottom"), px("--keyboard")) };
+}
+
 // items: {label, icon, glyph, more, key, run, off, why, reason, danger, on} (`on`: chosen or not, for choices), "-",
 // or {icons: [...]}; (x, y) in the window, or `anchor` element to open beside it; `say`: {glyph, name, lines}.
 /** @param {any[]} items
@@ -109,26 +117,29 @@ export function openMenu(items, { x, y, anchor = null, label, name, say = null, 
   dialog?.addEventListener("close", () => menu === mine && closeMenu(), { once: true });
   menu.showPopover();
   const { width, height } = menu.getBoundingClientRect();
-  const [w, h] = [document.documentElement.clientWidth, document.documentElement.clientHeight];
+  const inset = insets();
+  const [minX, minY] = [inset.left + 8, inset.top + 8];
+  const w = document.documentElement.clientWidth - inset.right;
+  const h = document.body.clientHeight - inset.bottom;
   let left;
   let top;
   let originX = "0px";
   let originY = "0px";
   if (anchor?.isConnected) {
     const r = anchor.getBoundingClientRect();
-    left = Math.max(8, Math.min(r.left, w - width - 8));
+    left = Math.max(minX, Math.min(r.left, w - width - 8));
     const below = r.bottom + 6;
     if (below + height <= h - 8) {
       top = below;
       originY = "0px";
     } else {
-      top = Math.max(8, r.top - height - 6);
+      top = Math.max(minY, r.top - height - 6);
       originY = `${height}px`;
     }
     originX = `${Math.max(0, Math.min(width, r.left + r.width / 2 - left))}px`;
   } else {
-    left = Math.max(8, Math.min(x + width > w - 8 ? x - width : x, w - width - 8));
-    top = Math.max(8, Math.min(y + height > h - 8 ? y - height : y, h - height - 8));
+    left = Math.max(minX, Math.min(x + width > w - 8 ? x - width : x, w - width - 8));
+    top = Math.max(minY, Math.min(y + height > h - 8 ? y - height : y, h - height - 8));
     originX = `${Math.max(0, Math.min(width, x - left))}px`;
     originY = `${Math.max(0, Math.min(height, y - top))}px`;
   }

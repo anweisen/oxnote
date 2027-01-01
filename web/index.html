@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
 <title>oxnote</title>
 <link rel="icon" type="image/png" sizes="32x32" href="pkg/favicon-32.png">
 <link rel="icon" type="image/svg+xml" href="pkg/favicon-light.svg">
@@ -208,38 +209,38 @@
     <h2 id="settings-path"><span data-i18n="settings"></span><span>/</span><span id="settings-place"></span></h2>
     <div id="options" tabindex="-1">
       <section data-category="appearance"><h2 data-i18n="appearance"></h2><div class="rows">
-        <fieldset class="setting" data-i18n-words="words_language">
-          <legend data-i18n="language"></legend>
-          <div class="choice" id="languages">
+        <div class="setting" data-i18n-words="words_language">
+          <h3 id="language-label" data-i18n="language"></h3>
+          <div class="choice" role="radiogroup" aria-labelledby="language-label" id="languages">
             <label><input type="radio" name="language" value=""><span data-i18n="language_system"></span></label>
           </div>
-        </fieldset>
-        <fieldset class="setting" data-i18n-words="words_theme">
-          <legend data-i18n="theme"></legend><p data-i18n="theme_text"></p>
-          <div class="choice">
+        </div>
+        <div class="setting" data-i18n-words="words_theme">
+          <h3 id="theme-label" data-i18n="theme"></h3><p data-i18n="theme_text"></p>
+          <div class="choice" role="radiogroup" aria-labelledby="theme-label">
             <label><input type="radio" name="theme" value="auto"><span data-icon="theme" data-i18n="theme_auto"></span></label>
             <label><input type="radio" name="theme" value="dark"><span data-icon="moon" data-i18n="dark"></span></label>
             <label><input type="radio" name="theme" value="light"><span data-icon="sun" data-i18n="light"></span></label>
           </div>
-        </fieldset>
+        </div>
       </div></section>
       <section data-category="writing"><h2 data-i18n="writing"></h2><div class="rows">
-        <fieldset class="setting" data-i18n-words="words_toolbar">
-          <legend data-i18n="toolbar_position"></legend><p data-i18n="toolbar_position_text"></p>
-          <div class="choice">
+        <div class="setting" data-i18n-words="words_toolbar">
+          <h3 id="toolbar-position-label" data-i18n="toolbar_position"></h3><p data-i18n="toolbar_position_text"></p>
+          <div class="choice" role="radiogroup" aria-labelledby="toolbar-position-label">
             <label><input type="radio" name="dock" value="top"><span data-i18n="top"></span></label>
             <label><input type="radio" name="dock" value="left"><span data-i18n="left"></span></label>
             <label><input type="radio" name="dock" value="right"><span data-i18n="right"></span></label>
           </div>
-        </fieldset>
-        <fieldset class="setting" data-i18n-words="words_touch">
-          <legend data-i18n="touch"></legend><p data-i18n="touch_text"></p>
-          <div class="choice">
+        </div>
+        <div class="setting" data-i18n-words="words_touch">
+          <h3 id="touch-label" data-i18n="touch"></h3><p data-i18n="touch_text"></p>
+          <div class="choice" role="radiogroup" aria-labelledby="touch-label">
             <label><input type="radio" name="touch" value="auto"><span data-i18n="automatic"></span></label>
             <label><input type="radio" name="touch" value="draw"><span data-i18n="draw"></span></label>
             <label><input type="radio" name="touch" value="pan"><span data-i18n="pan"></span></label>
           </div>
-        </fieldset>
+        </div>
         <div class="setting stacked" data-i18n-words="words_pressure">
           <h3 id="pressure-label" data-i18n="pen_pressure"></h3><p data-i18n="pressure_text"></p>
           <div id="pressure-options" role="radiogroup" aria-labelledby="pressure-label"></div>

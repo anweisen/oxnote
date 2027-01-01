@@ -138,7 +138,9 @@ export function scrollBars(app) {
 
   const hit = (e) => {
     const r = app.rect();
-    const [right, bottom, x, y] = [r.right - e.clientX, r.bottom - e.clientY, e.clientX - r.left, e.clientY - r.top];
+    const [right, x, y] = [r.right - e.clientX, e.clientX - r.left, e.clientY - r.top];
+    // The paper can extend below the safe area. The track ends 12 px before its lower edge and starts at 3.
+    const bottom = bars.down.track + 15 - y;
     const on = (bar, side, along) =>
       side >= 0 && side < HIT && bar.on && bar.scrolls && along >= bar.from && along <= bar.from + bar.length;
     const inside = right >= 0 && bottom >= 0;

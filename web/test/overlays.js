@@ -167,7 +167,7 @@ const cases = {
     await page.click("#settings-button");
     await page.click('[data-category="writing"]');
     const rows = () => page.$$eval("#options .setting", (els) => els.filter((el) => el.checkVisibility())
-      .map((el) => el.querySelector("h3, h4, legend").textContent));
+      .map((el) => el.querySelector("h3, h4").textContent));
     assert.deepEqual(await rows(), ["Tool bar position", "Touch", "Pen pressure"]);
     await page.fill("#setting-search", "colour");
     assert.deepEqual(await rows(), ["Theme"]);

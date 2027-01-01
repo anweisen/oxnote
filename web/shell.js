@@ -3,7 +3,7 @@ import { LAYOUT } from "./pkg/values.js";
 import { Around } from "./pkg/oxnote_web.js";
 import { focusedByKey, focusOn, focusPage, keysOf, moveFocus } from "./keys.js";
 import { icon } from "./icons.js";
-import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
+import { closeMenu, insets, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
 import { ask, askButtons, modalOpen } from "./modal.js";
 import { notice, solved } from "./notices.js";
 import { chooseDock, relabelSettings, settingsInput } from "./settings.js";
@@ -79,8 +79,8 @@ const paneWidth = () => parseFloat(root.style.getPropertyValue("--pane")) || und
 
 // asks the shared plan about the window as it is
 function around(ask) {
-  const now = new Around(innerWidth, innerHeight, parseFloat(getComputedStyle(root).fontSize) / 16,
-    root.dataset.dock === "top" ? 0 : $("dock").offsetWidth, innerHeight - $("stage").offsetHeight,
+  const now = new Around(pane.parentElement.clientWidth, innerHeight, parseFloat(getComputedStyle(root).fontSize) / 16,
+    root.dataset.dock === "top" ? 0 : $("dock").offsetWidth, $("stage").getBoundingClientRect().top + insets().bottom,
     beside, paneWidth(), !$("sync").hidden);
   try {
     return ask(now);
@@ -582,6 +582,30 @@ export function shell(actions) {
       focusPage();
     });
   }
+  // On iOS the keyboard shrinks only the visual viewport. Keep the paper still while the controls move up.
+  const viewport = window.visualViewport;
+  if (viewport && CSS.supports("-webkit-touch-callout", "none")) {
+    const keyboard = () => {
+      // zoomed in, the offset is where the user looks, and the height is rounded: a few pixels are no keyboard
+      const zoomed = Math.abs(viewport.scale - 1) > 0.01;
+      const seen = viewport.height * viewport.scale + (zoomed ? 0 : viewport.offsetTop);
+      const hidden = Math.round(document.body.clientHeight - seen);
+      if (hidden > 8) root.style.setProperty("--keyboard", hidden + "px");
+      else root.style.removeProperty("--keyboard");
+    };
+    // Upright on a phone Safari draws the page to the end of the screen. Its window begins below the clock and does not
+    // say how high that is, 20 px at least: the rest (up to 42) is page past the end, which nobody sees
+    const screenEnd = () => {
+      const phone = innerWidth < innerHeight && innerWidth === screen.width && innerWidth < 500;
+      if (phone) root.style.setProperty("--screen", screen.height - (insets().top > 0 ? 0 : 20) + "px");
+      else root.style.removeProperty("--screen");
+    };
+    window.addEventListener("resize", screenEnd);
+    screenEnd();
+    viewport.addEventListener("resize", keyboard);
+    viewport.addEventListener("scroll", keyboard);
+    keyboard();
+  }
   resizePane();
   navigation(!narrow.matches);
   narrow.onchange = () => {
@@ -646,7 +670,7 @@ export function shell(actions) {
     const [dock, style] = [$("dock"), getComputedStyle($("dock"))];
     const fits = horizontal()
       ? strip.scrollWidth <= dock.clientWidth - parseFloat(style.paddingLeft) * 2
-      : strip.scrollHeight <= dock.clientHeight - parseFloat(style.paddingTop) * 2;
+      : strip.scrollHeight <= dock.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
     $("previous").hidden = $("next").hidden = fits;
     // another side for the tools leaves the panel another width
     if (!$("sync").hidden) arrange();

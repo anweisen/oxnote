@@ -4,7 +4,20 @@
   font-display: swap;
 }
 /* colours, sizes, motion and the icons of this file: pkg/values.css, made from crates/oxnote-ui */
-:root { color-scheme: dark; }
+:root {
+  color-scheme: dark;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --clear-bottom: max(var(--safe-bottom), var(--keyboard, 0px));
+  /* how far the page goes on below the window, under Safari's floating address bar: to the end of the screen, and as far
+     as the bar leaves room beside it */
+  --beyond: 0px;
+  --under: 0px;
+  --safe-width: calc(100vw - var(--safe-left) - var(--safe-right));
+  --safe-height: calc(100dvh - var(--safe-top) - var(--clear-bottom));
+}
 :root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
 [hidden] { display: none !important; }
@@ -21,7 +34,7 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-h2, h3, h4, p, legend, fieldset, dialog { margin: 0; padding: 0; border: 0; font: inherit; }
+h2, h3, h4, p, dialog { margin: 0; padding: 0; border: 0; font: inherit; }
 a { color: var(--accent); }
 
 /* controls */
@@ -93,7 +106,7 @@ header {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px;
+  padding: calc(2px + var(--safe-top)) calc(6px + var(--safe-right)) 2px calc(6px + var(--safe-left));
   background: var(--rail);
   border-bottom: 1px solid var(--line);
 }
@@ -133,6 +146,7 @@ header svg { color: var(--dim); }
 #touch .glyph svg { color: inherit; }
 
 main {
+  margin-inline: var(--safe-left) var(--safe-right);
   flex: 1;
   min-height: 0;
   display: grid;
@@ -177,7 +191,8 @@ main {
 [data-dock]:not([data-dock="top"]) #dock {
   flex-direction: column;
   border: 0;
-  padding: 6px 3px;
+  padding: 6px 3px calc(6px + var(--clear-bottom) + var(--beyond));
+  margin-bottom: calc(-1 * var(--beyond));
   box-shadow: inset -1px 0 var(--line);
 }
 [data-dock="right"] #dock { box-shadow: inset 1px 0 var(--line) !important; }
@@ -191,7 +206,7 @@ main {
   .sample { writing-mode: vertical-rl; padding: 8px 0; }
   .sample span { display: grid; place-content: center; width: 1.125rem; height: 3rem; }
   .sample svg { transform: rotate(90deg); }
-  --list-most: min(50vw, 100vw - var(--dock) - var(--page-width));
+  --list-most: min(var(--safe-width) / 2, var(--safe-width) - var(--dock) - var(--page-width));
 }
 
 /* pages */
@@ -200,10 +215,11 @@ main {
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(var(--pane, var(--list-width)), var(--list-most, 50vw));
+  width: min(var(--pane, var(--list-width)), var(--list-most, calc(var(--safe-width) / 2)));
   min-width: 0;
   background: var(--rail);
   border-right: 1px solid var(--line);
+  margin-bottom: calc(-1 * var(--beyond));
   container: pane / inline-size;
 }
 /* open for a title alone: over the page, which keeps its size */
@@ -246,8 +262,8 @@ main {
   overflow: hidden auto;
   overscroll-behavior: contain;
   contain: strict;
-  padding: 0 6px;
-  scroll-padding-block: var(--row);
+  padding: 0 6px calc(var(--clear-bottom) + var(--beyond));
+  scroll-padding-block: var(--row) calc(var(--row) + var(--clear-bottom) + var(--beyond));
 }
 #tree > .rows { position: relative; overflow-anchor: none; }
 #row-size { position: absolute; top: 0; height: var(--row); visibility: hidden; }
@@ -421,9 +437,21 @@ main {
 #resize::after { content: ""; position: absolute; inset: 0 3px; transition: background 120ms ease 80ms; }
 #resize:is(:hover, .held)::after { background: var(--edge); }
 
+/* iOS: 100lvh ends in the middle of the floating bar, so shell.js says how high the screen is where the page has all of it */
+@supports (-webkit-touch-callout: none) {
+  :root {
+    overflow: hidden;
+    --under: calc(100lvh - 100dvh);
+    --beyond: max(0px, var(--screen, 100lvh) - 100dvh);
+  }
+  /* Keep focus from zooming the page when the keyboard opens. */
+  .field input, .entry input, #text-input { font-size: max(16px, var(--text)); }
+  header { position: sticky; top: 0; }
+}
+
 /* page */
 #stage, #over { grid-area: page; position: relative; }
-#stage { touch-action: none; -webkit-touch-callout: none; user-select: none; }
+#stage { margin-bottom: calc(-1 * var(--beyond)); touch-action: none; -webkit-touch-callout: none; user-select: none; }
 canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #text-input { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; resize: none; }
 #hint {
@@ -443,7 +471,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 }
 #hint strong, small { display: block; margin-block: 8px; }
 #hint strong { color: var(--fg); font-size: 1.25rem; font-weight: normal; }
-#over { pointer-events: none; overflow: hidden; contain: strict; }
+#over { margin-bottom: calc(var(--clear-bottom) - var(--under)); pointer-events: none; overflow: hidden; contain: strict; }
 #busy {
   position: absolute;
   inset: 0;
@@ -490,7 +518,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 #failed[hidden] { display: none; }
 #notices {
   position: absolute;
-  inset: auto 0 14px;
+  inset: auto 0 calc(14px + var(--under));
   max-height: var(--notices-height);
   overflow: auto;
   display: flex;
@@ -531,7 +559,8 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 .bar.on { opacity: 1; visibility: visible; transition: none; }
 .bar.cut { transition: none; }
 .bar.down { right: 3px; top: 3px; bottom: 12px; width: 7px; }
-.bar.across { bottom: 3px; left: 3px; right: 12px; height: 7px; }
+/* close above the floating bar, which leaves 16 px of the window free */
+.bar.across { bottom: calc(3px + max(0px, var(--under) - 12px)); left: 3px; right: 12px; height: 7px; }
 /* two moving pieces with round ends: any length without layout or a stretched end */
 .bar :is(b, i) { display: block; width: 100%; height: 100%; border-radius: 4px; }
 .bar b { overflow: hidden; }
@@ -548,7 +577,8 @@ aside {
   overscroll-behavior: contain;
   background: var(--panel);
   border-left: 1px solid var(--line);
-  padding: 0 14px 14px;
+  padding: 0 14px calc(14px + var(--clear-bottom) + var(--beyond));
+  margin-bottom: calc(-1 * var(--beyond));
   overflow-wrap: anywhere;
 }
 /* what the shared plan says, set by shell.js */
@@ -577,6 +607,7 @@ aside h2 button { color: var(--dim); }
 
 /* dialogs */
 dialog {
+  inset: var(--safe-top) var(--safe-right) var(--clear-bottom) var(--safe-left);
   color: var(--fg);
   background: transparent;
   max-width: none;
@@ -598,7 +629,7 @@ dialog[open]::backdrop { transition: opacity 160ms var(--ease-out); }
   box-shadow: 0 0 0 1px var(--line), var(--lift);
   overflow: hidden;
 }
-#settings { margin: auto; width: min(50rem, 100vw - 48px); height: min(36rem, 100dvh - 48px); }
+#settings { margin: auto; width: min(50rem, var(--safe-width) - 48px); height: min(36rem, var(--safe-height) - 48px); }
 #settings .window {
   height: 100%;
   display: grid;
@@ -661,8 +692,6 @@ dialog[open]::backdrop { transition: opacity 160ms var(--ease-out); }
   min-width: 0;
 }
 .setting:not(.first) { border-top: 1px solid var(--line); }
-/* a legend takes part in the grid only when it floats */
-.setting legend { float: left; }
 .setting p { grid-column: 1; color: var(--dim); font-size: .75rem; margin-top: 2px; overflow-wrap: anywhere; }
 .setting > :is(.choice, .plain, .keys) { grid-column: 2; grid-row: 1 / span 2; }
 .setting.stacked > div { grid-column: 1 / -1; margin-top: 10px; }
@@ -746,8 +775,8 @@ kbd {
 #shortcuts .about { padding: 0 14px 6px; color: var(--dim); font-size: .75rem; }
 #shortcuts .setting { padding-block: 7px; }
 #no-setting { color: var(--dim); padding: 24px 0; text-align: center; }
-#ask { margin: auto; width: min(24rem, 100vw - 32px); }
-#ask .window { padding: 18px; max-height: calc(100dvh - 32px); overflow: auto; }
+#ask { margin: auto; width: min(24rem, var(--safe-width) - 32px); }
+#ask .window { padding: 18px; max-height: calc(var(--safe-height) - 32px); overflow: auto; }
 .answers button { white-space: normal; max-width: 100%; }
 #ask h2 { font-size: 1rem; overflow-wrap: anywhere; }
 #ask p { color: var(--dim); margin: 6px 0 18px; }
@@ -760,9 +789,9 @@ kbd {
   margin: 0;
   padding: 4px;
   border: 0;
-  min-width: min(12.5rem, 100vw - 16px);
-  max-width: min(22rem, 100vw - 16px);
-  max-height: calc(100dvh - 16px);
+  min-width: min(12.5rem, var(--safe-width) - 16px);
+  max-width: min(22rem, var(--safe-width) - 16px);
+  max-height: calc(var(--safe-height) - 16px);
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: 9px;
@@ -793,7 +822,7 @@ kbd {
 #menu .danger svg { color: inherit; }
 #menu .name { padding: 5px 9px; color: var(--dim); overflow-wrap: anywhere; }
 #menu .say { padding: 8px 10px; display: flex; gap: 10px; align-items: start; }
-#menu:has(.say) { width: min(19rem, 100vw - 16px); }
+#menu:has(.say) { width: min(19rem, var(--safe-width) - 16px); }
 #menu .say > div { min-width: 0; }
 #menu .say strong { display: block; color: var(--fg); }
 #menu .say p { color: var(--dim); margin-top: 3px; white-space: normal; overflow-wrap: anywhere; }
@@ -837,7 +866,7 @@ kbd {
     position: absolute;
     grid-area: auto;
     inset: 0 auto 0 0;
-    width: var(--drawer-width);
+    width: min(100%, var(--drawer-width));
     z-index: 3;
     box-shadow: var(--lift);
   }
@@ -849,7 +878,7 @@ kbd {
   #more { display: inline-flex; }
   .commands > :not(#undo, #redo) { display: none; }
   header:has(#save:enabled) #more svg { color: var(--accent); }
-  #settings { margin: 0; width: 100vw; height: 100dvh; }
+  #settings { margin: 0; width: var(--safe-width); height: var(--safe-height); }
   #settings .window {
     border-radius: 0;
     box-shadow: none;
@@ -859,8 +888,8 @@ kbd {
   #settings .field { margin: 8px 0 8px 10px; }
   #settings-path { display: none; }
   #categories {
-    flex-direction: row;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     padding: 0 10px 8px;
   }
   #options { padding: 16px 14px; }
@@ -871,6 +900,17 @@ kbd {
   .setting-option { grid-template-columns: 14px minmax(0, 1fr); }
   .setting-option { row-gap: 0; align-content: center; padding-block: 8px; }
   .opt-desc { grid-column: 2; }
+}
+/* a phone on its side: the two columns stay, the space around the window goes */
+@media (height <= 30rem) {
+  #settings { margin: 0; width: var(--safe-width); height: var(--safe-height); }
+  #settings .window { border-radius: 0; box-shadow: none; }
+  #settings .side { overflow: auto; overscroll-behavior: contain; }
+}
+/* Settings have the whole window: Safari cuts a dialog off at its end, and the page must not show below */
+@media (width <= 42rem), (height <= 30rem) {
+  :root:has(#settings[open]) #canvas { visibility: hidden; }
+  #settings::backdrop { background: transparent; }
 }
 @media (width < 22.5rem) {
   .commands { display: none; }

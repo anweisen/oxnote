@@ -222,3 +222,35 @@ Done: Undo and Redo are off, on desktop and web, while there is nothing to undo 
 ### M25-5 Field, list row, dialog
 
 Status: open. The desktop gets a text field with input methods; a sample list works in the gallery.
+
+### M25-6 The edges of the screen in Safari (user, 2027-01-01)
+
+Status: in progress, device checks open. On the iPhone the paper stopped above the floating address bar and the header
+below the clock. The page, the page list, the sync panel and tools at the side now go on to the end of the screen, and what they hold
+scrolls clear of the bar. Measured on an iPhone 12 mini (812 high): the window begins below the clock (50) with a top
+inset of 0, `100dvh` is 664, `100lvh` 704, so that it ends in the middle of the bar. Buttons, menus, notices and panels stay inside the safe area. The screen keyboard and the bottom inset count
+once, also when the keyboard opens or closes while the page is zoomed in. Desktop and native hosts do not use the web
+viewport.
+
+Settings on a phone (web; the desktop has another layout and is not affected): WebKit put the headings of three settings
+on the line above them, because it leaves a `legend` out of a grid. They are headings like the others now. The
+categories stand two by two, and on a phone on its side the two columns use the whole safe area.
+
+Checked with simulated insets and keyboard in Chromium (`web/test/shell.js`) and by hand in WebKit for Linux, which has
+neither the floating bar nor the iOS rules of `shell.css`. To check on an iPhone, in Safari and from the Home Screen:
+
+- the page reaches the end of the screen, also with the page list, the sync panel or Settings open;
+- the end of a page can be scrolled clear of the address bar;
+- the keyboard, and turning the phone with it open;
+- Home Screen only: the colour of the clock, and whether settings and notebooks of Safari are there.
+
+Open:
+
+- Text edited low on the page can lie behind the screen keyboard (older than this item): the paper stays still and
+  nothing moves the caret into sight. Move the view just far enough, without a new size of the canvas. iPad and Android
+  browsers too; the desktop has no screen keyboard of its own.
+- The address bar gets small only when the document scrolls, which it never does here (user, 2027-01-01). Idea under test
+  on the iPhone: while one finger moves the page, Safari scrolls the document until the bar is small, and the same way
+  moves the page. Never while a finger draws. Only for iOS Safari: from the Home Screen there is no bar, and Android and
+  the desktop are to be looked at if it works.
+- Tooltips ignore the insets (`hints.js`). Only a mouse or pen on a phone with a cutout would show it.
