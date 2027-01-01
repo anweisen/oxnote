@@ -98,6 +98,9 @@ header {
   border-bottom: 1px solid var(--line);
 }
 header svg { color: var(--dim); }
+/* faded by colour: with an opacity the next picture of the header, and the stroke in it, took 7 ms longer (M25-3) */
+:is(#undo, #redo):disabled { opacity: 1; }
+:is(#undo, #redo):disabled svg { color: color-mix(in srgb, var(--dim) 48%, var(--rail)); }
 .commands { display: flex; align-items: center; min-width: 0; }
 #save { font-variant-numeric: tabular-nums; }
 #save:enabled svg { color: var(--accent); }

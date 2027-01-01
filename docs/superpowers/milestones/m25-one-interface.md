@@ -70,6 +70,25 @@ it, the same mistakes on both had been found by pressing every control):
   panel leaves nothing of the window beside it.
 - The sync panel of the desktop has a button to close it, as the web's has.
 
+Speed of the pen with it (web and desktop, a page with few strokes and one with 20,000, before and after interleaved):
+no difference is left. A sample of the pen takes 22 ms on the web and 23 ms on the desktop, as before. Undo turning on
+with a stroke had cost the web two things, both repaired:
+
+- The picture of the stroke waited for the button to be painted anew: 14 ms more for the first stroke to undo (20 to
+  35 ms). After a lift the buttons now change in the frame after the stroke's.
+- Their fading by opacity made the next picture with a change in the header slower: 35 to 42 ms, for one lift after Undo
+  had turned on, with the processor slowed 6 times. They are faded by colour now and look the same.
+
+| The pen is lifted, median ms before / after | web, few strokes | web, 20,000 | desktop, few strokes | desktop, 20,000 |
+| --- | ---: | ---: | ---: | ---: |
+| any stroke | 27 / 30 | 429 / 429 | 20 / 19 | 29 / 29 |
+| the first stroke to undo | 21 / 21 | 413 / 418 | 16 / 16 | 34 / 33 |
+| any stroke, processor slowed 6 times | 33 / 33 | 468 / 460 | | |
+| the first to undo, slowed 6 times | 21 / 22 | 453 / 449 | | |
+
+All of these are within the distance of two equal builds (up to 6 ms with few strokes, 21 ms with 20,000). Unclear: 0.3 ms
+more work for the first stroke to undo on the web at full speed, where equal builds are 0.2 ms apart.
+
 Still to decide once here:
 
 - **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of

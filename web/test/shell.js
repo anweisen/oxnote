@@ -566,6 +566,41 @@ const cases = {
     await is(false, "stage", "its row had the focus, and a click opened the panel");
   },
 
+  async "the picture of a stroke does not wait for Undo to be painted anew"(page, { pickFolder, notebook, penStroke }) {
+    await pickFolder(page, notebook);
+    await page.evaluate(() => {
+      window.oxnote.setTool("pen");
+      const [log, viewer, undo] = [window.__log = [], window.oxnote.viewer(), document.getElementById("undo")];
+      const draw = viewer.frame.bind(viewer);
+      viewer.frame = (...a) => {
+        // what is drawn has the whole stroke in it
+        if (viewer.can_undo()) log.push("stroke");
+        return draw(...a);
+      };
+      new MutationObserver(() => log.push(undo.disabled ? "off" : "on")).observe(undo, { attributeFilter: ["disabled"] });
+    });
+    await penStroke(page, 0.4, 0.4);
+    await page.waitForFunction(() => !document.getElementById("undo").disabled);
+    const log = await page.evaluate(() => window.__log);
+    assert.equal(log[0], "stroke", log.join());
+    assert.deepEqual(log.filter((what) => what !== "stroke"), ["on"], log.join());
+  },
+
+  // an opacity makes a layer of its own, and every picture with a change in the header takes longer
+  async "Undo and Redo that are off are faded by their colour"(page) {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      const [undo, redo, on] = await page.evaluate(() => ["undo", "redo", "settings-button"].map((id) => {
+        const button = document.getElementById(id);
+        const { color } = getComputedStyle(button.querySelector("svg"));
+        return { off: button.disabled, opacity: getComputedStyle(button).opacity, color };
+      }));
+      assert.deepEqual([undo.off, redo.off, undo.opacity, redo.opacity], [true, true, "1", "1"], colorScheme);
+      assert.equal(undo.color, redo.color, colorScheme);
+      assert.notEqual(undo.color, on.color, colorScheme);
+    }
+  },
+
   async "the Sync button is named on a narrow window"(page, { pickFolder, notebook }) {
     await pickFolder(page, notebook);
     await page.setViewportSize({ width: 360, height: 800 });
