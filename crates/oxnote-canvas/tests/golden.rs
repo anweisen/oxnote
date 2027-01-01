@@ -2419,6 +2419,120 @@ fn cache_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> (Page, Block) 
   (p, ink)
 }
 
+/// A target of another size keeps what is drawn: a smaller one draws nothing of the page, a larger one only what comes
+/// into sight, and both look like the page drawn at that size. What is drawn into it later does too.
+#[test]
+fn another_size_draws_only_what_comes_into_sight() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut with_highlighter, _) = cache_page(&mut nb, &mut store);
+  with_highlighter.background = Some(oxnote_core::PageBackground {
+    color: Some(Color::rgb(250, 244, 220)),
+    lines: None,
+  });
+  let mut plain = with_highlighter.clone();
+  for block in &mut plain.blocks {
+    if let BlockContent::Ink(ink) = &mut block.content {
+      ink.strokes.truncate(1);
+    }
+  }
+  let (_, _, _, _, wet) = incremental_scene();
+  for (what, p) in [("highlighter", &with_highlighter), ("no highlighter", &plain)] {
+    for origin in [Point::ZERO, Point::new(7.3, 4.1)] {
+      let fresh = |size, wet: &[Stroke]| {
+        let mut canvas = plain_canvas(&gpu);
+        canvas.set_page(d, q, p, &nb, &store);
+        canvas.set_wet(d, q, wet);
+        render_to_rgba(d, q, &mut canvas, &view(size, 1.0, origin))
+      };
+      let mut canvas = plain_canvas(&gpu);
+      canvas.set_page(d, q, p, &nb, &store);
+      let mut old = (160, 120);
+      render_to_rgba(d, q, &mut canvas, &view(old, 1.0, origin));
+      let renders = canvas.page_renders();
+      // narrower, wider, higher, both, narrower and higher, wider and lower, both smaller
+      for size in [
+        (90, 120),
+        (150, 120),
+        (150, 170),
+        (230, 190),
+        (120, 210),
+        (240, 140),
+        (100, 100),
+      ] {
+        let what = format!("{what} from {origin:?}, {old:?} to {size:?}");
+        let before = canvas.patched_px();
+        let got = render_to_rgba(d, q, &mut canvas, &view(size, 1.0, origin));
+        assert_close(&got, &fresh(size, &[]), 1, &what);
+        let kept = old.0.min(size.0) * old.1.min(size.1);
+        assert_eq!(
+          canvas.patched_px() - before,
+          u64::from(size.0 * size.1 - kept),
+          "{what}"
+        );
+        old = size;
+      }
+      assert_eq!(canvas.page_renders(), renders, "{what}: never all of the page");
+      // grown once more, so that text and layer are of two parts
+      let size = (240, 200);
+      render_to_rgba(d, q, &mut canvas, &view(size, 1.0, origin));
+      canvas.set_wet(d, q, std::slice::from_ref(&wet));
+      let got = render_to_rgba(d, q, &mut canvas, &view(size, 1.0, origin));
+      assert_close(&got, &fresh(size, std::slice::from_ref(&wet)), 1, "a highlighter on it");
+      canvas.set_wet(d, q, &[]);
+      let got = render_to_rgba(d, q, &mut canvas, &view(size, 1.0, origin));
+      assert_close(&got, &fresh(size, &[]), 1, "without it again");
+      assert_eq!(canvas.page_renders(), renders, "{what}: nor for the highlighter");
+      // another place of the page is another picture
+      let moved = View {
+        origin: Point::new(origin.x + 20.0, origin.y),
+        ..view((200, 200), 1.0, origin)
+      };
+      render_to_rgba(d, q, &mut canvas, &moved);
+      assert_eq!(canvas.page_renders(), renders + 1, "{what}: moved and resized at once");
+    }
+  }
+}
+
+/// A PDF page that comes into sight at the edge, or leaves it, has nothing else drawn again.
+#[test]
+fn another_size_keeps_the_page_beside_a_pdf_page_that_comes_or_goes() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, mut p, bytes) = pdf_notebook();
+  p.blocks
+    .push(Block::new(Point::new(900.0, 10.0), p.blocks[0].content.clone()));
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let settled = |canvas: &mut Canvas, size| {
+    let v = view(size, 1.0, Point::ZERO);
+    loop {
+      let got = render_to_rgba(d, q, canvas, &v);
+      if fulfill_pdf(canvas, file.as_ref()) == 0 {
+        return got;
+      }
+    }
+  };
+  let fresh = |size| {
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    settled(&mut canvas, size)
+  };
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  // both pages, so that their tiles are there
+  let (both, one) = ((1400, 200), (150, 200));
+  settled(&mut canvas, both);
+  let renders = canvas.page_renders();
+  for size in [one, both, (220, 260), (140, 200), both] {
+    let got = settled(&mut canvas, size);
+    let second = canvas.frame_stats().pdf_uploads;
+    assert_eq!(second, 0, "its tile is there already");
+    assert_close(&got, &fresh(size), 1, &format!("{size:?}"));
+    assert_eq!(canvas.page_renders(), renders, "{size:?}: only the strip");
+  }
+}
+
 /// A frame drawn from the cached page with new wet ink is exactly the frame a fresh canvas renders.
 #[test]
 fn cached_frame_equals_full_render() {

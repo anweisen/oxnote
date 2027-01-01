@@ -503,6 +503,12 @@ struct Layer {
   size: (u32, u32),
 }
 
+/// Drawn, then shown, and copied into another one when the size changes.
+const CARRIED: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+  .union(wgpu::TextureUsages::TEXTURE_BINDING)
+  .union(wgpu::TextureUsages::COPY_SRC)
+  .union(wgpu::TextureUsages::COPY_DST);
+
 /// Offscreen copy of everything below the overlays (`delta`, `wet`), at the target's size and format.
 struct PageCache {
   texture: wgpu::Texture,
@@ -512,6 +518,8 @@ struct PageCache {
   key: Option<PageKey>,
   /// The part of the texture that holds it.
   drawn: PixelRect,
+  /// The images and PDF tiles in it, with their places on the page.
+  pictures: Vec<(Rect, u64)>,
 }
 
 /// Everything the page picture depends on. Content still to come is not part of it: the picture stays good until
@@ -869,7 +877,7 @@ fn layer(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: (u32, u32)
     sample_count: 1,
     dimension: wgpu::TextureDimension::D2,
     format: HIGHLIGHTER_FORMAT,
-    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    usage: CARRIED,
     texture_binding_view_dimension: None,
     view_formats: &[],
   });
@@ -3302,7 +3310,7 @@ impl Renderer {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: self.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: CARRIED,
         texture_binding_view_dimension: None,
         view_formats: &[],
       });
@@ -3321,6 +3329,7 @@ impl Renderer {
         size,
         key: None,
         drawn: [0, 0, size.0, size.1],
+        pictures: Vec::new(),
       });
     }
     self
@@ -3329,6 +3338,118 @@ impl Renderer {
       .expect("page cache")
       .texture
       .create_view(&Default::default())
+  }
+
+  /// Where only the size of the view changed, takes the picture of the page over into a cache of the new size and draws
+  /// no more than what came into sight. Gives whether it drew something.
+  #[allow(clippy::too_many_arguments)]
+  fn carry_over(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    key: PageKey,
+    scene: Option<&Scene>,
+    fonts: &mut Fonts,
+    pdf: &[Vec<(Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
+    part: PixelRect,
+  ) -> bool {
+    let size = (key.view.size_px.0.max(1), key.view.size_px.1.max(1));
+    let view = key.view;
+    let same = |old: PageKey| {
+      let view = View {
+        size_px: view.size_px,
+        ..old.view
+      };
+      // a picture at the edge that came or went changes nothing of the rest
+      PageKey {
+        view,
+        pictures: key.pictures,
+        ..old
+      } == key
+    };
+    let highlighter = self.highlighted(scene);
+    let whole_layer = |cache: &PageCache| match highlighter {
+      true => self.layer_drawn && self.layer.as_ref().is_some_and(|l| l.size == cache.size),
+      false => true,
+    };
+    let kept = |c: &PageCache| c.size != size && c.key.is_some_and(same) && whole_layer(c);
+    if !self.cache.as_ref().is_some_and(kept) || !self.staged.is_empty() {
+      return false;
+    }
+    let cache = self.cache.as_ref().expect("page cache");
+    let Some(mut done) = overlap(cache.drawn, [0, 0, size.0, size.1]) else {
+      return false;
+    };
+    let pictures = self.placed(scene, pdf, images);
+    let area = cull_rect(&view, page_rect(&view, done));
+    let in_it = |p: &&(Rect, u64)| intersects(p.0, area);
+    if !cache.pictures.iter().filter(in_it).eq(pictures.iter().filter(in_it)) {
+      return false;
+    }
+    let right = (part[2] > done[2]).then(|| [done[2], 0, part[2] - done[2], done[3]]);
+    let below = (part[3] > done[3]).then(|| [0, done[3], done[2].max(part[2]), part[3] - done[3]]);
+    let strips: Vec<_> = [right, below].into_iter().flatten().collect();
+    // a smaller one only loses pixels
+    let steps = strips
+      .iter()
+      .copied()
+      .map(Some)
+      .chain(strips.is_empty().then_some(None));
+    for strip in steps {
+      let old = self.cache.take().expect("page cache");
+      let old_layer = self.layer.take_if(|_| highlighter);
+      let target = self.cache(device, size);
+      let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("oxnote resize"),
+      });
+      if let Some(strip) = strip {
+        self.render_page(
+          device,
+          queue,
+          &mut encoder,
+          &target,
+          &view,
+          scene,
+          fonts,
+          pdf,
+          images,
+          strip,
+          part,
+          false,
+        );
+      }
+      // after the pass, which clears all of its target
+      let mut copy = |from: &wgpu::Texture, to: &wgpu::Texture| {
+        let extent = wgpu::Extent3d {
+          width: done[2],
+          height: done[3],
+          depth_or_array_layers: 1,
+        };
+        encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), extent);
+      };
+      copy(&old.texture, &self.cache.as_ref().expect("page cache").texture);
+      if let Some(old) = old_layer {
+        let layer = sized_layer(&mut self.layer, device, &self.composite_layout, size);
+        copy(old.view.texture(), layer.view.texture());
+      }
+      queue.submit([encoder.finish()]);
+      if let Some(strip) = strip {
+        self.page_patches += 1;
+        self.patched_px += u64::from(strip[2]) * u64::from(strip[3]);
+        done = joined(done, strip);
+      }
+      let cache = self.cache.as_mut().expect("page cache");
+      (cache.key, cache.drawn) = (Some(key), done);
+    }
+    self.cache.as_mut().expect("page cache").pictures = pictures;
+    !strips.is_empty()
+  }
+
+  /// Whether the page has highlighter ink, added or in progress too, and so a layer of it.
+  fn highlighted(&self, scene: Option<&Scene>) -> bool {
+    let page = self.page.as_ref().filter(|_| scene.is_some());
+    page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter())
   }
 
   /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers;
@@ -3388,6 +3509,7 @@ impl Renderer {
     let part = self
       .part
       .map_or(full, |(w, h)| [0, 0, w.clamp(1, size.0), h.clamp(1, size.1)]);
+    let grown = dirty.is_none() && self.carry_over(device, queue, key, scene, fonts, pdf, images, part);
     let cached = self.cache.as_ref().filter(|c| c.size == size);
     // why to draw it again
     let redraw = match cached.and_then(|c| Some((c.key?, c.drawn))) {
@@ -3409,7 +3531,7 @@ impl Renderer {
     }
     let uploaded = std::mem::take(&mut self.uploaded);
     self.frame = FrameStats {
-      redraw: redraw.or(patch).map(|(_, why)| why),
+      redraw: redraw.or(patch).map(|(_, why)| why).or(grown.then_some("size")),
       patch: patch.is_some(),
       image_upload_bytes: uploaded.images,
       pdf_upload_bytes: uploaded.pdf,
@@ -3440,6 +3562,7 @@ impl Renderer {
         pdf,
         images,
         clip,
+        clip,
         patch,
       );
       if patch {
@@ -3447,8 +3570,9 @@ impl Renderer {
         self.patched_px += u64::from(clip[2]) * u64::from(clip[3]);
       } else {
         self.page_renders += 1;
+        let pictures = self.placed(scene, pdf, images);
         let cache = self.cache.as_mut().expect("page cache");
-        (cache.key, cache.drawn) = (Some(key), clip);
+        (cache.key, cache.drawn, cache.pictures) = (Some(key), clip, pictures);
       }
     }
     self.fill_levels(queue, self.shape_stats.level);
@@ -3516,7 +3640,7 @@ impl Renderer {
       timer.submitted();
     }
     // a patch draws the glyphs prepared for the page
-    if redraw.is_some() {
+    if redraw.is_some() || grown {
       self.atlas.trim();
     }
   }
@@ -3621,6 +3745,31 @@ impl Renderer {
     hash.finish()
   }
 
+  /// As [`Self::pictures`], each by itself with its place on the page.
+  fn placed(
+    &self,
+    scene: Option<&Scene>,
+    pdf: &[Vec<(Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
+  ) -> Vec<(Rect, u64)> {
+    let one = |drawn: &dyn Fn(&mut DefaultHasher)| {
+      let mut hash = DefaultHasher::new();
+      drawn(&mut hash);
+      hash.finish()
+    };
+    let tiles = pdf
+      .iter()
+      .enumerate()
+      .flat_map(|(i, tiles)| tiles.iter().map(move |t| (i, t)));
+    let tiles = tiles.filter(|(_, (_, key))| self.pdf_tiles.get(key).is_some());
+    let tiles = tiles.map(|(i, (rect, key))| (*rect, one(&|h| (i, key).hash(h))));
+    let images = scene.iter().flat_map(|s| s.images.iter().zip(images).enumerate());
+    let images = images.filter(|(_, (_, key))| key.is_some());
+    tiles
+      .chain(images.map(|(i, (q, key))| (q.rect, one(&|h| (i, key).hash(h)))))
+      .collect()
+  }
+
   /// The texture image `i` of the scene draws, `None` while it has none; `images` as in [`Self::render`].
   fn image<'a>(
     &'a self,
@@ -3652,7 +3801,7 @@ impl Renderer {
 
   /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands, drawn within
   /// `clip` and skipped where they lie outside of it. A `patch` keeps the rest of `target`, which shows the same page
-  /// at the same view.
+  /// at the same view, and draws the text prepared before; else that of `shown` is prepared, for patches to come.
   #[allow(clippy::too_many_arguments)]
   fn render_page(
     &mut self,
@@ -3666,6 +3815,7 @@ impl Renderer {
     pdf: &[Vec<(Rect, PdfTileKey)>],
     images: &[Option<ImageKey>],
     clip: PixelRect,
+    shown: PixelRect,
     patch: bool,
   ) {
     let area = page_rect(view, clip);
@@ -3711,6 +3861,7 @@ impl Renderer {
     // glyphon prepares per batch; one renderer per text command keeps the page's z-order
     let mut text_batches = 0;
     if let Some(scene) = scene.filter(|_| !patch) {
+      let shown = page_rect(view, shown);
       for cmd in &scene.cmds {
         let Cmd::Text(range) = cmd else { continue };
         if self.text.len() <= text_batches {
@@ -3723,7 +3874,7 @@ impl Renderer {
         }
         let areas = scene.texts[range.clone()]
           .iter()
-          .filter(|t| intersects(t.rect(), area))
+          .filter(|t| intersects(t.rect(), shown))
           .map(|t| TextArea {
             buffer: &t.buffer,
             left: (t.origin.x - view.origin.x) * k,
@@ -3765,11 +3916,10 @@ impl Renderer {
         self.level_windows(device, 1);
       }
     }
-    let page = self.page.as_ref().filter(|_| scene.is_some());
     let cull = cull_rect(view, area);
     let runs = scene.map_or(&[][..], |s| &s.highlighter_runs);
     let inked_runs: Vec<Run> = runs.iter().filter(|r| intersects(r.bounds, cull)).cloned().collect();
-    let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
+    let has_highlighter = self.highlighted(scene);
     if !has_highlighter {
       self.layer_drawn = false;
       self.lift_layer = None;
