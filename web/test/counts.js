@@ -27,7 +27,7 @@ const LIMITS = {
   "new name": { most: [98, 60, 3220, 421000, LIST, LIST, 12, 18], rises: SENT, grows: SENT },
   "new page": { most: [75, 60, 3221, 421100, LIST, LIST, 3, 6], rises: SENT, grows: SENT },
   menu: { most: [25, 60, 0, 0, 0, 0, 6, 12], rises: ["layouts"] },
-  "resize inside": { most: [130, 120, 0, 0, 0, 0, 26, 40], rises: ["layouts", "styles"] },
+  "resize inside": { most: [119, 120, 0, 0, 0, 0, 26, 37], rises: ["layouts", "styles"] },
   "resize over": { most: [119, 120, 0, 0, 0, 0, 28, 30], rises: ["layouts", "styles"] },
 };
 
@@ -59,6 +59,28 @@ function many(pages) {
     }
   }
   return log(ops);
+}
+
+// No time passes inside a call into the viewer. It lays out a page for a few milliseconds and then goes on in another
+// call and another frame, so a slow machine would make more of them for the same work. Work done twice still counts.
+async function stopClock(page) {
+  await page.evaluate(async () => {
+    const now = performance.now.bind(performance);
+    let stopped = null;
+    performance.now = () => stopped ?? now();
+    const { prototype } = (await import("./pkg/oxnote_web.js")).Viewer;
+    for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(prototype))) {
+      if (typeof value !== "function" || name === "constructor") continue;
+      prototype[name] = function (...a) {
+        stopped = now();
+        try {
+          return value.apply(this, a);
+        } finally {
+          stopped = null;
+        }
+      };
+    }
+  });
 }
 
 // Counts from now on. The free functions of the module are not seen: nothing can be put around an export
@@ -184,6 +206,7 @@ async function measure(page, notebook, pages) {
   await page.evaluate((files) => {
     window.__oxnoteFs.seed(files.map(({ path, text }) => ({ path, bytes: new TextEncoder().encode(text) })));
   }, files);
+  await stopClock(page);
   await watch(page);
   await page.click("label:has(#pick-folder)");
   await page.waitForFunction((n) => window.__counts.treeRows === n, pages + 220);
@@ -286,6 +309,11 @@ async function measure(page, notebook, pages) {
     const [tree, row] = [document.getElementById("tree"), document.getElementById("row-size")];
     return Math.ceil(tree.clientHeight / row.getBoundingClientRect().height) + 7;
   });
+  // What is left of the actions before would count too, on some machines more often than on others: the buttons that
+  // move through under the pointer, and the scroll bars, which are placed anew with each size until they fade
+  await page.mouse.move(x, y);
+  await page.waitForFunction(() => !document.querySelector("#over .on"));
+  await quiet(page);
   const wide = await layout();
   await count("resize inside", () => widths(1194));
   assert.equal(await layout(), wide, "the layout stays");
