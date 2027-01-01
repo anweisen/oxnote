@@ -37,7 +37,7 @@ impl Viewer {
     self.redraw = true;
   }
 
-  /// Whether a press on the page only closed the list that lay over it.
+  /// Closes the list that lies over the page, for a press on the page or for what opens one. Whether there was one.
   pub(super) fn press_closes_drawer(&mut self, cx: &mut Context<Self>) -> bool {
     let over = self.around.plan.list.is_over();
     if over {

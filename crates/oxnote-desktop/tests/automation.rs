@@ -5942,6 +5942,69 @@ fn a_list_that_goes_for_a_panel_hands_the_focus_on() {
   stop(app, c);
 }
 
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_page_opened_by_a_key_closes_the_drawer_and_no_list_beside() {
+  let dir = TempDir::new("drawer-enter");
+  let notebook = dir.join("n.oxnote");
+  let mut nb = Notebook::new("N");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![ink_page(3), Page::new("b"), Page::new("c")],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let is = |c: &mut Client, page: &str, list: bool, focus: &str, when: &str| {
+    let s = state(c);
+    assert_eq!(
+      [&s["page"], &s["list"], &s["focus"]],
+      [&json!(page), &json!(list), &json!(focus)],
+      "{when}"
+    );
+  };
+  // beside the page one goes on through the list
+  shell_key(&mut c, "shift-tab");
+  shell_key(&mut c, "home");
+  shell_key(&mut c, "down");
+  for page in ["b", "c"] {
+    shell_key(&mut c, "down");
+    press_button(&mut c, "enter");
+    is(&mut c, page, true, "tree", "beside the page");
+  }
+  c.ok(json!({"cmd": "resize", "width": 500.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let nav = state(&mut c)["nav_button"].clone();
+  for (keys, page) in [
+    (&["up", "enter"][..], "b"),
+    (&["enter"], "b"),
+    (&["down", "space"], "c"),
+  ] {
+    shell_click(&mut c, &nav);
+    shell_key(&mut c, "escape");
+    press_button(&mut c, "enter");
+    assert_eq!(
+      [&state(&mut c)["list"], &state(&mut c)["focus"]],
+      [&json!(true), &json!("tree")]
+    );
+    for key in keys {
+      press_button(&mut c, key);
+    }
+    is(&mut c, page, false, "viewer", &format!("{keys:?} in the drawer"));
+  }
+  // the keys are for the page now
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let strokes = state(&mut c)["strokes"].clone();
+  pen_stroke(&mut c, json!({}));
+  assert_ne!(state(&mut c)["strokes"], strokes);
+  shell_key(&mut c, "ctrl-z");
+  assert_eq!(state(&mut c)["strokes"], strokes);
+  stop(app, c);
+}
+
 /// Presses the last button of the window: the one that dismisses the lowest message.
 fn dismiss_last(c: &mut Client) {
   shell_key(c, "shift-tab");

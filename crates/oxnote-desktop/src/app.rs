@@ -4939,6 +4939,7 @@ impl Viewer {
             return false;
           }
           self.select(Some(id), cx);
+          self.press_closes_drawer(cx);
           return true;
         } else if branch {
           tree.disclose(kind);

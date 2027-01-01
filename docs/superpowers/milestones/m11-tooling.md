@@ -1,6 +1,6 @@
 # M11 Tooling
 
-Status: in progress (closed 2026-12-07, reopened 2026-12-22 for M11-6 and M11-7).
+Status: in progress (closed 2026-12-07, reopened 2026-12-22 for M11-6 and M11-7; M11-8 to M11-10 open).
 
 Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo rules (style,
 private names, crate layers) are checked by machines instead of remembered. No new dependencies without the user's OK
@@ -221,3 +221,23 @@ the folder is refused and Save is off. Opening, dropping a file, a stroke of the
 by their state too, no longer by a fixed time.
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
+
+### M11-10 The canvas tests died once with SIGSEGV on Ubuntu
+
+Status: open (2027-01-01). Seen once; the cause is not known.
+
+What is known, from CI run 53059640820, attempt 1, commit `d402b287`, job "rust (ubuntu-latest, canvas)":
+
+- `cargo test -p oxnote-canvas --locked` with `OXNOTE_REQUIRE_GPU=1`: the process of `--lib` ended with "signal: 11,
+  SIGSEGV: invalid memory reference". No assertion failed and no test is named.
+- Of 181 tests 136 had reported `ok`. The last was `scene::tests::missing_image_and_file_box` at 00:07:22.33 UTC, the
+  process was gone at 00:07:24.70. Tests run side by side, so the last name is not the one to blame.
+- Image `ubuntu-26.04` 20261220.41.1, `mesa-vulkan-drivers` 26.2.4-1ubuntu1~26.04.1 (llvmpipe). All other jobs of the run
+  were green, those of the canvas on Windows and macOS too.
+- Nothing in `crates/oxnote-canvas` changed between `92f322b4` and that commit. In `Cargo.lock` only `oxnote-ui` got
+  `serde_json`, for its tests.
+
+To do, apart from M25: run the same tests many times with this version of Mesa, with threads and with
+`--test-threads=1`, and keep a core file with its backtrace, to learn which test it is and whether the fault is in the
+driver, in wgpu or in our code. Until then a new case is added here with its run, and a green second attempt does not
+close this.
