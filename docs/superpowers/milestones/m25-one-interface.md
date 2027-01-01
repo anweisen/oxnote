@@ -63,41 +63,44 @@ beside the page, over it or closed:
 - Desktop, where the picture of the page is copied into the window (Linux, macOS): the page is not drawn while a panel
   hides all of it, but once when the panel goes. Before that, each step of the window with Settings open drew a page
   that nobody saw. Windows draws as before, not measured. Web: the browser keeps the canvas, no difference measured.
+- The page cache of the canvas (`carry_over` in `oxnote-canvas/src/render.rs`, so on every platform) outlives a change
+  of the size. A smaller target draws nothing of the page, a larger one the strip that comes into sight, in the same
+  frame. Before that, the page was drawn whole at each step, and with the list over it, it is up to 248 px wider than it
+  was beside the list: 4 ms more on the desktop from 600 to 640 px with 20,000 strokes. All of the page is still drawn
+  when the view, the content or a picture in the kept part changes too, and when a light page grows: with few strokes,
+  little text and no pictures that is up to 0.4 ms faster than the copy (`LIGHT_SHAPES`, `LIGHT_TEXT_PX`).
 
-What it costs, main before the task against the branch, 5 rounds in turn on the same machine and in the same way as
-[today's numbers](../../research/interface-baseline.md), median in ms (95 %):
+What it costs, main before the task against the branch, 5 rounds in turn (web with 20,000 strokes 3) on the same machine
+and in the same way as [today's numbers](../../research/interface-baseline.md), median in ms (95 %):
 
 | What | `one-page` before | after | `ink-20000` before | after |
 |---|---:|---:|---:|---:|
-| web, a sample of the pen | 23 (32) | 23 (33) | 23 (32) | 22 (32) |
-| web, 1120 to 1160 | 34 (41) | 33 (37) | 386 (405) | 384 (405) |
-| web, 1160 to 1120 | 33 (38) | 33 (39) | 375 (385) | 377 (386) |
-| web, wider, no change of the layout | 35 (76) | 35 (78) | 342 (419) | 346 (415) |
-| desktop, a sample of the pen | 23 (31) | 23 (30) | 23 (31) | 23 (31) |
-| desktop, 1120 to 1160 | 11 (12) | 12 (13) | 24 (30) | 26 (31) |
-| desktop, 600 to 640 | 8.1 (9.5) | 8.3 (9.5) | 16 (17) | 20 (30) |
-| desktop, 640 to 600 | 14 (24) | 15 (25) | 22 (38) | 25 (38) |
-| desktop, 600 to 640, Settings open | 7.6 (8.6) | 5.6 (7.5) | 14 (16) | 5.5 (7.4) |
-| desktop, 640 to 680, Settings open | 8.2 (9.3) | 8.0 (9.1) | 15 (17) | 8.5 (12) |
-| desktop, 680 to 640, Settings open | 15 (23) | 5.5 (6.8) | 21 (34) | 5.3 (6.8) |
+| desktop, a sample of the pen | 23 (31) | 23 (31) | 23 (31) | 23 (31) |
+| desktop, 600 to 640 | 7.9 (9.3) | 8.4 (9.9) | 15 (17) | 13 (16) |
+| desktop, 640 to 600 | 15 (32) | 14 (26) | 23 (40) | 15 (31) |
+| desktop, 640 to 680 | 8.1 (11) | 7.6 (8.7) | 16 (20) | 7.9 (10) |
+| desktop, 680 to 640 | 15 (32) | 15 (25) | 26 (35) | 23 (32) |
+| desktop, 1120 to 1160 | 11 (12) | 11 (13) | 26 (31) | 18 (22) |
+| desktop, 1160 to 1120 | 18 (32) | 18 (36) | 31 (49) | 18 (28) |
+| desktop, 600 to 640, Settings open | 7.8 (9.8) | 5.4 (6.2) | 15 (16) | 5.5 (7.6) |
+| desktop, 640 to 680, Settings open | 8.5 (11) | 8.4 (9.9) | 15 (19) | 8.1 (11) |
+| web, a sample of the pen | 23 (32) | 23 (33) | 23 (32) | 23 (32) |
+| web, 640 to 680 | 32 (37) | 33 (42) | 235 (245) | 82 (88) |
+| web, 680 to 640 | 22 (26) | 22 (26) | 272 (288) | 240 (261) |
+| web, 1120 to 1160 | 32 (38) | 34 (40) | 385 (409) | 209 (220) |
+| web, 1160 to 1120 | 34 (36) | 33 (35) | 373 (389) | 34 (39) |
 
-Missed frames of the pen are the same (web 0.3 to 0.4 %, desktop 0 to 0.1 %). Scrolling the list with 30,000 pages: web
-89 and 86, desktop 12 and 12. The other steps of the sweep show no confirmed difference, or are faster (Settings open,
-960 to 840: 6 ms on the empty page).
-
-**Dearer on purpose:** on the page with 20,000 strokes the desktop needs 3 to 4 ms more between 600 and 640 px with
-nothing or a menu open. The page is as wide as the window there, 248 px wider than with the list beside it, and the
-processor draws all of it. With the list hidden before and after, so that both pages are equally wide, the builds do not
-differ: 600 to 640 is 18 and 18, 640 to 600 is 19 and 19 (8 rounds; 5 rounds before had left the first one unclear).
-
-The rows at 1120 to 1160 and of the pen are from before the last repair (the page behind a panel), which does not touch
-them.
+No step of the sweep is slower beyond the distance of two equal builds, on either host and page, with nothing, the menu
+or Settings open; one is unclear (web, `one-page`, menu open, 640 to 680: the median is 51 and 51, the 95 % of 10 values
+56 and 62). The steps between 600 and 680 px were measured once more on the desktop with 96 values each: 600 to 640 is
+8.3 and 8.3 on `one-page`, 15 and 14 on `ink-20000`; the other three are equal or faster. Scrolling the list with 30,000
+pages, which none of this touches, was measured before the change of the page cache: web 89 and 86, desktop 12 and 12.
+The canvas benchmark (`--matrix --quick --against` the canvas before the change of the page cache: large pages, pen,
+scrolling, zoom) has none of its 195 cells slower.
 
 Open from this task:
 
-- The 3 to 4 ms more of the desktop from 600 to 640 px with 20,000 strokes ("Dearer on purpose") are not accepted: a repair
-  is being worked on, and the step does not close before it is measured.
-- Windows: nothing of it was run there, neither the look nor the speed.
+- Windows: nothing of it was run there, neither the look nor the speed, nor the page cache that outlives a new size.
 - The edge of the page list is 5 px wide and only for the mouse (with the page list, task 13).
 - `plan.commands` and `plan.tools` are not read by the hosts yet, and the desktop has its own edge for "More" (task 12).
 
