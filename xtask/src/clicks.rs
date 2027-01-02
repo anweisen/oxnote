@@ -88,8 +88,8 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
   (
     "app/chrome.rs",
     "on_mouse_up",
-    2,
-    "the sync button, as the finger button; the title bar",
+    3,
+    "the sync button, the title bar drag and the Windows system menu",
   ),
   (
     "app/chrome.rs",

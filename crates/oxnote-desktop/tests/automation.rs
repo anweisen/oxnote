@@ -4410,6 +4410,54 @@ fn the_page_behind_a_whole_panel_is_not_drawn() {
   stop(app, c);
 }
 
+#[cfg(windows)]
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+#[allow(unsafe_code, reason = "Win32 FFI: inspect and dismiss the app's system menu")]
+fn right_click_on_the_caption_opens_the_system_menu() {
+  use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+  use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
+    WM_CANCELMODE,
+  };
+
+  let dir = TempDir::new("caption-menu");
+  let (app, mut c) = start_fixture(&dir, &fixture_notebook(&dir));
+  let (x, y) = centre(&state(&mut c)["caption"]["Drag"]);
+  let mut window = HWND::default();
+  let thread = loop {
+    // SAFETY: the PID is written into a local and the window belongs to the test process.
+    window = unsafe { FindWindowExW(None, Some(window), None, None) }.unwrap();
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == app.child.id() {
+      break thread;
+    }
+  };
+  c.ok(json!({"cmd":"hover","x":x,"y":y}));
+  c.ok(json!({"cmd":"mouse","phase":"down","button":"right","x":x,"y":y}));
+  c.post(&json!({"cmd":"mouse","phase":"up","button":"right","x":x,"y":y}))
+    .unwrap();
+  let start = Instant::now();
+  loop {
+    let mut info = GUITHREADINFO {
+      cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+      ..Default::default()
+    };
+    // SAFETY: info is writable and the menu belongs to the app's thread.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.unwrap();
+    if info.flags.contains(GUI_INMENUMODE) {
+      assert_eq!(unsafe { GetWindowThreadProcessId(info.hwndMenuOwner, None) }, thread);
+      unsafe { PostMessageW(Some(info.hwndMenuOwner), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }.unwrap();
+      break;
+    }
+    assert!(start.elapsed() < QUICK, "no system menu on the caption");
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  c.answers(1);
+  stop(app, c);
+}
+
 /// Resizing the window only uncovers what is drawn already: no frame is rendered for it and the canvas window, which
 /// the surface is bound to, stays as it is.
 #[cfg(windows)]

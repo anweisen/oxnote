@@ -168,6 +168,7 @@ fn spell_finds_planted_typo() {
   std::fs::write(dir.join("a.md"), concat!("This is t", "eh text.\n")).unwrap();
   let Some(ok) = xtask::spell::run(&dir).unwrap() else {
     eprintln!("typos not installed, skipped");
+    std::fs::remove_dir_all(&dir).unwrap();
     return;
   };
   assert!(!ok, "typos passed a planted typo");

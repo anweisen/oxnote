@@ -30,6 +30,47 @@ pub use readback::ReadbackHost;
 
 use crate::hover::Hover;
 
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI: the window owns its system menu")]
+pub fn system_menu(window: &Window, at: gpui::Point<Pixels>, cx: &mut gpui::App) {
+  use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+  use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+  use windows::Win32::Graphics::Gdi::ClientToScreen;
+  use windows::Win32::UI::WindowsAndMessaging::{
+    EnableMenuItem, GetSystemMenu, IsZoomed, MF_ENABLED, MF_GRAYED, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MOVE,
+    SC_RESTORE, SC_SIZE, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_SYSCOMMAND,
+  };
+
+  let Ok(RawWindowHandle::Win32(handle)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw()) else {
+    return;
+  };
+  let hwnd = HWND(handle.hwnd.get() as _);
+  let physical = |p: Pixels| (f32::from(p) * window.scale_factor()).round() as i32;
+  let mut point = POINT {
+    x: physical(at.x),
+    y: physical(at.y),
+  };
+  // The menu pumps messages. Release GPUI's App borrow before another task runs inside it.
+  cx.spawn(async move |_| unsafe {
+    let menu = GetSystemMenu(hwnd, false);
+    if menu.is_invalid() || !ClientToScreen(hwnd, &mut point).as_bool() {
+      return;
+    }
+    let maximized = IsZoomed(hwnd).as_bool();
+    for command in [SC_RESTORE, SC_MOVE, SC_SIZE, SC_MAXIMIZE] {
+      let enabled = (command == SC_RESTORE) == maximized;
+      let _ = EnableMenuItem(menu, command, if enabled { MF_ENABLED } else { MF_GRAYED });
+    }
+    let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+    let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON).0;
+    let command = TrackPopupMenuEx(menu, flags, point.x, point.y, hwnd, None).0;
+    if command != 0 {
+      let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+    }
+  })
+  .detach();
+}
+
 /// Canvas options of every host: system fonts, the page header date in the user's locale and time zone, images
 /// decoded as they come into view ([`crate::image_worker`]) and PDF pages drawn from tiles instead of previews.
 fn canvas_options() -> CanvasOptions {

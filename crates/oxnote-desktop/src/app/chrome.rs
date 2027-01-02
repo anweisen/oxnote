@@ -1163,6 +1163,13 @@ impl Viewer {
       .overflow_hidden()
       .relative()
       .child(bounds_probe(self.caption[0].clone()))
+      .map(|d| {
+        #[cfg(windows)]
+        let d = d.on_mouse_up(MouseButton::Right, |e, w, cx| {
+          crate::host::system_menu(w, e.position, cx)
+        });
+        d
+      })
       .when(!cfg!(windows), |d| {
         let dragging = self.title_drag.clone();
         let pressed = dragging.clone();
