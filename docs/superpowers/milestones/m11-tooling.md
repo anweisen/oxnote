@@ -199,6 +199,8 @@ Status: open (2026-12-30). Each passed in every other run, most beside other par
   passed 220 times after that, up to 20 at a time. A status that does not come now fails with what the page shows.
 - `language` (2027-01-01): "a choice stored by a tab that was not heard is kept" and "tabs keep each other's choices" in the
   same run, each after 10 seconds of waiting. Two runs of the same code after that passed all 20 cases.
+- Desktop (2027-01-02, CI): `frames_that_keep_the_title_bar_still_have_its_caption_areas` got too few frames for a stroke
+  after one frame of 942 ms. Such a stroke is drawn again now, up to 20 times.
 
 Found and fixed: the settings on a phone were measured while they still opened (`overlays`, a fault of the test). "The
 click of a long touch does not open the row": the page takes such a click for a second after the release, the test sent

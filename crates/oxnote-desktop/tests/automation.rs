@@ -6102,7 +6102,7 @@ fn a_click_in_the_tree_takes_the_keyboard_cursor_along() {
 ///
 /// GPUI draws all of a window again when it gets or loses the focus or the pointer, which the windows of other tests
 /// cause: such a stroke says nothing about what the app builds, and another one follows. If the app itself has the whole
-/// window drawn during each stroke, there is none without.
+/// window drawn during each stroke, there is none without. Nor does one with hardly a frame, for which the machine was busy.
 fn undisturbed_stroke(c: &mut Client, sample: impl Fn(&str, usize) -> Value) -> (Value, Value, usize) {
   const TRIES: usize = 20;
   // at the rate of a pen: waiting for each answer makes the stroke long, and the more often disturbed. Slower where a
@@ -6121,15 +6121,14 @@ fn undisturbed_stroke(c: &mut Client, sample: impl Fn(&str, usize) -> Value) -> 
     let first = moves(c, 1..6, 25.0);
     let frame = first["frame_ms"]["p50"].as_f64().unwrap_or(100.0);
     let last = moves(c, 6..31, (0.6 * frame).clamp(25.0, 200.0));
-    if last["refreshes"] == first["refreshes"] {
-      let n = |s: &Value| s["frame_ms"]["n"].as_u64().unwrap();
-      assert!(n(&last) >= n(&first) + 8, "too few frames: {first} {last}");
+    let [early, all] = [&first, &last].map(|s| s["frame_ms"]["n"].as_u64().unwrap());
+    if last["refreshes"] == first["refreshes"] && all >= early + 8 {
       return (first, last, tries);
     }
-    println!("disturbed");
+    println!("disturbed, {early} and {all} frames");
     c.ok(sample("up", 30));
   }
-  panic!("the whole window was drawn again in every one of {TRIES} strokes");
+  panic!("the whole window was drawn again, or hardly a frame, in every one of {TRIES} strokes");
 }
 
 #[test]
