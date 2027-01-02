@@ -377,7 +377,8 @@ Done:
 - Speed: canvas bench `--matrix --quick` against the base, 195 cells, nothing slower. A move of a drag on the web takes
   0.2 ms (p95 0.3) in a text of 10 lines and of 3000.
 - Tests: `text_select.rs` and the contracts in `oxnote-editor`, `web/test/text.js` (part `overlays`),
-  `tests/automation/text.rs` on the desktop.
+  `tests/automation/text.rs` on the desktop. At 125 % display scaling six selection tests and one tool shortcut test
+  missed the text. All seven passed after the test helper converted page points to logical window pixels.
 
 Open:
 

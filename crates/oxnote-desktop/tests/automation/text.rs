@@ -18,7 +18,7 @@ fn with_words(name: &str, words: &str) -> (TempDir, PathBuf, App, Client) {
 /// The point of the window over page point `at`.
 fn over(c: &mut Client, at: (f32, f32)) -> (f32, f32) {
   let s = state(c);
-  let ([left, top, ..], (x, y), k) = (rect_of(&s["canvas"]), origin(&s), px_per_pt(&s));
+  let ([left, top, ..], (x, y), k) = (rect_of(&s["canvas"]), origin(&s), logical_px_per_pt(&s));
   (
     (left + (f64::from(at.0) - x) * k) as f32,
     (top + (f64::from(at.1) - y) * k) as f32,
