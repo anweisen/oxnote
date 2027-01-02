@@ -295,7 +295,7 @@ struct Viewer {
   list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
   /// The messages over the page, for automation.
   messages_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-  choices: [Rc<RefCell<Option<Bounds<Pixels>>>>; 5],
+  choices: [Rc<RefCell<Option<Bounds<Pixels>>>>; 9],
   more: bool,
   focus: FocusHandle,
   last_modifiers: ModifierState,
@@ -3547,8 +3547,21 @@ impl Viewer {
     cx.notify();
   }
 
+  pub(super) fn text_size(&self) -> crate::settings::TextSize {
+    #[cfg(gui_test)]
+    if let Some(size) = automation::layout::text_size() {
+      return size;
+    }
+    self.settings_file.appearance.text_size
+  }
+
+  pub(super) fn text_scale(&self) -> f32 {
+    self.text_size().scale()
+  }
+
   fn settings_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
     let p = self.palette();
+    let s = p.text_scale;
     let current = self.settings.pressure_response();
     let mut names = Vec::with_capacity(PRESSURE_OPTIONS.len());
     let mut options = Vec::with_capacity(PRESSURE_OPTIONS.len());
@@ -3585,7 +3598,7 @@ impl Viewer {
               .font_weight(gpui::FontWeight::SEMIBOLD)
               .child(
                 div()
-                  .size(px(14.0))
+                  .size(px(14.0 * s))
                   .flex_none()
                   .rounded_full()
                   .border_2()
@@ -3593,13 +3606,15 @@ impl Viewer {
                   .flex()
                   .items_center()
                   .justify_center()
-                  .when(selected, |d| d.child(div().size(px(6.0)).rounded_full().bg(rgb(p.on)))),
+                  .when(selected, |d| {
+                    d.child(div().size(px(6.0 * s)).rounded_full().bg(rgb(p.on)))
+                  }),
               )
               .child(format::pressure(self.lang, opt.response)),
           )
           .child(
             div()
-              .pl(px(22.0))
+              .pl(px(22.0 * s))
               .text_xs()
               .text_color(rgb(if selected { p.on } else { p.muted }))
               .child(format::pressure_description(self.lang, opt.response)),
@@ -3610,7 +3625,7 @@ impl Viewer {
               let key = format!("response:{}", opt.name); // i18n-ok: control id
               // its name is shorter than any of its words
               let words = format::pressure_description(self.lang, opt.response);
-              automation::layout::button(d, key, 2., automation::layout::Text::Wraps(words, 42., 0.75))
+              automation::layout::button(d, key, 2., automation::layout::Text::Wraps(words, 20. + 22. * s, 0.75))
             };
             d
           })
@@ -3627,12 +3642,12 @@ impl Viewer {
     let languages = std::iter::once((None, "system", msg::language_system(self.lang)))
       .chain(LANGUAGES.iter().map(|&(lang, tag, name)| (Some(lang), tag, name)));
     let buttons = languages.map(|(lang, tag, name)| {
-      p.toggle(tag, name, lang == selected)
+      p.wraps(p.toggle(tag, name, lang == selected))
         .map(|d| {
           #[cfg(gui_test)]
           let d = {
             let key = format!("language:{tag}"); // i18n-ok: control id
-            automation::layout::button(d, key, 2., automation::layout::Text::Line(name, 14.))
+            automation::layout::button(d, key, 2., automation::layout::Text::Wraps(name, 14., 1.))
           };
           d
         })
@@ -3665,7 +3680,7 @@ impl Viewer {
           .child(
             div()
               .font_weight(gpui::FontWeight::SEMIBOLD)
-              .text_size(px(16.))
+              .text_size(px(16. * s))
               .child(msg::settings(self.lang)),
           )
           .child(self.appearance_controls(cx))
@@ -3807,7 +3822,7 @@ impl Viewer {
           .child(
             div()
               .flex_1()
-              .text_size(px(16.))
+              .text_size(px(16. * p.text_scale))
               .font_weight(gpui::FontWeight::SEMIBOLD)
               .child(msg::sync(self.lang)),
           )
@@ -3840,13 +3855,13 @@ impl Viewer {
             .pb_1()
             .when(show_seen, |row| {
               row.child(
-                p.button("sync-panel-seen", msg::sync_mark_seen(self.lang))
+                p.wraps(p.button("sync-panel-seen", msg::sync_mark_seen(self.lang)))
                   .map(|d| {
                     #[cfg(gui_test)]
                     let d = {
                       let key = "sync-panel-seen"; // i18n-ok: control id
                       let name = msg::sync_mark_seen(self.lang);
-                      automation::layout::button(d, key, 1., automation::layout::Text::Line(name, 14.))
+                      automation::layout::button(d, key, 1., automation::layout::Text::Wraps(name, 14., 1.))
                     };
                     d
                   })
@@ -3860,13 +3875,13 @@ impl Viewer {
             })
             .when(show_retry, |row| {
               row.child(
-                p.button("sync-panel-retry", msg::sync_retry_now(self.lang))
+                p.wraps(p.button("sync-panel-retry", msg::sync_retry_now(self.lang)))
                   .map(|d| {
                     #[cfg(gui_test)]
                     let d = {
                       let key = "sync-panel-retry"; // i18n-ok: control id
                       let name = msg::sync_retry_now(self.lang);
-                      automation::layout::button(d, key, 1., automation::layout::Text::Line(name, 14.))
+                      automation::layout::button(d, key, 1., automation::layout::Text::Wraps(name, 14., 1.))
                     };
                     d
                   })
@@ -4488,7 +4503,8 @@ impl Viewer {
     let label = format::tool(s.lang, tool);
     let compact = s.labels == Labels::Icons;
     let index = TOOLS.iter().position(|t| *t == tool).unwrap();
-    let button = Palette::new(s.light, s.finger)
+    let scale = s.text_size.scale();
+    let button = Palette::new(s.light, s.finger, scale)
       .toggle(
         id,
         if tool == Some(Tool::Eraser) && s.shown != s.tool {
@@ -4505,8 +4521,10 @@ impl Viewer {
       } else {
         label
       })
-      .when(tool == Some(Tool::Eraser), |d| d.w(px(if compact { 44. } else { 84. })))
-      .when(s.place != Dock::Top, |d| d.w(px(92.)))
+      .when(tool == Some(Tool::Eraser), |d| {
+        d.w(px((if compact { 44. } else { 84. }) * scale))
+      })
+      .when(s.place != Dock::Top, |d| d.w(px(92. * scale)))
       .track_focus(&self.strip.focus[index])
       .on_press(
         format_args!("{id}:0"),
@@ -4538,12 +4556,13 @@ impl Viewer {
       .id("commands")
       .flex()
       .flex_none()
+      .when(keys.is_some(), |d| d.w_full())
       .items_center()
       .flex_wrap()
       .min_w_0()
       .children(here.filter_map(|c| {
         let named = keys.is_some() || plan.command(c) == Labels::Named;
-        self.command_button(c, named, keys == Some(true), history, cx)
+        self.command_button(c, named, keys.is_some(), keys == Some(true), history, cx)
       }))
   }
 
@@ -4552,6 +4571,7 @@ impl Viewer {
     &self,
     command: Command,
     named: bool,
+    in_more: bool,
     shows_keys: bool,
     [undo, redo]: [bool; 2],
     cx: &mut Context<Self>,
@@ -4599,6 +4619,7 @@ impl Viewer {
     };
     let text = if named { label } else { "" };
     let button = if on { p.button(id, text) } else { p.off(id, text) }.aria_label(label);
+    let button = if in_more { p.wraps(button) } else { button };
     let button = if shows_keys {
       let keys = action.and_then(hints::keys_of);
       let button = hints::says_keys(button, keys)
@@ -4606,7 +4627,7 @@ impl Viewer {
       #[cfg(gui_test)]
       let button = {
         let key = format!("{id}:0"); // i18n-ok: control id
-        let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys));
+        let (caps, around) = keys.map_or_else(Default::default, |keys| Palette::caps_text(lang, keys, p.text_scale));
         // the padding, and the gap before the keys
         let beside = if keys.is_some() { 18. + around } else { 14. };
         let text = [label, &caps].concat();
@@ -4627,7 +4648,8 @@ impl Viewer {
   /// The tools and what the pen has to choose, in one row or column. What does not fit scrolls, by the wheel and by two
   /// buttons at its end.
   fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, focus) = (Palette::new(s.light, s.finger), &self.strip.focus[TOOLS.len()..]);
+    let scale = s.text_size.scale();
+    let (p, focus) = (Palette::new(s.light, s.finger, scale), &self.strip.focus[TOOLS.len()..]);
     let side = s.place != Dock::Top;
     let tips = chrome::hint_side(s.place);
     let mut names = Vec::new();
@@ -4666,7 +4688,7 @@ impl Viewer {
                   .rounded_full()
                   .child(
                     div()
-                      .size(px(18.0))
+                      .size(px(18.0 * scale))
                       .rounded_full()
                       .border_1()
                       .border_color(rgb(p.edge))
@@ -4713,7 +4735,7 @@ impl Viewer {
               .hover(move |s| s.bg(hover))
               .child(
                 div()
-                  .size(px(16.0 * presets.dot(width)))
+                  .size(px(16.0 * scale * presets.dot(width)))
                   .rounded_full()
                   .bg(rgb(if selected { p.on } else { p.muted })),
               )
@@ -4733,14 +4755,14 @@ impl Viewer {
       items.push(
         div()
           .flex_none()
-          .w(px(62.))
+          .w(px(62. * scale))
           .flex()
           .flex_col()
           .items_center()
-          .text_size(px(11.))
+          .text_size(px(11. * scale))
           .child(
             div()
-              .h(px(chrome::SAMPLE_HEIGHT))
+              .h(px(chrome::SAMPLE_HEIGHT * scale))
               .flex()
               .items_center()
               .child(p.stroke_sample(chosen.color.color, chosen.width_mm)),
@@ -4753,9 +4775,9 @@ impl Viewer {
     let separator = || {
       let d = div().flex_none().bg(rgb(p.line));
       if side {
-        d.w(px(20.)).h(px(1.)).my(px(4.))
+        d.w(px(20. * scale)).h(px(1.)).my(px(4.))
       } else {
-        d.w(px(1.)).h(px(20.)).mx(px(4.))
+        d.w(px(1.)).h(px(20. * scale)).mx(px(4.))
       }
     };
     let touch = s.touch.map(|(draws, mode)| {
@@ -4767,6 +4789,7 @@ impl Viewer {
         draws,
         self.glyphs.touch_morph.as_ref(),
         color,
+        p.icon,
         self.glyphs.press_scale(card::CardKind::Touch, now),
         now,
       );
@@ -4861,7 +4884,7 @@ impl Viewer {
       })
       .child(strip)
       .child(told.absolute().size_0())
-      .child(self.strip.probe(side, s.labels, s.finger, cx))
+      .child(self.strip.probe(side, s.labels, s.finger, s.text_size, cx))
       .when(s.scrolls, |d| {
         d.child(self.strip_arrow("previous", s, cx))
           .child(self.strip_arrow("next", s, cx))
@@ -5101,8 +5124,8 @@ impl Viewer {
         cx.notify();
       }
     };
-    let row_h = size::TARGET_MOUSE.max(self.targets.row());
-    let expand_w = 26.;
+    let row_h = size::TARGET_MOUSE.max(self.targets.row()) * scale;
+    let expand_w = 26. * scale;
     // pane horizontal padding (8 * scale) + border (1) + row pl(4) + pr(4 * scale) + expand + label border (4)
     let room = (list_width - (9. + 12. * scale + expand_w)).max(0.);
     let indent = layout::row_indent(row.depth, room);
@@ -5128,7 +5151,7 @@ impl Viewer {
         div()
           .id(("expand", i))
           .flex_none()
-          .w(px(26.))
+          .w(px(expand_w))
           .h_full()
           .flex()
           .justify_center()
@@ -5251,7 +5274,12 @@ impl Render for Viewer {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     trace::gpui_begins();
     #[cfg(gui_test)]
-    let layout_size = automation::layout::begin(window);
+    automation::layout::begin(window);
+    let text_scale = self.text_scale();
+    let rem = px(16. * text_scale);
+    if window.rem_size() != rem {
+      window.set_rem_size(rem);
+    }
     #[cfg(gui_test)]
     self.caption_told.clear();
     self.host.hover().begins(Some(Instant::now()));
@@ -5305,12 +5333,7 @@ impl Render for Viewer {
       .font_family("Noto Sans")
       .bg(rgb(p.panel))
       .text_color(rgb(p.text))
-      .text_size(px(13.))
-      .map(|d| {
-        #[cfg(gui_test)]
-        let d = d.when_some(layout_size, |d, size| d.text_size(px(size)));
-        d
-      })
+      .text_size(px(size::TEXT * text_scale))
       // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -5509,8 +5532,23 @@ impl Render for Viewer {
       .child(title_bar)
       .when(cfg!(any(windows, gui_test)), |d| d.child(self.caption_areas(cx)))
       .when(plan.commands == Labels::More && self.more, |d| {
-        let keys = window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT);
-        d.child(self.commands(&plan, Some(keys), self.history(), cx))
+        let vh = f32::from(window.viewport_size().height);
+        let keys = vh >= MENU_KEYS_MIN_HEIGHT * text_scale;
+        let top_h = if dock == Dock::Top {
+          chrome::dock_thickness(dock, self.targets.touch(), text_scale)
+        } else {
+          0.
+        };
+        let max_h = (vh - self.targets.title_height_at(text_scale) - top_h - layout::PAGE_HEIGHT).max(p.target);
+        d.child(
+          div()
+            .id("more-bar")
+            .flex_none()
+            .w_full()
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .child(self.commands(&plan, Some(keys), self.history(), cx)),
+        )
       })
       .child(
         div()

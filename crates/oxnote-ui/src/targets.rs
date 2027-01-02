@@ -37,9 +37,19 @@ impl Targets {
     }
   }
 
+  /// Smallest side of a control in logical pixels at text scale `text` (1.0 = 100 %).
+  pub fn target_at(self, text: f32) -> f32 {
+    self.target() * text
+  }
+
   /// Height of a row in a list in logical pixels.
   pub const fn row(self) -> f32 {
     if self.touch { size::ROW_TOUCH } else { size::ROW }
+  }
+
+  /// Height of a row in a list in logical pixels at text scale `text`.
+  pub fn row_at(self, text: f32) -> f32 {
+    self.row() * text
   }
 
   /// Height of the title bar in logical pixels.
@@ -47,9 +57,19 @@ impl Targets {
     self.target() + size::TITLE_ROOM
   }
 
+  /// Height of the title bar in logical pixels at text scale `text`.
+  pub fn title_height_at(self, text: f32) -> f32 {
+    self.target_at(text) + size::TITLE_ROOM
+  }
+
   /// Height of the top tool bar in logical pixels.
   pub const fn dock_height(self) -> f32 {
     self.target() + size::DOCK_ROOM
+  }
+
+  /// Height of the top tool bar in logical pixels at text scale `text`.
+  pub fn dock_height_at(self, text: f32) -> f32 {
+    self.target_at(text) + size::DOCK_ROOM
   }
 
   /// Width of a window caption button in logical pixels.

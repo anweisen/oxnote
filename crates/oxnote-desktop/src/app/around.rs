@@ -14,16 +14,19 @@ impl Viewer {
     let (width, height) = (f32::from(size.width), f32::from(size.height));
     let appearance = &self.settings_file.appearance;
     let touch = self.targets.touch();
-    let tools = chrome::dock_thickness(appearance.dock, touch);
+    let text = self.text_scale();
+    let tools = chrome::dock_thickness(appearance.dock, touch, text);
     let top = appearance.dock == Dock::Top;
-    let more = self.more && layout::commands(width, 1.) == Labels::More;
+    let more = self.more && layout::commands(width, text) == Labels::More;
     layout::Input {
       width,
       height,
-      text: 1.,
+      text,
       touch,
       beside: if top { 0. } else { tools },
-      above: self.targets.title_height() + if top { tools } else { 0. } + if more { self.targets.target() } else { 0. },
+      above: self.targets.title_height_at(text)
+        + if top { tools } else { 0. }
+        + if more { self.targets.target_at(text) } else { 0. },
       list: List {
         width: appearance.list,
         ..self.list
@@ -186,9 +189,10 @@ impl Viewer {
     };
     let now = self.around_page(window);
     let page = now.width - now.beside - beside(a.plan.list) - beside(a.plan.panel);
+    let zoom = size(ZOOM.width * now.text, ZOOM.height * now.text);
     // in the middle of the page, and above the zoom where they could reach it
-    let bottom = if page < most.width + 2. * ZOOM.width {
-      ZOOM.height
+    let bottom = if page < most.width + 2. * zoom.width {
+      zoom.height
     } else {
       12.
     };

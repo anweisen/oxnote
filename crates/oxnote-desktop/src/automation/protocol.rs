@@ -12,7 +12,10 @@ pub enum Request {
   #[cfg(gui_test)]
   Layout {
     state: String,
+    #[serde(default)]
     double: bool,
+    #[serde(default)]
+    text_size: Option<u16>,
     lost: bool,
   },
   #[cfg(gui_test)]

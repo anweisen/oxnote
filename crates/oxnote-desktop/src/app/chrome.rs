@@ -29,8 +29,14 @@ pub(super) struct Palette {
   pub on: u32,
   pub warning: u32,
   pub bad: u32,
-  /// Smallest side of a control in logical pixels (mouse or finger).
+  /// Smallest side of a control at 100 % text in logical pixels (mouse or finger).
+  pub base_target: f32,
+  /// Smallest side of a control in logical pixels (mouse or finger), scaled with text size.
   pub target: f32,
+  /// Interface text scale (1.0 = 100 %).
+  pub text_scale: f32,
+  /// Icon side in logical pixels, scaled with text size.
+  pub icon: f32,
 }
 
 /// A piece of the window that is built again only when its state changes, else shown as it was. What it draws comes
@@ -162,6 +168,7 @@ pub(super) struct TitleState {
   pub lang: Lang,
   light: bool,
   touch: bool,
+  text_size: crate::settings::TextSize,
   nav: bool,
   /// Only what is said there of the commands.
   plan: Plan,
@@ -186,6 +193,7 @@ pub(super) struct TreeState {
   pub lang: Lang,
   light: bool,
   touch: bool,
+  text_size: crate::settings::TextSize,
   width: f32,
   open: bool,
   /// Which tree, and what it was changed to last.
@@ -206,6 +214,7 @@ pub(super) struct DockState {
   pub lang: Lang,
   pub light: bool,
   pub finger: bool,
+  pub text_size: crate::settings::TextSize,
   pub place: Dock,
   /// Of the tools.
   pub labels: Labels,
@@ -237,6 +246,7 @@ pub(super) struct Strip {
 struct Measured {
   side: bool,
   labels: Labels,
+  text_size: crate::settings::TextSize,
   /// Of all of it, seen or not.
   length: Pixels,
   /// What of the window it does not get.
@@ -268,9 +278,16 @@ impl Strip {
 
   /// Whether the row has to scroll in a window of this size. Known before it is drawn while only the size is new: to
   /// find out from the picture costs a second one.
-  fn scrolls(&self, side: bool, labels: Labels, touch: bool, window: gpui::Size<Pixels>) -> bool {
+  fn scrolls(
+    &self,
+    side: bool,
+    labels: Labels,
+    touch: bool,
+    text_size: crate::settings::TextSize,
+    window: gpui::Size<Pixels>,
+  ) -> bool {
     let measured = self.measured.get()[usize::from(touch)];
-    if let Some(m) = measured.filter(|m| (m.side, m.labels) == (side, labels)) {
+    if let Some(m) = measured.filter(|m| (m.side, m.labels, m.text_size) == (side, labels, text_size)) {
       let all = if side { window.height } else { window.width };
       self.scrolls.set(m.length > all - m.beside);
     }
@@ -279,7 +296,14 @@ impl Strip {
 
   /// Measures the row in the dock, in which it is the first child. Another answer than the one drawn changes the next
   /// frame.
-  pub fn probe(&self, side: bool, labels: Labels, touch: bool, cx: &Context<Viewer>) -> impl IntoElement + use<> {
+  pub fn probe(
+    &self,
+    side: bool,
+    labels: Labels,
+    touch: bool,
+    text_size: crate::settings::TextSize,
+    cx: &Context<Viewer>,
+  ) -> impl IntoElement + use<> {
     let (scroll, scrolls, viewer) = (self.scroll.clone(), self.scrolls.clone(), cx.weak_entity());
     let measured = self.measured.clone();
     canvas(
@@ -298,6 +322,7 @@ impl Strip {
         slots[usize::from(touch)] = Some(Measured {
           side,
           labels,
+          text_size,
           length,
           beside: all - room,
         });
@@ -336,10 +361,10 @@ const CAPTION: [WindowControlArea; 4] = [
 ];
 
 /// Of the tools: their width beside the canvas, their height above it.
-pub(super) fn dock_thickness(place: Dock, touch: bool) -> f32 {
+pub(super) fn dock_thickness(place: Dock, touch: bool, text: f32) -> f32 {
   match place {
-    Dock::Top => Targets::new(touch).dock_height(),
-    _ => 96.,
+    Dock::Top => Targets::new(touch).dock_height_at(text),
+    _ => 96. * text,
   }
 }
 
@@ -348,7 +373,7 @@ impl PartState for TitleState {
     gpui::StyleRefinement::default()
       .flex_none()
       .w_full()
-      .h(px(Targets::new(self.touch).title_height()))
+      .h(px(Targets::new(self.touch).title_height_at(self.text_size.scale())))
   }
 }
 
@@ -360,7 +385,7 @@ impl PartState for TreeState {
 
 impl DockState {
   pub fn thickness(&self) -> f32 {
-    dock_thickness(self.place, self.finger)
+    dock_thickness(self.place, self.finger, self.text_size.scale())
   }
 }
 
@@ -399,18 +424,19 @@ fn icon_of(id: &str) -> Option<Icon> {
   })
 }
 
-fn icon(id: &str, color: u32) -> Option<gpui::Svg> {
+fn icon(id: &str, color: u32, icon_size: f32) -> Option<gpui::Svg> {
   let data = match id {
     "minimize" => glyph::static_svg_bytes(icons::WINDOW_MINIMIZE),
     "maximize" => glyph::static_svg_bytes(icons::WINDOW_MAXIMIZE),
     _ => glyph::static_icon_svg_bytes(icon_of(id)?),
   };
-  Some(svg().text_color(rgb(color)).data(data).size(px(size::ICON)).flex_none())
+  Some(svg().text_color(rgb(color)).data(data).size(px(icon_size)).flex_none())
 }
 
 impl Palette {
-  pub const fn new(light: bool, touch: bool) -> Self {
+  pub fn new(light: bool, touch: bool, text: f32) -> Self {
     let c = if light { LIGHT } else { DARK };
+    let targets = Targets::new(touch);
     Self {
       panel: c.panel.rgb(),
       rail: c.rail.rgb(),
@@ -425,11 +451,14 @@ impl Palette {
       on: c.on.rgb(),
       warning: c.warn.rgb(),
       bad: c.bad.rgb(),
-      target: Targets::new(touch).target(),
+      base_target: targets.target(),
+      target: targets.target_at(text),
+      text_scale: text,
+      icon: size::ICON * text,
     }
   }
 
-  pub fn button(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+  pub fn button(self, id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     self.control(id, label, false)
   }
   /// The fill of a control and the one under the pointer, which rests on it after a tap: it must look selected there
@@ -456,14 +485,16 @@ impl Palette {
   pub fn stroke_sample(self, color: Color, width_mm: f32) -> gpui::Div {
     div()
       .rounded_full()
-      .w(px(42.))
-      .h(px((width_mm * 3.78).clamp(1., SAMPLE_HEIGHT - 2.) + 2.))
+      .w(px(42. * self.text_scale))
+      .h(px(
+        ((width_mm * 3.78).clamp(1., SAMPLE_HEIGHT - 2.) + 2.) * self.text_scale,
+      ))
       .border_1()
       .border_color(rgb(self.muted))
       .bg(rgb(u32::from_be_bytes([0, color.r, color.g, color.b])))
   }
 
-  fn control(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+  fn control(self, id: &'static str, label: impl Into<SharedString>, selected: bool) -> gpui::Stateful<gpui::Div> {
     let [base, hover] = self.fills(selected);
     self
       .shape(id, label, selected, 1.)
@@ -476,17 +507,24 @@ impl Palette {
   }
 
   /// A button that does nothing now: it looks like that, and Tab passes it.
-  pub fn off(self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+  pub fn off(self, id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     self.shape(id, label, false, OFF)
   }
 
   /// `shows`: how much of the icon and the name is seen.
-  fn shape(self, id: &'static str, label: &'static str, selected: bool, shows: f32) -> gpui::Stateful<gpui::Div> {
+  fn shape(
+    self,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+    shows: f32,
+  ) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     let says = id != "navigation" && !label.is_empty();
     div()
       .id(id)
       .role(gpui::Role::Button)
-      .aria_label(label)
+      .aria_label(label.clone())
       .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
       .flex_none()
       .flex()
@@ -500,9 +538,9 @@ impl Palette {
       .border_2()
       .border_color(rgba(0))
       .gap(px(4.))
-      .children(icon(id, if selected { self.on } else { self.muted }).map(|icon| icon.opacity(shows)))
+      .children(icon(id, if selected { self.on } else { self.muted }, self.icon).map(|icon| icon.opacity(shows)))
       .when(selected, |d| d.text_color(rgb(self.on)))
-      .when(says && shows == 1., |d| d.child(label))
+      .when(says && shows == 1., |d| d.child(label.clone()))
       .when(says && shows < 1., |d| d.child(div().opacity(shows).child(label)))
   }
   /// A button whose label goes on in a second line where it is wider than its place.
@@ -547,7 +585,7 @@ impl Palette {
       })
       .child(
         self
-          .button(dismiss, msg::dismiss(lang))
+          .wraps(self.button(dismiss, msg::dismiss(lang)))
           .map(|d| {
             #[cfg(gui_test)]
             let d = super::automation::layout::button(d, dismiss, 2., super::automation::layout::Text::Told);
@@ -557,7 +595,7 @@ impl Palette {
       )
   }
 
-  pub fn toggle(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+  pub fn toggle(self, id: &'static str, label: impl Into<SharedString>, selected: bool) -> gpui::Stateful<gpui::Div> {
     self.control(id, label, selected).aria_selected(selected)
   }
 }
@@ -582,6 +620,7 @@ impl Viewer {
       lang: self.lang,
       light: self.settings_file.appearance.light,
       touch: self.targets.touch(),
+      text_size: self.text_size(),
       nav: self.around.plan.list.shown(),
       plan: Plan {
         commands: self.around.plan.commands,
@@ -619,6 +658,7 @@ impl Viewer {
       lang: self.lang,
       light: self.settings_file.appearance.light,
       touch: self.targets.touch(),
+      text_size: self.text_size(),
       width,
       open: tree.is_some(),
       revision: tree.map_or(0, |t| t.revision()),
@@ -655,15 +695,17 @@ impl Viewer {
     // at a side there is always room for the names
     let labels = if place == Dock::Top { labels } else { Labels::Named };
     let finger = self.targets.touch();
+    let text_size = self.text_size();
     DockState {
       lang: self.lang,
       light: self.settings_file.appearance.light,
       finger,
+      text_size,
       place,
       labels,
       scrolls: self
         .strip
-        .scrolls(place != Dock::Top, labels, finger, window.viewport_size()),
+        .scrolls(place != Dock::Top, labels, finger, text_size, window.viewport_size()),
       focused,
       tool: self.tool,
       shown: self.shown_tool(),
@@ -681,11 +723,12 @@ impl Viewer {
     let Some(s) = self.title_bar.state() else {
       return div().into_any_element();
     };
-    let p = Palette::new(s.light, s.touch);
+    let scale = s.text_size.scale();
+    let p = Palette::new(s.light, s.touch, scale);
     let s = &s;
     div()
       .w_full()
-      .h(px(Targets::new(s.touch).title_height()))
+      .h(px(Targets::new(s.touch).title_height_at(scale)))
       .flex()
       .flex_none()
       .items_center()
@@ -699,6 +742,11 @@ impl Viewer {
       }))
       .child(hinted(
         p.toggle("navigation", msg::notebook_navigation(s.lang), s.nav)
+          .flex_initial()
+          .w(px(p.target))
+          .min_w(px(p.base_target))
+          .h(px(p.target))
+          .px_0()
           .relative()
           .track_focus(&self.nav_focus)
           .child(bounds_probe(self.nav_button.clone()))
@@ -716,6 +764,11 @@ impl Viewer {
       .when(s.plan.commands == Labels::More, |d| {
         d.child(hinted(
           p.toggle("more", "", s.more)
+            .flex_initial()
+            .w(px(p.target))
+            .min_w(px(p.base_target))
+            .h(px(p.target))
+            .px_0()
             .aria_label(msg::more(s.lang))
             .aria_expanded(s.more)
             .on_press(
@@ -764,11 +817,13 @@ impl Viewer {
               this.open_sync_card(cx);
             }),
           )
-          .flex_none()
+          .flex_initial()
           .flex()
           .items_center()
           .justify_center()
-          .size(px(p.target))
+          .w(px(p.target))
+          .min_w(px(p.base_target))
+          .h(px(p.target))
           .rounded(px(size::RADIUS))
           .cursor_pointer()
           .border_2()
@@ -801,10 +856,13 @@ impl Viewer {
         let gear_bounds = self.settings_button.clone();
         let gear = p
           .toggle("settings", "", s.settings_open)
+          .flex_initial()
+          .w(px(p.target))
+          .min_w(px(p.base_target))
+          .h(px(p.target))
+          .px_0()
           .relative()
           .track_focus(&self.settings_button_focus)
-          .size(px(p.target))
-          .px_0()
           .when(s.gear_focused, |d| d.border_color(rgb(p.accent)))
           .aria_label(msg::settings(s.lang))
           .aria_expanded(s.settings_open)
@@ -831,7 +889,7 @@ impl Viewer {
     let Some(s) = self.tree_pane.state() else {
       return div().into_any_element();
     };
-    let p = Palette::new(s.light, s.touch);
+    let p = Palette::new(s.light, s.touch, s.text_size.scale());
     let status = &s.status;
     let host = self.host.name(s.lang);
     let zoom = s.zoom_percent as u64;
@@ -920,7 +978,11 @@ impl Viewer {
 
   /// A button that scrolls the tools by what is seen of them.
   pub(super) fn strip_arrow(&self, id: &'static str, s: &DockState, cx: &Context<Self>) -> impl IntoElement + use<> {
-    let (p, side, back) = (Palette::new(s.light, s.finger), s.place != Dock::Top, id == "previous");
+    let (p, side, back) = (
+      Palette::new(s.light, s.finger, s.text_size.scale()),
+      s.place != Dock::Top,
+      id == "previous",
+    );
     let name = if back {
       msg::previous_tools(s.lang)
     } else {
@@ -930,7 +992,7 @@ impl Viewer {
     let arrow = svg()
       .text_color(rgb(p.muted))
       .data(glyph::static_icon_svg_bytes(Icon::Arrow))
-      .size(px(size::ICON))
+      .size(px(p.icon))
       .flex_none()
       .with_transformation(Transformation::rotate(radians(turn.to_radians())));
     let button = p
@@ -959,12 +1021,17 @@ impl Viewer {
   }
 
   pub(super) fn palette(&self) -> Palette {
-    Palette::new(self.settings_file.appearance.light, self.targets.touch())
+    Palette::new(
+      self.settings_file.appearance.light,
+      self.targets.touch(),
+      self.text_scale(),
+    )
   }
 
   pub(super) fn appearance_controls(&self, cx: &Context<Self>) -> impl IntoElement {
     let p = self.palette();
     let prefs = self.settings_file.appearance;
+    let text_size = self.text_size();
     div()
       .flex()
       .flex_col()
@@ -972,23 +1039,24 @@ impl Viewer {
       .gap_2()
       .child(msg::appearance(self.lang))
       .child(
-        div().flex().gap_1().children(
+        div().flex().flex_wrap().gap_1().children(
           [
             ("dark", msg::dark(self.lang), false),
             ("light", msg::light(self.lang), true),
           ]
           .map(|(key, label, light)| {
-            p.toggle(label, label, prefs.light == light)
+            p.wraps(p.toggle(label, label, prefs.light == light))
               .map(|d| {
                 #[cfg(gui_test)]
-                let d =
-                  { super::automation::layout::button(d, key, 2., super::automation::layout::Text::Line(label, 14.)) };
+                let d = {
+                  let text = super::automation::layout::Text::Wraps(label, 14., 1.);
+                  super::automation::layout::button(d, key, 2., text)
+                };
                 d
               })
               .relative()
               .child(bounds_probe(self.choices[usize::from(light)].clone()))
               .tab_index(5)
-              .flex_1()
               .on_press(
                 key,
                 cx.listener(move |this, _, _, cx| {
@@ -1002,18 +1070,18 @@ impl Viewer {
       )
       .child(div().mt_2().child(msg::pen_dock(self.lang)))
       .child(
-        div().flex().gap_1().children(
+        div().flex().flex_wrap().gap_1().children(
           [
             ("top", msg::top(self.lang), Dock::Top),
             ("left", msg::left(self.lang), Dock::Left),
             ("right", msg::right(self.lang), Dock::Right),
           ]
           .map(|(key, label, dock)| {
-            p.toggle(label, label, prefs.dock == dock)
+            p.wraps(p.toggle(label, label, prefs.dock == dock))
               .map(|d| {
                 #[cfg(gui_test)]
                 let d = {
-                  let text = super::automation::layout::Text::Line(label, 14.);
+                  let text = super::automation::layout::Text::Wraps(label, 14., 1.);
                   super::automation::layout::button(d, key, 2., text)
                 };
                 d
@@ -1028,7 +1096,6 @@ impl Viewer {
                 .clone(),
               ))
               .tab_index(6)
-              .flex_1()
               .on_press(
                 key,
                 cx.listener(move |this, _, window, cx| {
@@ -1041,6 +1108,42 @@ impl Viewer {
                 }),
               )
           }),
+        ),
+      )
+      .child(div().mt_2().child(msg::text_size(self.lang)))
+      .child(
+        div().flex().flex_wrap().gap_1().children(
+          ["text-size-100", "text-size-125", "text-size-150", "text-size-200"]
+            .into_iter()
+            .zip(crate::settings::TextSize::ALL)
+            .enumerate()
+            .map(|(i, (id, size))| {
+              let label = msg::text_size_percent(self.lang, u64::from(size.percent()));
+              p.wraps(p.toggle(id, label.clone(), text_size == size))
+                .map(|d| {
+                  #[cfg(gui_test)]
+                  let d = {
+                    let key = format!("text-size:{i}"); // i18n-ok: control id
+                    let text = super::automation::layout::Text::Wraps(&label, 14., 1.);
+                    super::automation::layout::button(d, key, 2., text)
+                  };
+                  d
+                })
+                .relative()
+                .child(bounds_probe(self.choices[5 + i].clone()))
+                .tab_index(6)
+                .on_press(
+                  format_args!("text-size:{i}"), // i18n-ok: control id
+                  cx.listener(move |this, _, window, cx| {
+                    this.lay_out_by(window, cx, move |this, _, cx| {
+                      this.settings_file.appearance.text_size = size;
+                      this.settings_file.save(&this.settings);
+                      this.redraw = true;
+                      cx.notify();
+                    })
+                  }),
+                )
+            }),
         ),
       )
   }
@@ -1057,7 +1160,7 @@ impl Viewer {
   }
 
   fn caption(&self, s: &TitleState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-    let (p, maximized) = (Palette::new(s.light, s.touch), s.maximized);
+    let (p, maximized) = (Palette::new(s.light, s.touch, s.text_size.scale()), s.maximized);
     let caption_w = Targets::new(s.touch).caption_width();
     div().flex().items_center().flex_none().h_full().when(s.controls, |d| {
       d.children(
@@ -1108,7 +1211,7 @@ impl Viewer {
               if id == "maximize" && maximized {
                 d.child(label)
               } else {
-                let svg = icon(id, p.text).map(|svg| {
+                let svg = icon(id, p.text, size::ICON).map(|svg| {
                   svg
                     .id("glyph")
                     .group_hover(id, glyph(hover))
@@ -1288,7 +1391,7 @@ mod tests {
   #[test]
   fn window_buttons_look_pressed_and_the_cross_shows_on_red() {
     for light in [false, true] {
-      let p = Palette::new(light, false);
+      let p = Palette::new(light, false, 1.);
       for close in [false, true] {
         let [hover, pressed] = p.caption_fills(close);
         assert_ne!(hover, pressed);
@@ -1356,7 +1459,7 @@ mod tests {
 
   #[test]
   fn a_selected_control_looks_selected_under_the_pointer() {
-    for p in [true, false].map(|light| Palette::new(light, false)) {
+    for p in [true, false].map(|light| Palette::new(light, false, 1.)) {
       let ([_, hovered], [selected, selected_hovered]) = (p.fills(false), p.fills(true));
       assert_eq!(selected_hovered, selected);
       assert_ne!(selected_hovered, hovered);
@@ -1368,7 +1471,7 @@ mod tests {
 
   #[test]
   fn the_stroke_sample_shows_in_every_colour_and_keeps_its_place() {
-    for p in [true, false].map(|light| Palette::new(light, false)) {
+    for p in [true, false].map(|light| Palette::new(light, false, 1.)) {
       for tool in [InkTool::Pen, InkTool::Pencil, InkTool::Highlighter] {
         let presets = Presets::of(tool);
         for (color, width) in (presets.colors.iter()).flat_map(|c| presets.widths_mm.iter().map(move |w| (c, *w))) {

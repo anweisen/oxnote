@@ -9693,3 +9693,56 @@ fn list_rows_indent_14_then_4_and_keep_title_room() {
   }
   stop(app, c);
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_size_setting_scales_chrome_and_persists_without_moving_page() {
+  let dir = TempDir::new("text-size");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  let zoom_before = state(&mut c)["zoom"].as_f64().unwrap();
+  assert_eq!(state(&mut c)["appearance"]["text_size"], 100);
+  assert_eq!(state(&mut c)["places"][0], "Beside(248.0)");
+  let h100 = rect_of(&state(&mut c)["controls"]["settings:0"])[3];
+  assert!((h100 - 32.0).abs() < 1.0, "100% button height {h100}");
+
+  // open Settings and step through 125 %, 150 %, 200 %
+  let gear = state(&mut c)["settings_button"].clone();
+  shell_click(&mut c, &gear);
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  for (pct, key, expected_h, expected_panel) in [
+    (125, "text-size-125", 40.0, "Beside(380.0)"),
+    (150, "text-size-150", 48.0, "Over(456.0)"),
+    (200, "text-size-200", 64.0, "Whole"),
+  ] {
+    let btn = state(&mut c)["settings_items"][key].clone();
+    shell_click(&mut c, &btn);
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    assert_eq!(s["appearance"]["text_size"], pct);
+    let h = rect_of(&s["controls"]["settings:0"])[3];
+    assert!((h - expected_h).abs() < 1.0, "{pct}% button height {h}");
+    assert_eq!(s["places"][1], expected_panel, "panel place at {pct}%");
+    let zoom_now = s["zoom"].as_f64().unwrap();
+    assert!((zoom_now - zoom_before).abs() < 1e-4, "page zoom moved at {pct}%");
+  }
+
+  // restart with the same settings directory: 200 % persists
+  stop(app, c);
+  let (app, mut c) = start_fixture(&dir, &source);
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!(s["appearance"]["text_size"], 200);
+  let h = rect_of(&s["controls"]["settings:0"])[3];
+  assert!((h - 64.0).abs() < 1.0, "persisted 200% button height {h}");
+  assert_eq!(
+    s["places"][0], "Closed",
+    "1280 px at 200% is narrow so list starts closed"
+  );
+  stop(app, c);
+}

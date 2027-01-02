@@ -23,7 +23,6 @@ use super::chrome::Palette;
 
 const SIZE: f32 = values::ICON;
 const SCALE: f32 = SIZE / icons::VIEWBOX;
-const STROKE_PX: f32 = icons::STROKE_WIDTH * SCALE;
 
 /// Static SVG byte cache keyed by raw path data: at most ~20 static layer SVGs for the whole app.
 pub(super) fn static_svg_bytes(d: &'static str) -> &'static [u8] {
@@ -394,10 +393,10 @@ impl Glyphs {
   }
 }
 
-fn layer_svg(path: &'static str, color: u32, transform: Transformation) -> gpui::Svg {
+fn layer_svg(path: &'static str, color: u32, px_size: f32, transform: Transformation) -> gpui::Svg {
   svg()
     .data(static_svg_bytes(path))
-    .size(px(SIZE))
+    .size(px(px_size))
     .text_color(rgb(color))
     .with_transformation(transform)
 }
@@ -419,50 +418,51 @@ fn confirm_scale(confirm: Option<Instant>, now: Instant) -> f32 {
   1.0 - (1.0 - motion::CONFIRM_SCALE) * dip
 }
 
-/// Static 18 px sync glyph for cards and menus (zero animation).
+/// Static sync glyph for cards and menus (zero animation).
 pub(super) fn static_sync_glyph(state: SyncState, p: Palette) -> AnyElement {
   let icon = icons::sync_icon(state);
   let color = tone_rgb(p, icon.tone);
   div()
     .relative()
-    .size(px(SIZE))
+    .size(px(p.icon))
     .flex_none()
     .child(
       div()
         .absolute()
         .inset_0()
-        .child(layer_svg(icon.frame, color, Transformation::default())),
+        .child(layer_svg(icon.frame, color, p.icon, Transformation::default())),
     )
     .child(
       div()
         .absolute()
         .inset_0()
-        .child(layer_svg(icon.sign, color, Transformation::default())),
+        .child(layer_svg(icon.sign, color, p.icon, Transformation::default())),
     )
     .into_any_element()
 }
 
-/// Static 18 px touch glyph for menus (finger + mode sign).
-pub(super) fn static_touch_glyph(mode: TouchMode, color: u32) -> AnyElement {
+/// Static touch glyph for menus (finger + mode sign).
+pub(super) fn static_touch_glyph(mode: TouchMode, color: u32, px_size: f32) -> AnyElement {
   div()
     .relative()
-    .size(px(SIZE))
+    .size(px(px_size))
     .flex_none()
     .child(
       div()
         .absolute()
         .inset_0()
-        .child(layer_svg(icons::FINGER, color, Transformation::default())),
+        .child(layer_svg(icons::FINGER, color, px_size, Transformation::default())),
     )
     .child(div().absolute().inset_0().child(layer_svg(
       icons::touch_mode_sign(mode),
       color,
+      px_size,
       Transformation::default(),
     )))
     .into_any_element()
 }
 
-/// Live 18 px sync glyph for the title bar button (static cached layers when idle, 3-step morph when transitioning).
+/// Live sync glyph for the title bar button (static cached layers when idle, 3-step morph when transitioning).
 pub(super) fn sync_glyph(
   state: SyncState,
   morph_state: Option<&SyncMorph>,
@@ -478,10 +478,20 @@ pub(super) fn sync_glyph(
     let tr = Transformation::scale(size(press_s, press_s));
     return div()
       .relative()
-      .size(px(SIZE))
+      .size(px(p.icon))
       .flex_none()
-      .child(div().absolute().inset_0().child(layer_svg(icon.frame, color, tr)))
-      .child(div().absolute().inset_0().child(layer_svg(icon.sign, color, tr)))
+      .child(
+        div()
+          .absolute()
+          .inset_0()
+          .child(layer_svg(icon.frame, color, p.icon, tr)),
+      )
+      .child(
+        div()
+          .absolute()
+          .inset_0()
+          .child(layer_svg(icon.sign, color, p.icon, tr)),
+      )
       .into_any_element();
   };
 
@@ -490,7 +500,7 @@ pub(super) fn sync_glyph(
   let to_icon = icons::sync_icon(m.to);
   let color = lerp_rgb(m.from_color, tone_rgb(p, m.to_tone), motion::ease(t));
 
-  let mut box_el = div().relative().size(px(SIZE)).flex_none();
+  let mut box_el = div().relative().size(px(p.icon)).flex_none();
 
   // 1. Outgoing layers (frame blends out; sign turns away in first 300 ms).
   for layer in &m.leaving {
@@ -533,7 +543,12 @@ pub(super) fn sync_glyph(
       let tr = Transformation::rotate(radians(deg * PI / 180.0))
         .with_scaling(size(sc * press_s, sc * press_s))
         .with_alpha(opacity);
-      box_el = box_el.child(div().absolute().inset_0().child(layer_svg(layer.path, layer.color, tr)));
+      box_el = box_el.child(
+        div()
+          .absolute()
+          .inset_0()
+          .child(layer_svg(layer.path, layer.color, p.icon, tr)),
+      );
     }
   }
 
@@ -542,33 +557,41 @@ pub(super) fn sync_glyph(
     let e = m.frame_alpha(now);
     let sc = (morph::GONE_SCALE + (1.0 - morph::GONE_SCALE) * e) * press_s;
     let tr = Transformation::scale(size(sc, sc)).with_alpha(e);
-    box_el = box_el.child(div().absolute().inset_0().child(layer_svg(to_icon.frame, color, tr)));
+    box_el = box_el.child(
+      div()
+        .absolute()
+        .inset_0()
+        .child(layer_svg(to_icon.frame, color, p.icon, tr)),
+    );
   }
   box_el = box_el.child(draw_ink(m.to, elapsed_ms, color, press_s, 1., 0.));
   box_el.into_any_element()
 }
 
-/// Live 18 px touch switch glyph: finger stays completely still, sign blends in 180 ms.
+/// Live touch switch glyph: finger stays completely still, sign blends in 180 ms.
 pub(super) fn touch_glyph(
   draws: bool,
   morph_state: Option<&TouchMorph>,
   color: u32,
+  px_size: f32,
   press: f32,
   now: Instant,
 ) -> AnyElement {
   let Some(m) = morph_state.filter(|m| !m.done(now)) else {
     return div()
       .relative()
-      .size(px(SIZE))
+      .size(px(px_size))
       .flex_none()
       .child(div().absolute().inset_0().child(layer_svg(
         icons::FINGER,
         color,
+        px_size,
         Transformation::scale(size(press, press)),
       )))
       .child(div().absolute().inset_0().child(layer_svg(
         icons::touch_sign(draws),
         color,
+        px_size,
         Transformation::scale(size(press, press)),
       )))
       .into_any_element();
@@ -577,11 +600,12 @@ pub(super) fn touch_glyph(
   let (outgoing, incoming) = m.visible(now);
   let mut box_el = div()
     .relative()
-    .size(px(SIZE))
+    .size(px(px_size))
     .flex_none()
     .child(div().absolute().inset_0().child(layer_svg(
       icons::FINGER,
       color,
+      px_size,
       Transformation::scale(size(press, press)),
     )));
 
@@ -593,7 +617,7 @@ pub(super) fn touch_glyph(
         div()
           .absolute()
           .inset_0()
-          .child(layer_svg(icons::touch_sign(draws), color, tr)),
+          .child(layer_svg(icons::touch_sign(draws), color, px_size, tr)),
       );
     }
   }
@@ -711,15 +735,16 @@ fn paint_partial_polylines(
   let mut remaining = total * frac.clamp(0.0, 1.0);
   let ox = f32::from(bounds.origin.x);
   let oy = f32::from(bounds.origin.y);
+  let unit = (f32::from(bounds.size.width) / 24.).max(SCALE);
   let (sin, cos) = deg.to_radians().sin_cos();
   let map = |pt: [f32; 2]| {
     let (dx, dy) = (pt[0] - 12., pt[1] - 12.);
     let x = (dx * cos - dy * sin) * scale_around_center + 12.;
     let y = (dx * sin + dy * cos) * scale_around_center + 12.;
-    point(px(ox + x * SCALE), px(oy + y * SCALE))
+    point(px(ox + x * unit), px(oy + y * unit))
   };
   let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-    line_width: STROKE_PX * scale_around_center,
+    line_width: icons::STROKE_WIDTH * unit * scale_around_center,
     line_cap: LineCap::Round,
     line_join: LineJoin::Round,
     ..Default::default()
@@ -859,7 +884,7 @@ mod tests {
 
   #[test]
   fn glyphs_skip_when_reduced_motion_or_inking_and_settle_at_deadline() {
-    let p = Palette::new(true, false);
+    let p = Palette::new(true, false, 1.);
     let t0 = Instant::now();
     let mut g = Glyphs::default();
     // No animation during a stroke

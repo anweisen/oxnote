@@ -238,19 +238,20 @@ fn sentence(name: &str) -> String {
 
 impl Palette {
   fn key_cap(self, text: impl Into<SharedString>) -> gpui::Div {
+    let s = self.text_scale;
     div()
       .flex_none()
       .flex()
       .items_center()
       .justify_center()
-      .h(px(look::CAP_HEIGHT))
-      .min_w(px(look::CAP_MIN_WIDTH))
-      .px(px(look::CAP_PAD_X))
+      .h(px(look::CAP_HEIGHT * s))
+      .min_w(px(look::CAP_MIN_WIDTH * s))
+      .px(px(look::CAP_PAD_X * s))
       .rounded(px(look::CAP_RADIUS))
       .border_1()
       .border_color(rgb(self.line))
       .bg(rgb(self.rail))
-      .text_size(px(look::CAP_TEXT))
+      .text_size(px(look::CAP_TEXT * s))
       .font_weight(gpui::FontWeight::NORMAL)
       .text_color(rgb(self.text))
       .whitespace_nowrap()
@@ -263,33 +264,34 @@ impl Palette {
       .flex()
       .flex_none()
       .items_center()
-      .gap(px(look::CAP_GAP))
+      .gap(px(look::CAP_GAP * self.text_scale))
       .children(combo.caps().map(|cap| self.key_cap(format::key(lang, MAC, cap))))
   }
 
   /// The text of key caps, and the width of what is around it.
   #[cfg(gui_test)]
-  pub fn caps_text(lang: Lang, combo: Combo) -> (String, f32) {
+  pub fn caps_text(lang: Lang, combo: Combo, scale: f32) -> (String, f32) {
     let caps: Vec<_> = combo.caps().map(|cap| format::key(lang, MAC, cap)).collect();
-    let around = 2. * (look::CAP_PAD_X + 1.) + look::CAP_GAP;
+    let around = 2. * (look::CAP_PAD_X * scale + 1.) + look::CAP_GAP * scale;
     (caps.concat(), caps.len() as f32 * around)
   }
 
   fn tooltip(self, lang: Lang, t: &Tooltip, max_width: f32) -> AnyElement {
+    let s = self.text_scale;
     div()
       .max_w(px(max_width))
       .flex()
       .items_center()
-      .gap(px(look::NAME_GAP))
-      .px(px(look::PAD_X))
-      .py(px(look::PAD_Y))
-      .min_h(px(look::CAP_HEIGHT + 2. * look::PAD_Y))
+      .gap(px(look::NAME_GAP * s))
+      .px(px(look::PAD_X * s))
+      .py(px(look::PAD_Y * s))
+      .min_h(px((look::CAP_HEIGHT + 2. * look::PAD_Y) * s))
       .rounded(px(look::RADIUS))
       .border_1()
       .border_color(rgb(self.line))
       .bg(rgb(self.panel))
       .font_family("Noto Sans")
-      .text_size(px(look::TEXT))
+      .text_size(px(look::TEXT * s))
       .text_color(rgb(self.text))
       .child(div().min_w_0().child(t.name.clone()))
       .children(t.keys.map(|k| self.key_caps(lang, k)))
@@ -412,7 +414,7 @@ impl Viewer {
       move |_, window, cx| {
         let t = shown?;
         let (c, all) = (t.control, window.viewport_size());
-        let max_width = look::MAX_WIDTH.min(f32::from(all.width) - 2. * look::MARGIN);
+        let max_width = (look::MAX_WIDTH * p.text_scale).min(f32::from(all.width) - 2. * look::MARGIN);
         let mut element = p.tooltip(lang, &t, max_width);
         let free = gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         let size = element.layout_as_root(free, window, cx);

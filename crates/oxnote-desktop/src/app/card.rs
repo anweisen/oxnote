@@ -158,14 +158,19 @@ fn card_row(
         .flex_col()
         .child(div().child(label))
         .when_some(more, |d, why| {
-          d.child(div().text_size(px(12.0)).text_color(rgb(p.muted)).child(why))
+          d.child(
+            div()
+              .text_size(px(12.0 * p.text_scale))
+              .text_color(rgb(p.muted))
+              .child(why),
+          )
         }),
     )
     .when(ticked, |d| {
       d.child(
         svg()
           .data(static_icon_svg_bytes(Icon::Tick))
-          .size(px(16.0))
+          .size(px(16.0 * p.text_scale))
           .text_color(rgb(p.accent))
           .with_transformation(Transformation::scale(size(scale, scale)))
           .flex_none(),
@@ -176,7 +181,8 @@ fn card_row(
       let d = {
         // the padding, the icon and the tick
         let words = [label, more.unwrap_or_default()].join(" ");
-        let text = super::automation::layout::Text::Wraps(&words, if ticked { 70. } else { 45. }, 1.);
+        let beside = if ticked { 36. + 2. * p.icon } else { 27. + p.icon };
+        let text = super::automation::layout::Text::Wraps(&words, beside, 1.);
         super::automation::layout::button(d, key, 0., text)
       };
       d
@@ -311,7 +317,14 @@ impl Viewer {
     sync_menu_actions(state, caps)
   }
 
-  fn build_sync_card(&self, lang: Lang, p: Palette, scale: f32, cx: &Context<Self>) -> AnyElement {
+  fn build_sync_card(
+    &self,
+    lang: Lang,
+    p: Palette,
+    scale: f32,
+    [card_w, max_h]: [f32; 2],
+    cx: &Context<Self>,
+  ) -> AnyElement {
     let state = self.shown_sync_state();
     let failure = self
       .writes
@@ -326,14 +339,16 @@ impl Viewer {
     let items = self.card.items.clone();
     div()
       .id("sync-card")
-      .w(px(CARD_WIDTH))
+      .w(px(card_w))
+      .max_h(px(max_h))
+      .overflow_y_scroll()
       .p(px(4.0))
       .rounded(px(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.raised))
       .font_family("Noto Sans")
-      .text_size(px(13.0))
+      .text_size(px(size::TEXT * p.text_scale))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
@@ -369,7 +384,7 @@ impl Viewer {
         };
         let icon = svg()
           .data(static_icon_svg_bytes(action.icon()))
-          .size(px(size::ICON))
+          .size(px(p.icon))
           .text_color(rgb(p.muted))
           .with_transformation(Transformation::scale(size(scale, scale)))
           .flex_none()
@@ -401,7 +416,14 @@ impl Viewer {
       .into_any_element()
   }
 
-  fn build_touch_card(&self, lang: Lang, p: Palette, scale: f32, cx: &Context<Self>) -> AnyElement {
+  fn build_touch_card(
+    &self,
+    lang: Lang,
+    p: Palette,
+    scale: f32,
+    [card_w, max_h]: [f32; 2],
+    cx: &Context<Self>,
+  ) -> AnyElement {
     let mode = self
       .host
       .pen_input()
@@ -410,14 +432,16 @@ impl Viewer {
     let items = self.card.items.clone();
     let mut box_el = div()
       .id("touch-card")
-      .w(px(CARD_WIDTH))
+      .w(px(card_w))
+      .max_h(px(max_h))
+      .overflow_y_scroll()
       .p(px(4.0))
       .rounded(px(9.0))
       .border_1()
       .border_color(rgb(p.line))
       .bg(rgb(p.raised))
       .font_family("Noto Sans")
-      .text_size(px(13.0))
+      .text_size(px(size::TEXT * p.text_scale))
       .text_color(rgb(p.text))
       .shadow_lg()
       .flex()
@@ -443,7 +467,7 @@ impl Viewer {
             TouchMode::Draw => ("card-touch-draw", "draw"),
             TouchMode::Pan => ("card-touch-pan", "pan"),
           };
-          let glyph = static_touch_glyph(choice, if selected { p.accent } else { p.muted });
+          let glyph = static_touch_glyph(choice, if selected { p.accent } else { p.muted }, p.icon);
           let why = has_description.then(|| format::touch_mode_why(lang, choice)).flatten();
           box_el = box_el.child(
             card_row(
@@ -470,7 +494,7 @@ impl Viewer {
         TouchMenuEntry::OpenSettings => {
           let gear = svg()
             .data(static_icon_svg_bytes(Icon::Gear))
-            .size(px(size::ICON))
+            .size(px(p.icon))
             .text_color(rgb(p.muted))
             .with_transformation(Transformation::scale(size(scale, scale)))
             .flex_none()
@@ -550,9 +574,18 @@ impl Viewer {
     }
     self.card.items.borrow_mut().clear();
     let p = self.palette();
+    let all = window.viewport_size();
+    let w = f32::from(all.width);
+    let h = f32::from(all.height);
+    let ay = f32::from(anchor.origin.y);
+    let ah = f32::from(anchor.size.height);
+    let below = h - CARD_MARGIN - (ay + ah + CARD_GAP);
+    let above = ay - CARD_GAP - CARD_MARGIN;
+    let card_w = (CARD_WIDTH * p.text_scale).min((w - 2. * CARD_MARGIN).max(p.target));
+    let max_h = below.max(above).max(p.target);
     let mut element = match kind {
-      CardKind::Sync => self.build_sync_card(self.lang, p, scale, cx),
-      CardKind::Touch => self.build_touch_card(self.lang, p, scale, cx),
+      CardKind::Sync => self.build_sync_card(self.lang, p, scale, [card_w, max_h], cx),
+      CardKind::Touch => self.build_touch_card(self.lang, p, scale, [card_w, max_h], cx),
       CardKind::None => unreachable!(),
     };
     if let Some(a) = alpha {
@@ -569,7 +602,7 @@ impl Viewer {
     canvas(
       move |_, window, cx| {
         let all = window.viewport_size();
-        let free = gpui::size(AvailableSpace::Definite(px(CARD_WIDTH)), AvailableSpace::MaxContent);
+        let free = gpui::size(AvailableSpace::Definite(px(card_w)), AvailableSpace::MaxContent);
         let sz = element.layout_as_root(free, window, cx);
         let w = f32::from(all.width);
         let h = f32::from(all.height);
@@ -579,8 +612,10 @@ impl Viewer {
         let ay = f32::from(anchor.origin.y);
         let ah = f32::from(anchor.size.height);
         let left = ax.min(w - cw - CARD_MARGIN).max(CARD_MARGIN);
-        let top = if ay + ah + CARD_GAP + ch <= h - CARD_MARGIN {
-          ay + ah + CARD_GAP - slide
+        let below = h - CARD_MARGIN - (ay + ah + CARD_GAP);
+        let above = ay - CARD_GAP - CARD_MARGIN;
+        let top = if ch <= below || below >= above {
+          (ay + ah + CARD_GAP - slide).min(h - CARD_MARGIN - ch).max(CARD_MARGIN)
         } else {
           (ay - CARD_GAP - ch + slide).max(CARD_MARGIN)
         };

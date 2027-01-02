@@ -44,7 +44,7 @@ pub(super) mod layout {
     /// Of the request, painted into the corner of the window, by which a test knows its picture.
     seq: usize,
     size: Option<[f32; 2]>,
-    double: bool,
+    text_size: Option<crate::settings::TextSize>,
     /// As if other devices had overwritten something.
     lost: bool,
     /// Drawn since the request in this size: a card is placed by where its button was in the frame before.
@@ -85,16 +85,23 @@ pub(super) mod layout {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
   }
 
-  /// Collects anew. `as_if`: with text at 200 %, and with lost edits, else as before.
-  pub fn start(as_if: Option<[bool; 2]>) {
-    let (seq, old) = FRAME.with_borrow(|f| f.as_ref().map_or((0, [false; 2]), |f| (f.seq, [f.double, f.lost])));
-    let [double, lost] = as_if.unwrap_or(old);
+  /// Collects anew. `as_if`: with an overridden text size and with lost edits, else as before.
+  pub fn start(as_if: Option<(Option<crate::settings::TextSize>, bool)>) {
+    let (seq, old) = FRAME.with_borrow(|f| {
+      f.as_ref()
+        .map_or((0, (None, false)), |f| (f.seq, (f.text_size, f.lost)))
+    });
+    let (text_size, lost) = as_if.unwrap_or(old);
     FRAME.set(Some(Frame {
       seq: seq + 1,
-      double,
+      text_size,
       lost,
       ..Frame::default()
     }));
+  }
+
+  pub fn text_size() -> Option<crate::settings::TextSize> {
+    FRAME.with_borrow(|f| f.as_ref().and_then(|f| f.text_size))
   }
 
   pub fn lost() -> bool {
@@ -105,9 +112,11 @@ pub(super) mod layout {
     FRAME.with_borrow(Option::is_some)
   }
 
-  pub fn begin(window: &mut Window) -> Option<f32> {
+  pub fn begin(window: &mut Window) {
     FRAME.with_borrow_mut(|f| {
-      let f = f.as_mut()?;
+      let Some(f) = f.as_mut() else {
+        return;
+      };
       let size = window.viewport_size();
       let size = Some([size.width.into(), size.height.into()]);
       f.frames = if f.size == size { f.frames + 1 } else { 1 };
@@ -117,9 +126,7 @@ pub(super) mod layout {
       if f.frames < SETTLED {
         window.request_animation_frame();
       }
-      window.set_rem_size(px(if f.double { 32. } else { 16. }));
-      Some(if f.double { 26. } else { 13. })
-    })
+    });
   }
 
   /// The colour that stands for a number up to 511: no panel or text has one of them.
@@ -860,8 +867,16 @@ impl Viewer {
         Response::ok()
       }
       #[cfg(gui_test)]
-      Request::Layout { state, double, lost } => {
-        layout::start(Some([double, lost]));
+      Request::Layout {
+        state,
+        double,
+        text_size,
+        lost,
+      } => {
+        let size = text_size
+          .and_then(crate::settings::TextSize::from_percent)
+          .or_else(|| double.then_some(crate::settings::TextSize::Double));
+        layout::start(Some((size, lost)));
         self.close_card(cx);
         self.dismiss_settings();
         self.tree_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
@@ -1332,10 +1347,20 @@ impl Viewer {
             .map(|(tag, b)| (tag.to_owned(), rect(*b))),
         )
         .chain(
-          ["dark", "light", "top", "left", "right"]
-            .into_iter()
-            .zip(&self.choices)
-            .filter_map(|(name, b)| b.borrow().map(|bounds| (name.to_string(), rect(bounds)))),
+          [
+            "dark",
+            "light",
+            "top",
+            "left",
+            "right",
+            "text-size-100",
+            "text-size-125",
+            "text-size-150",
+            "text-size-200",
+          ]
+          .into_iter()
+          .zip(&self.choices)
+          .filter_map(|(name, b)| b.borrow().map(|bounds| (name.to_string(), rect(bounds)))),
         )
         .collect()
     } else {

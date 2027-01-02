@@ -19,6 +19,56 @@ pub enum Dock {
   Top,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSize {
+  #[default]
+  Normal,
+  Large,
+  Larger,
+  Double,
+}
+
+impl TextSize {
+  pub const ALL: [Self; 4] = [Self::Normal, Self::Large, Self::Larger, Self::Double];
+
+  pub const fn percent(self) -> u16 {
+    match self {
+      Self::Normal => oxnote_ui::values::size::TEXT_SIZES[0],
+      Self::Large => oxnote_ui::values::size::TEXT_SIZES[1],
+      Self::Larger => oxnote_ui::values::size::TEXT_SIZES[2],
+      Self::Double => oxnote_ui::values::size::TEXT_SIZES[3],
+    }
+  }
+
+  pub const fn scale(self) -> f32 {
+    self.percent() as f32 / 100.
+  }
+
+  pub const fn from_percent(percent: u16) -> Option<Self> {
+    match percent {
+      100 => Some(Self::Normal),
+      125 => Some(Self::Large),
+      150 => Some(Self::Larger),
+      200 => Some(Self::Double),
+      _ => None,
+    }
+  }
+}
+
+impl serde::Serialize for TextSize {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u16(self.percent())
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for TextSize {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let percent = value.as_u64().and_then(|v| u16::try_from(v).ok());
+    Ok(percent.and_then(Self::from_percent).unwrap_or_default())
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -26,6 +76,8 @@ pub struct Appearance {
   pub dock: Dock,
   /// The width of the page list, if the user changed it.
   pub list: Option<f32>,
+  /// Interface text size in percent (100, 125, 150 or 200).
+  pub text_size: TextSize,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
@@ -257,6 +309,7 @@ mod tests {
         light: true,
         dock,
         list: Some(300.),
+        text_size: TextSize::Larger,
       };
       file.save(&Settings::default());
       file.finish();
@@ -264,16 +317,31 @@ mod tests {
       assert_eq!(reopened.load(), Settings::default());
       assert_eq!(reopened.appearance, file.appearance);
     }
-    std::fs::write(&path, r#"{"appearance":{"dock":"unknown","light":true}}"#).unwrap();
-    file.load();
-    assert_eq!(
-      file.appearance,
-      Appearance {
-        light: true,
-        dock: Dock::Top,
-        list: None
-      }
-    );
+    for size in TextSize::ALL {
+      file.appearance.text_size = size;
+      file.save(&Settings::default());
+      file.finish();
+      let mut reopened = SettingsFile::new(Some(path.clone()));
+      reopened.load();
+      assert_eq!(reopened.appearance.text_size, size);
+    }
+    for bad in [
+      r#"{"appearance":{"dock":"unknown","light":true,"text_size":175}}"#,
+      r#"{"appearance":{"dock":"unknown","light":true,"text_size":"huge"}}"#,
+      r#"{"appearance":{"dock":"unknown","light":true}}"#,
+    ] {
+      std::fs::write(&path, bad).unwrap();
+      file.load();
+      assert_eq!(
+        file.appearance,
+        Appearance {
+          light: true,
+          dock: Dock::Top,
+          list: None,
+          text_size: TextSize::Normal,
+        }
+      );
+    }
     std::fs::remove_dir_all(dir).unwrap();
   }
 

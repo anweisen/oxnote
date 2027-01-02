@@ -828,11 +828,17 @@ kbd {
 #shortcuts .setting { padding-block: 7px; }
 #no-setting { color: var(--dim); padding: 24px 0; text-align: center; }
 #ask { margin: auto; width: min(24rem, var(--safe-width) - 32px); }
-#ask .window { padding: 18px; max-height: calc(var(--safe-height) - 32px); overflow: auto; }
+#ask .window {
+  display: flex;
+  flex-direction: column;
+  padding: 18px;
+  max-height: calc(var(--safe-height) - 32px);
+  overflow: hidden;
+}
 .answers button { white-space: normal; max-width: 100%; }
-#ask h2 { font-size: 1rem; overflow-wrap: anywhere; }
-#ask p { color: var(--dim); margin: 6px 0 18px; }
-.answers { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
+#ask h2 { flex: none; font-size: 1rem; overflow-wrap: anywhere; }
+#ask p { flex: 1 1 auto; min-height: 0; overflow: auto; color: var(--dim); margin: 6px 0 18px; }
+.answers { flex: none; display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
 
 /* menus */
 #menu {
@@ -955,6 +961,9 @@ kbd {
   .setting-option { grid-template-columns: 14px minmax(0, 1fr); }
   .setting-option { row-gap: 0; align-content: center; padding-block: 8px; }
   .opt-desc { grid-column: 2; }
+  #ask { width: min(24rem, var(--safe-width) - 16px); }
+  #ask .window { padding: 14px; max-height: calc(var(--safe-height) - 16px); }
+  #ask p { margin: 6px 0 12px; }
 }
 /* a phone on its side: the two columns stay, the space around the window goes */
 @media (height <= 30rem) {

@@ -71,6 +71,7 @@
     {"id": "theme-auto", "in": "appearance", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:theme=auto", "focus": ["in-settings", "self"]},
     {"id": "dark", "in": "appearance", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:theme=dark", "focus": ["in-settings", "self"]},
     {"id": "light", "in": "appearance", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:theme=light", "focus": ["in-settings", "self"]},
+    {"id": "text-size", "in": "appearance", "press": ["click", "touch", "enter", "space"], "effect": "toggles:text_size=*", "focus": ["in-settings", "self"], "values": [100, 125, 150, 200], "only": "desktop"},
     {"id": "language", "in": "appearance", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:language=*", "focus": ["in-settings", "self"], "values": ["system", "de", "en"]},
     {"id": "top", "in": "writing", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:dock=top", "focus": ["in-settings", "self"]},
     {"id": "left", "in": "writing", "press": {"web": ["click", "touch", "arrows"], "desktop": ["click", "touch", "enter", "space"]}, "effect": "toggles:dock=left", "focus": ["in-settings", "self"]},

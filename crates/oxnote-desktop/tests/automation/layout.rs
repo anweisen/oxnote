@@ -188,6 +188,24 @@ fn dismiss_messages(c: &mut Client) {
   c.ok(json!({"cmd": "notice", "message": null, "close": true}));
 }
 
+fn profile_scale(profile: &str) -> f64 {
+  match profile {
+    "text-125" => 1.25,
+    "text-150" => 1.5,
+    "double" => 2.0,
+    _ => 1.0,
+  }
+}
+
+fn profile_text_size(profile: &str) -> Option<u16> {
+  match profile {
+    "text-125" => Some(125),
+    "text-150" => Some(150),
+    "double" => Some(200),
+    _ => None,
+  }
+}
+
 /// Opens `state` and reads it, from the top of what scrolls to its end.
 fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u32; 2]) -> Vec<(Value, Pixels)> {
   let (name, lost) = match state.strip_suffix("-seen") {
@@ -195,7 +213,13 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
     None => (state, false),
   };
   let opened = if name == "notice" { "plain" } else { name };
-  c.ok(json!({"cmd": "layout", "state": opened, "double": profile == "double", "lost": lost}));
+  c.ok(json!({
+    "cmd": "layout",
+    "state": opened,
+    "double": profile == "double",
+    "text_size": profile_text_size(profile),
+    "lost": lost,
+  }));
   let mut frame = if name == "notice" {
     show_messages(c, size)
   } else {
@@ -205,6 +229,8 @@ fn read(c: &mut Client, picture: &Picture, state: &str, profile: &str, size: [u3
     "list" => "row:",
     "settings" => "language:",
     "sync" => "sync-panel",
+    "menu" => "show_details",
+    "more" => "open-folder:0",
     "notice" => "give-up",
     // without the arrows nobody sees that the row of tools scrolls
     "plain" if has(&frame, "next:0") => STRIP,
@@ -370,12 +396,14 @@ impl Results<'_> {
     let case = format!("{profile}/{w}/{h}");
     self.cases.insert(case.clone());
     let touch = profile == "touch";
+    let scale = profile_scale(profile);
     let window = [
       0.0,
       0.0,
       frames[0].0["size"][0].as_f64().unwrap(),
       frames[0].0["size"][1].as_f64().unwrap(),
     ];
+    let eff_width = window[2] / scale;
     let known = list(&self.contract["controls"]);
     let id_of = |key: &str| {
       let family = |k: &str| key == k || k.ends_with([':', '-']) && key.starts_with(k);
@@ -425,7 +453,7 @@ impl Results<'_> {
         // what a menu may lie over is named
         for b in areas[..i].iter().filter(|b| !a.region && !b.region) {
           let Some(shared) = overlap(a, b) else { continue };
-          let may = |x: &Area, y: &Area| self.named("may_cover", state, &x.id, window[2]) && y.own && over(&shared);
+          let may = |x: &Area, y: &Area| self.named("may_cover", state, &x.id, eff_width) && y.own && over(&shared);
           let (ma, mb) = (may(a, b), may(b, a));
           if ma {
             self.covered.insert(format!("{state}/{}", a.id));
@@ -458,7 +486,7 @@ impl Results<'_> {
     let scrolls = frames[0].0["scrolls"] == true;
     for control in known
       .iter()
-      .filter(|c| !c["desktop"].is_null() && Self::expected(c, window[2], scrolls))
+      .filter(|c| !c["desktop"].is_null() && Self::expected(c, eff_width, scrolls))
     {
       let id = text(&control["id"]);
       let below = if touch {
@@ -469,11 +497,11 @@ impl Results<'_> {
         control["via_below"].as_f64()
       };
       let under = control["via"].as_str().filter(|_| match below {
-        Some(w) => window[2] < w,
-        None => id_below(self.contract, window[2]),
+        Some(w) => eff_width < w,
+        None => id_below(self.contract, eff_width),
       });
       let own = under.or(control["state"].as_str()).unwrap();
-      let stays = own == "plain" && !self.named("hidden", state, id, window[2]);
+      let stays = own == "plain" && !self.named("hidden", state, id, eff_width);
       let sync = control["sync"]
         .as_str()
         .is_none_or(|s| (s == "seen") == state.ends_with("-seen"));
@@ -503,7 +531,7 @@ impl Results<'_> {
       if a.region {
         continue;
       }
-      if a.covered == Some(true) && self.named("may_cover", state, &a.id, window[2]) {
+      if a.covered == Some(true) && self.named("may_cover", state, &a.id, eff_width) {
         self.covered.insert(format!("{state}/{}", a.id));
       } else if a.covered.is_some() {
         issues.add("covered", &a.id, &a.part);
@@ -620,7 +648,7 @@ fn read_all<'a>(contract: &'a Value, profiles: &[Profile], next: &AtomicUsize) -
     for &[w, h] in sizes {
       c.ok(json!({"cmd": "resize", "width": w, "height": h}));
       for state in STATES {
-        if state == "more" && !id_below(contract, w.into()) {
+        if state == "more" && !id_below(contract, f64::from(w) / profile_scale(profile)) {
           continue;
         }
         let frames = read(&mut c, &picture, state, profile, [w, h]);
@@ -658,6 +686,8 @@ fn layout_at_every_size() {
     ("mouse", Hard::OnePage, small),
     ("mouse", Hard::OnePage, large),
     ("touch", Hard::OnePage, &touch_sizes),
+    ("text-125", Hard::OnePage, &few),
+    ("text-150", Hard::OnePage, &few),
     ("double", Hard::OnePage, &few),
     ("de", Hard::OnePage, &few),
     ("pseudo", Hard::OnePage, &few),

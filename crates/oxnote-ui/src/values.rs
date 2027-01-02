@@ -116,6 +116,8 @@ pub mod size {
   /// Corners of a control.
   pub const RADIUS: f32 = 6.;
   pub const TEXT: f32 = 13.;
+  /// Interface text sizes offered on the desktop, in percent.
+  pub const TEXT_SIZES: [u16; 4] = [100, 125, 150, 200];
 }
 
 /// Contrast of two opaque colours after WCAG 2: 1 for the same, 21 for black on white.

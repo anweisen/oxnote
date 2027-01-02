@@ -275,6 +275,7 @@ impl Test {
         }),
       ),
       ("dock", json!(text(&s["appearance"]["dock"]).to_lowercase())),
+      ("text_size", s["appearance"]["text_size"].clone()),
       ("language", json!(settings["language"].as_str().unwrap_or("system"))),
       ("page", s["page"].clone()),
       ("folded", s["folded"].clone()),
@@ -731,6 +732,10 @@ fn press_each(t: &mut Test, controls: &[Control], control: &Control, how: &str, 
     if !outcome.focus.contains(wanted) {
       fail(&format!("focus={}", outcome.focus[0]), key.clone());
     }
+  }
+  if control.key == "text-size:" {
+    t.enter(control, "click");
+    t.click("text-size:0", "click");
   }
 }
 
