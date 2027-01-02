@@ -274,3 +274,27 @@ fn a_press_on_another_page_is_a_first_one() {
   c.ok(json!({"cmd": "key", "keys": "escape"}));
   stop(app, c);
 }
+
+/// Where a press beside the text opens no other box, it only closes the one that is open.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_press_beside_the_text_of_a_read_only_file_closes_its_box() {
+  let dir = TempDir::new("text-read-only");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let (app, mut c) = start_fixture(&dir, &source);
+  let [left, top, width, height] = rect_of(&state(&mut c)["canvas"]);
+  let click = |c: &mut Client, (x, y): (f64, f64)| {
+    for phase in ["down", "up"] {
+      c.ok(json!({"cmd": "mouse", "phase": phase, "x": x, "y": y}));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    !state(c)["text_caret"].is_null()
+  };
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  let places = (2..19).flat_map(|i| (1..10).map(move |k| (f64::from(k) / 10.0, f64::from(i) / 20.0)));
+  let places: Vec<_> = places.map(|(x, y)| (left + width * x, top + height * y)).collect();
+  let word = places.iter().copied().find(|p| click(&mut c, *p)).expect("typed text");
+  let beside = places.iter().rev().copied().find(|p| !click(&mut c, *p));
+  assert!(beside.is_some(), "a press beside {word:?} closes the box");
+  stop(app, c);
+}

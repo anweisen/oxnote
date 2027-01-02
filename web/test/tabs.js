@@ -2898,7 +2898,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         if (how === "button") await page.click("#undo");
         else if (how === "shortcut") await page.keyboard.press("Control+z");
         else {
-          await page.mouse.click(box.x + 200, box.y + 500, { button: "right" });
+          // beside the text, which has a menu of its own
+          await page.mouse.click(box.x + 20, box.y + 500, { button: "right" });
           const item = page.locator("#menu button", { hasText: "Undo" });
           check((await item.getAttribute("aria-disabled")) !== "true", "the menu has it");
           await item.click();

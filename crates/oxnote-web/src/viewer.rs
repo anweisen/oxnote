@@ -2067,6 +2067,10 @@ impl Viewer {
   /// text shows, its box is open afterwards with the word selected, whatever the tool, which comes back once the box
   /// closes. A selection that it is in stays. False, with nothing changed, anywhere else.
   pub fn text_pick(&mut self, x: f32, y: f32, finger: bool) -> bool {
+    if finger {
+      // it is the menu's now, also where the text went away under it: its lift is no tap
+      self.text_ignore();
+    }
     if self.opening() {
       return false;
     }
@@ -2079,7 +2083,6 @@ impl Viewer {
       Ok(())
     });
     if picked {
-      // the finger is the menu's now
       self.text.ignore();
       self.text_quiet = finger && (!typing || self.text_quiet);
       if let Some(text) = self.keys.picked(self.tool) {

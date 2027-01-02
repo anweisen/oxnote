@@ -2399,10 +2399,15 @@ impl Viewer {
     }
   }
 
-  /// A press that is not for text that was picked closes its box: it is for the tool from before.
+  /// A press that is not for text that was picked closes its box: it is for the tool from before. In a notebook that can
+  /// only be read, where a press beside the text opens no other box, the text tool closes it as well.
   fn leave_picked(&mut self, kind: PointerKind, p: oxnote_core::Point, cx: &mut Context<Self>) {
-    let inside = self.doc.as_mut().is_some_and(|d| d.editor.typing_at(p));
-    if self.tool_keys.tool_for(self.tool, kind, inside) == self.tool {
+    let Some(editor) = self.doc.as_mut().map(|d| &mut d.editor) else {
+      return;
+    };
+    let inside = editor.typing_at(p);
+    let stays = self.tool_keys.tool_for(self.tool, kind, inside) == self.tool;
+    if stays && (!editor.is_read_only() || editor.text_caret().is_none() || editor.has_text_at(p)) {
       return;
     }
     self.edit(cx, |ed| ed.text_blur());

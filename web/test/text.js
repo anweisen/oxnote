@@ -26,6 +26,7 @@ const touches = async (page) => {
   return (type, ...points) => cdp.send("Input.dispatchTouchEvent",
     { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
 };
+const fingersDraw = (page) => page.evaluate(() => window.oxnote.viewer().set_touch_mode("draw"));
 const held = (page) => page.evaluate(() => document.activeElement?.id === "text-input");
 const pressed = (page) => page.$$eval("#strip [aria-pressed=true]",
   (els) => els.map((el) => el.id).filter((id) => /^t-/.test(id)));
@@ -121,8 +122,8 @@ exports.cases = {
   },
 
   async "text: where a finger draws, holding it on typed text opens the menu with Copy"(page, tools) {
-    await page.evaluate(() => localStorage.setItem("oxnote-touch", "draw"));
     const [x, y] = await typed(page, tools, ["one two three"]);
+    await fingersDraw(page);
     const at = await words(page, x, y);
     const touch = await touches(page);
     const count = await ops(page);
@@ -159,8 +160,8 @@ exports.cases = {
   },
 
   async "text: while edits are paused, two fingers move the page and one is told why it cannot draw"(page, tools) {
-    await page.evaluate(() => localStorage.setItem("oxnote-touch", "draw"));
     const [x, y] = await typed(page, tools, ["one two three"]);
+    await fingersDraw(page);
     await page.keyboard.press("Escape");
     await pauses(page);
     const panel = () => page.isVisible("#sync");
@@ -187,7 +188,33 @@ exports.cases = {
       await painted(page);
       assert.equal(await panel(), true, `${name}: one finger`);
       await shut();
+      // a pen comes: it was a palm
+      await touch("touchStart", from);
+      await page.evaluate(([x, y]) => document.getElementById("stage").dispatchEvent(new PointerEvent("pointermove",
+        { pointerId: 77, pointerType: "pen", bubbles: true, clientX: x, clientY: y })), beside);
+      await touch("touchEnd");
+      await painted(page);
+      assert.equal(await panel(), false, `${name}: a palm`);
+      // the pen has to be away for a while before a finger counts again
+      await page.evaluate(() => window.oxnote.viewer().pen_leave());
+      await passes(page, 1200);
     }
+  },
+
+  async "text: a finger that is held while its text goes away leaves no box behind"(page, tools) {
+    const [x, y] = await typed(page, tools, ["one two three"]);
+    await fingersDraw(page);
+    const at = await words(page, x, y);
+    await page.keyboard.press("Escape");
+    await choose(page, "text");
+    await apart(page);
+    const touch = await touches(page);
+    await touch("touchStart", at.two.at);
+    await page.evaluate(() => window.oxnote.viewer().pan(0, -300));
+    await passes(page, 750);
+    await touch("touchEnd");
+    await painted(page);
+    assert.equal(await typing(page), false);
   },
 
   async "text: a press on another page is a first one"(page, tools) {
@@ -279,8 +306,8 @@ exports.cases = {
   },
 
   async "text: a finger that draws selects as well, and a second one leaves nothing"(page, tools) {
-    await page.evaluate(() => localStorage.setItem("oxnote-touch", "draw"));
     const [x, y] = await typed(page, tools, ["one two three"]);
+    await fingersDraw(page);
     const at = await words(page, x, y);
     const touch = await touches(page);
     const count = await ops(page);
@@ -436,7 +463,7 @@ exports.cases = {
     await page.mouse.click(...empty);
     await painted(page);
     assert.deepEqual([await typing(page), await held(page)], [false, false]);
-    await page.evaluate(() => window.oxnote.viewer().set_touch_mode("draw"));
+    await fingersDraw(page);
     const touch = await touches(page);
     await touch("touchStart", empty);
     await page.waitForSelector("#menu", { timeout: 3000 });

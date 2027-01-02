@@ -2756,7 +2756,10 @@ function input() {
   const air = (e) => {
     const said = viewer.pen_hover(e.buttons, e.timeStamp);
     if (said & 1) saveSettings();
-    if (said & 2) pointersDown.palm();
+    if (said & 2) {
+      pointersDown.palm();
+      refusedFinger = null;
+    }
     if (said & 6) afterEdit();
     else if (said & 8) showTool();
   };
@@ -2793,7 +2796,8 @@ function input() {
     if (seen !== viewer.pen_seen()) saveSettings(true);
     // the press closed the text box, whatever else it does
     if (typing && !viewer.editing_text()) afterEdit();
-    if (route === GESTURE) refusedFinger = null;
+    // a second finger, or a pen whose palm it was
+    if (route === GESTURE || e.pointerType === "pen") refusedFinger = null;
     if (route === IGNORED) return;
     stage.setPointerCapture(e.pointerId);
     // a read-only notebook takes no edits (the pen does nothing there), but text in it can be selected
