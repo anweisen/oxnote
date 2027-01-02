@@ -1445,9 +1445,12 @@ server.listen(0, async () => {
     const cdp = await multi.context().newCDPSession(multi);
     const mb = await multi.locator("#canvas").boundingBox();
     const dpr = await multi.evaluate(() => window.devicePixelRatio || 1);
+    // 8 ms apart whatever the machine does: a pen that rests for half a second gives way to a mouse
+    let at = Date.now() / 1000;
     const input = (type, x, y, pointerType, pressed) =>
       cdp.send("Input.dispatchMouseEvent", {
         type,
+        timestamp: (at += 0.008),
         x,
         y,
         button: pressed || type !== "mouseMoved" ? "left" : "none",

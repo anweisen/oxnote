@@ -4505,6 +4505,7 @@ pub(crate) fn log_error(msg: &str) {
 #[cfg(test)]
 mod tests {
   use std::cell::Cell;
+  use std::sync::{Mutex, MutexGuard};
 
   use oxnote_core::{
     AssetStore, Block, BlockContent, InkContent, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Stroke,
@@ -4529,7 +4530,15 @@ mod tests {
     format!("{}\n{load}", src.replace("textureLoad(", "strict_load("))
   }
 
-  fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+  /// One device, used by one test at a time and never dropped: the Vulkan loader crashes when a device is made while
+  /// another thread drops its own (M11-10).
+  fn gpu() -> Option<MutexGuard<'static, (wgpu::Device, wgpu::Queue)>> {
+    static GPU: OnceLock<Option<Mutex<(wgpu::Device, wgpu::Queue)>>> = OnceLock::new();
+    let gpu = GPU.get_or_init(|| init_gpu().map(Mutex::new)).as_ref();
+    Some(gpu?.lock().unwrap_or_else(|e| e.into_inner()))
+  }
+
+  fn init_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
       backends: wgpu::Backends::VULKAN,
       ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -4546,8 +4555,9 @@ mod tests {
 
   #[test]
   fn growing_ink_does_not_copy_the_whole_stroke_for_ranking() {
-    let Some((d, q)) = gpu() else { return };
-    let mut canvas = Canvas::new(&d, &q, wgpu::TextureFormat::Rgba8Unorm);
+    let Some(gpu) = gpu() else { return };
+    let (d, q) = &*gpu;
+    let mut canvas = Canvas::new(d, q, wgpu::TextureFormat::Rgba8Unorm);
     let mut s = Stroke {
       id: Default::default(),
       tool: InkTool::Pen,
@@ -4557,24 +4567,25 @@ mod tests {
       flat_ends: false,
       points: (0..500).map(|i| InkPoint::new(i as f32, 0.)).collect(),
     };
-    canvas.set_wet(&d, &q, std::slice::from_ref(&s));
+    canvas.set_wet(d, q, std::slice::from_ref(&s));
     s.points.push(InkPoint::new(500., 1.));
-    canvas.set_wet(&d, &q, &[s]);
+    canvas.set_wet(d, q, &[s]);
     assert!(canvas.renderer.wet_ink.is_empty());
     assert!(canvas.renderer.overlay.wet.len >= 500);
   }
 
   #[test]
   fn tapered_hairlines_rank_the_bend_that_is_drawn() {
-    let Some((d, q)) = gpu() else { return };
+    let Some(gpu) = gpu() else { return };
+    let (d, q) = &*gpu;
     let options = CanvasOptions {
       force_curves: true,
       system_fonts: false,
       ..Default::default()
     };
-    let mut canvas = Canvas::with_options(&d, &q, wgpu::TextureFormat::Rgba8Unorm, options);
-    canvas.finish_late(&d);
-    canvas.set_page(&d, &q, &Page::new(""), &Notebook::new("t"), &MemoryAssetStore::new());
+    let mut canvas = Canvas::with_options(d, q, wgpu::TextureFormat::Rgba8Unorm, options);
+    canvas.finish_late(d);
+    canvas.set_page(d, q, &Page::new(""), &Notebook::new("t"), &MemoryAssetStore::new());
     let mut view = View::new((32, 64), 1.);
     view.zoom = 0.75;
     let mut ink = Vec::new();
@@ -4590,17 +4601,18 @@ mod tests {
       ink.extend([up, back]);
     }
     let wet = &mut canvas.renderer.overlay.wet;
-    wet.write(&d, &q, canvas.renderer.owners.as_ref(), &mut ink);
-    let straight = render_to_rgba(&d, &q, &mut canvas, &view);
+    wet.write(d, q, canvas.renderer.owners.as_ref(), &mut ink);
+    let straight = render_to_rgba(d, q, &mut canvas, &view);
     canvas.renderer.overlay.wet.off_chord = f32::INFINITY;
-    let curved = render_to_rgba(&d, &q, &mut canvas, &view);
+    let curved = render_to_rgba(d, q, &mut canvas, &view);
     let most = straight.iter().zip(curved).map(|(a, b)| a.abs_diff(b)).max().unwrap();
     assert!(most <= 2, "{most}");
   }
 
   #[test]
   fn no_shader_depends_on_loads_outside_of_a_texture() {
-    let Some((d, q)) = gpu() else { return };
+    let Some(gpu) = gpu() else { return };
+    let (d, q) = &*gpu;
     let highlighter = |x: f32| Stroke {
       id: Default::default(),
       tool: InkTool::Highlighter,
@@ -4654,13 +4666,13 @@ mod tests {
           system_fonts: false,
           ..Default::default()
         };
-        let mut canvas = Canvas::with_options(&d, &q, wgpu::TextureFormat::Rgba8Unorm, options);
+        let mut canvas = Canvas::with_options(d, q, wgpu::TextureFormat::Rgba8Unorm, options);
         STRICT.set(false);
-        canvas.set_page(&d, &q, &page, &nb, &store);
+        canvas.set_page(d, q, &page, &nb, &store);
         let s = highlighter(20.0);
-        canvas.add_strokes(&d, &q, ink.id, Point::ZERO, std::slice::from_ref(&s));
-        canvas.lift(&d, &q, &[(ink.id, Point::ZERO, s)]);
-        render_to_rgba(&d, &q, &mut canvas, &view)
+        canvas.add_strokes(d, q, ink.id, Point::ZERO, std::slice::from_ref(&s));
+        canvas.lift(d, q, &[(ink.id, Point::ZERO, s)]);
+        render_to_rgba(d, q, &mut canvas, &view)
       };
       let (lenient, strict) = (draw(false), draw(true));
       let off = lenient.iter().zip(&strict).filter(|(a, b)| a != b).count();

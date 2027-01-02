@@ -240,6 +240,9 @@ late the old test fails with the message of CI, the new one passes.
 busy machine one answer of it takes 1 to 3 seconds and a new canvas needs about 20 of them. The app gives a try up after
 5, 10 and 20 seconds and begins anew, so it had its canvas after more than the 40 seconds that the test waited. It waits
 90 now. Four runs of the part on a calm machine and 32 of the case alone passed before that.
+"One stroke, ended once" (`canvas`, 2027-01-02, CI: 2 down, 3 up): a pen that rests for half a second gives way to a
+mouse, as it should, and a machine held up between two events of the test looks the same. With a pause of 600 ms there the
+old test fails with the same numbers. Its events carry their own times now, 8 ms apart, and it passes with that pause.
 "New page" in `counts` (76 calls, at most 75, 2027-01-01): a page is laid out for 8 ms and then goes on in another call, and
 sometimes another frame, on a machine slowed down 8 times. No time passes inside a call into the viewer any more while the
 calls are counted. The limit is as before, and calls or frames more than that still fail.
@@ -249,9 +252,15 @@ browsers run beside each other at low priority. The calls are made by timers whi
 
 Find out which it is, the test or the app, with the machine slowed down on purpose, and fix that. No longer waits.
 
-### M11-10 The canvas tests died once with SIGSEGV on Ubuntu
+### M11-10 The canvas tests died with SIGSEGV on Ubuntu
 
-Status: open (2027-01-01). Seen once; the cause is not known.
+Status: done (2027-01-02). Three unit tests in `render.rs` each made a Vulkan instance and device and dropped them, side by
+side. The Vulkan loader (`libvulkan.so.1`) crashes when one thread makes a device while another drops its own. They share
+one device now that is never dropped, one test at a time, as the golden tests do. The app has one device: not affected.
+
+Measured with the three tests in a container with the Mesa of CI (26.2.4): 23 of 400 runs crashed, none of 400 with
+`--test-threads=1`, none of 400 with the shared device. With Mesa 25.2.8 none of 300 crashed before the change either.
+Second case: CI run 53260281843, job "rust (ubuntu-latest, canvas)". The notes from before:
 
 What is known, from CI run 53059640820, attempt 1, commit `d402b287`, job "rust (ubuntu-latest, canvas)":
 
@@ -263,11 +272,6 @@ What is known, from CI run 53059640820, attempt 1, commit `d402b287`, job "rust 
   were green, those of the canvas on Windows and macOS too.
 - Nothing in `crates/oxnote-canvas` changed between `92f322b4` and that commit. In `Cargo.lock` only `oxnote-ui` got
   `serde_json`, for its tests.
-
-To do, apart from M25: run the same tests many times with this version of Mesa, with threads and with
-`--test-threads=1`, and keep a core file with its backtrace, to learn which test it is and whether the fault is in the
-driver, in wgpu or in our code. Until then a new case is added here with its run, and a green second attempt does not
-close this.
 
 ### M11-11 Click the close button where it is after the next edit
 
