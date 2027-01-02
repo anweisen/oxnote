@@ -4,9 +4,15 @@
 #[cfg(target_arch = "wasm32")]
 mod page {
   use oxnote_ui::hint::By;
-  use oxnote_ui::layout::{Input, List, Place, dragged, plan, toggled};
+  use oxnote_ui::layout::{Input, List, Place, dragged, plan, row_indent as ui_row_indent, toggled};
   use oxnote_ui::targets::Targets;
   use wasm_bindgen::prelude::*;
+
+  /// Left indent of a row at `depth` in a row that leaves `room` px for indent and title together.
+  #[wasm_bindgen]
+  pub fn row_indent(depth: u32, room: f32) -> f32 {
+    ui_row_indent(depth as usize, room)
+  }
 
   /// The window as it is now: its size, the text size (1 is the normal one), whether controls are sized for a finger,
   /// what the tools take of the width, what the bars take of the height, the page list beside the page and whether Sync

@@ -5042,8 +5042,15 @@ impl Viewer {
     true
   }
 
-  fn rows(&mut self, range: std::ops::Range<usize>, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+  fn rows(
+    &mut self,
+    range: std::ops::Range<usize>,
+    list_width: f32,
+    window: &Window,
+    cx: &mut Context<Self>,
+  ) -> Vec<gpui::AnyElement> {
     let Some(doc) = &self.doc else { return Vec::new() };
+    let scale = f32::from(window.rem_size()) / 16.;
     let rows: Vec<_> = range
       .filter_map(|i| {
         Some(
@@ -5051,6 +5058,8 @@ impl Viewer {
             .row(
               *doc.tree.visible.get(i)?,
               &doc.tree,
+              list_width,
+              scale,
               i == doc.tree.cursor && self.tree_focus.is_focused(window),
               cx,
             )
@@ -5062,7 +5071,15 @@ impl Viewer {
     rows
   }
 
-  fn row(&self, i: usize, tree: &Tree, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+  fn row(
+    &self,
+    i: usize,
+    tree: &Tree,
+    list_width: f32,
+    scale: f32,
+    focused: bool,
+    cx: &mut Context<Self>,
+  ) -> impl IntoElement {
     let p = self.palette();
     let row = &tree.rows[i];
     let label = row.display(self.lang);
@@ -5085,13 +5102,17 @@ impl Viewer {
       }
     };
     let row_h = size::TARGET_MOUSE.max(self.targets.row());
+    let expand_w = 26.;
+    // pane horizontal padding (8 * scale) + border (1) + row pl(4) + pr(4 * scale) + expand + label border (4)
+    let room = (list_width - (9. + 12. * scale + expand_w)).max(0.);
+    let indent = layout::row_indent(row.depth, room);
     div()
       .id(("row", i))
       .w_full()
       .h(px(row_h))
       .flex()
       .items_center()
-      .pl(px(4. + 14. * row.depth.min(8) as f32))
+      .pl(px(4. + indent))
       .pr_1()
       .rounded(px(size::RADIUS))
       .when(selected, |d| {

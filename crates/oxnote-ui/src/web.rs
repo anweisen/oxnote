@@ -74,6 +74,9 @@ fn measures() -> Vec<(&'static str, String)> {
     ("panel-width", rem(layout::PANEL_WIDTH)),
     ("notice-width", rem(layout::NOTICE_WIDTH)),
     ("notices-height", format!("{}%", share(layout::NOTICES_SHARE))),
+    ("indent-step", px(layout::INDENT_STEP)),
+    ("indent-deep", px(layout::INDENT_DEEP)),
+    ("indent-full", px(layout::INDENT_FULL as f32 * layout::INDENT_STEP)),
     ("press", ms(motion::PRESS_MS)),
     ("press-scale", motion::PRESS_SCALE.to_string()),
     ("click", ms(motion::CLICK_MS)),
@@ -234,7 +237,7 @@ mod tests {
       assert!(!sheet.contains(&format!(" --{name}: ")), "--{name} has a second value");
     }
     // set by tree.js for each row and for the list
-    let by_script = ["at", "folder", "group", "section", "section-fill"];
+    let by_script = ["left", "folder", "group", "section", "section-fill"];
     for used in sheet.split("var(--").skip(1) {
       let end = used.find([',', ')']).unwrap();
       let name = &used[..end];

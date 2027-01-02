@@ -870,17 +870,18 @@ impl Viewer {
         d.child(div().px_2().py_1().truncate().text_color(rgb(p.muted)).child(info))
       })
       // builds only the rows in view: a frame must not cost more in a larger notebook
-      .child(
+      .child({
+        let width = s.width;
         uniform_list(
           "tree",
           s.rows,
-          cx.processor(|this, range: std::ops::Range<usize>, window, cx| this.rows(range, window, cx)),
+          cx.processor(move |this, range: std::ops::Range<usize>, window, cx| this.rows(range, width, window, cx)),
         )
         .track_scroll(&self.tree_scroll)
         .flex_1()
         .min_h_0()
-        .w_full(),
-      )
+        .w_full()
+      })
       .when(s.rows == 0, |d| {
         let hint = match self.loading.path().filter(|_| s.loading.is_some()) {
           Some(path) => msg::loading_file(s.lang, &path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),

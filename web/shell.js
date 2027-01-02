@@ -8,7 +8,7 @@ import { ask, askButtons, modalOpen } from "./modal.js";
 import { notice, solved } from "./notices.js";
 import { chooseDock, relabelSettings, settingsInput } from "./settings.js";
 import {
-  currentItem, focusTree, foldAll, itemOf, nameOf, openRow, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
+  currentItem, focusTree, foldAll, itemOf, nameOf, openRow, paneShown, reindentTree, relabelTree, rename, reveal, sections, stuckItem, treeInput,
   pathOf, writeOpen,
 } from "./tree.js";
 
@@ -163,7 +163,9 @@ export function showEditable(on, refusal = null) {
   const now = `${on} ${say(refusal)} ${lang()}`;
   if (now === shownEditable) return;
   shownEditable = now;
+  const wasEditable = pane.classList.contains("editable");
   pane.classList.toggle("editable", on && !refusal);
+  if (wasEditable !== pane.classList.contains("editable")) reindentTree();
   $("new-page").hidden = !on;
   $("new-page").setAttribute("aria-disabled", !!refusal);
   $("new-page").dataset.hint = say(refusal) ?? t.new_page;

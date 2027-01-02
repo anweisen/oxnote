@@ -548,6 +548,37 @@ const cases = {
     assert.equal(await left("empty"), await left("a"), "without an arrow as with one");
   },
 
+  async "deep rows indent by 14 px to level 4, then 4 px, and keep at least 96 px for the title"(page) {
+    const rows = [];
+    for (let d = 0; d < 12; d++) rows.push({ id: `g${d}`, label: `Group ${d}`, depth: d, page: null, kind: "group" });
+    rows.push({ id: "s", label: "Section", depth: 12, page: null, kind: "section" });
+    for (let l = 0; l <= 5; l++) rows.push({ id: `p${l}`, label: `Page level ${l}`, depth: 13 + l, page: l, kind: "page" });
+    await list(page, rows, { mark: 0 });
+    await painted(page);
+    const read = () => page.evaluate(() => [...document.querySelectorAll("#tree .entry")].map((el) => {
+      const r = el.querySelector(".label").getBoundingClientRect();
+      return { id: el.item.id, left: r.left, width: r.width };
+    }));
+    const wide = await read();
+    const byId = (arr, id) => arr.find((r) => r.id === id);
+    for (let d = 1; d <= 4; d++) {
+      const step = byId(wide, `g${d}`).left - byId(wide, `g${d - 1}`).left;
+      assert.ok(Math.abs(step - 14) < 0.5, `depth ${d}: ${step}`);
+    }
+    for (let d = 5; d <= 8; d++) {
+      const step = byId(wide, `g${d}`).left - byId(wide, `g${d - 1}`).left;
+      assert.ok(Math.abs(step - 4) < 0.5, `depth ${d}: ${step}`);
+    }
+    for (const r of wide) assert.ok(r.width >= 95.5, `${r.id} width ${r.width} < 96`);
+
+    // narrowest list (180 px) still leaves at least 96 px for every title
+    await page.evaluate(() => document.documentElement.style.setProperty("--pane", "180px"));
+    await painted(page);
+    await painted(page);
+    for (const r of await read()) assert.ok(r.width >= 95.5, `180px ${r.id} width ${r.width} < 96`);
+    await page.evaluate(() => document.documentElement.style.removeProperty("--pane"));
+  },
+
   async "a stylesheet cached before an update gives way to the new one"(page) {
     const outline = () => page.evaluate(() => getComputedStyle(document.body).outlineStyle);
     const adopted = () => page.evaluate(() => document.adoptedStyleSheets.length);

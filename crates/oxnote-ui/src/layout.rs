@@ -38,6 +38,19 @@ pub const SETTINGS_WHOLE: f32 = 480.;
 pub const NOTICE_WIDTH: f32 = 480.;
 /// Of the page.
 pub const NOTICES_SHARE: f32 = 0.4;
+/// Left indent of a row in the page list: 14 px per level up to the fourth, then 4 px.
+pub const INDENT_STEP: f32 = 14.;
+pub const INDENT_DEEP: f32 = 4.;
+pub const INDENT_FULL: usize = 4;
+/// Minimum width a row of the list keeps for its title, in logical pixels.
+pub const TITLE_MIN: f32 = 96.;
+
+/// Left indent of a row at `depth` (0 at the top of the list) inside `room` (width left in the row for indent and title
+/// together), in logical pixels.
+pub fn row_indent(depth: usize, room: f32) -> f32 {
+  let raw = depth.min(INDENT_FULL) as f32 * INDENT_STEP + depth.saturating_sub(INDENT_FULL) as f32 * INDENT_DEEP;
+  raw.min((room - TITLE_MIN).max(0.))
+}
 
 /// The page list as the user left it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -409,5 +422,28 @@ mod tests {
     beside.list.width = Some(dragged(beside, 900.));
     assert_eq!(beside.list.width, Some(376.));
     assert_eq!(plan(beside).list, Place::Beside(376.));
+  }
+
+  #[test]
+  fn list_rows_indent_by_14_up_to_four_then_4_and_keep_room_for_the_title() {
+    let wide = 300.;
+    let got: Vec<_> = (0..=8).map(|d| row_indent(d, wide)).collect();
+    assert_eq!(got, [0., 14., 28., 42., 56., 60., 64., 68., 72.]);
+    assert_eq!(row_indent(12, wide), 88.);
+    assert_eq!(row_indent(17, wide), 108.);
+    for room in [50., 96., 110., 140., 200., 248.] {
+      for depth in 0..=20 {
+        let indent = row_indent(depth, room);
+        assert!(indent >= 0., "{depth} in {room}: {indent}");
+        if room >= TITLE_MIN {
+          assert!(room - indent >= TITLE_MIN, "{depth} in {room}: {indent}");
+        } else {
+          assert_eq!(indent, 0., "{depth} in {room}: {indent}");
+        }
+        if depth > 0 {
+          assert!(indent >= row_indent(depth - 1, room));
+        }
+      }
+    }
   }
 }

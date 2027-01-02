@@ -2,6 +2,7 @@
 // remembered for each notebook.
 import { maskOf } from "./icons.js";
 import { actionOf, focusedByKey, focusOn, keyFocused, moveFocus } from "./keys.js";
+import { row_indent } from "./pkg/oxnote_web.js";
 
 /** @returns {any} */
 const $ = (id) => document.getElementById(id);
@@ -23,6 +24,7 @@ let selected;
 let choose;
 let rowHeight = 26;
 let viewHeight = 0;
+let treeWidth = 0;
 // how far the list was scrolled when it was hidden
 let offset = 0;
 let first;
@@ -375,8 +377,12 @@ function fill(item) {
   el.item = item;
   const { among, place: number } = query ? item.found : { among: item.parent, place: item.place };
   const at = !query ? item.level - 1 : item.found.among.place ? 1 : 0;
-  el.style.cssText = `top:calc(var(--row)*${item.pos});--at:${at}` +
-    (item.under ? `;--under-pages:${item.under}` : "") + (item.color ? `;--color:${item.color}` : "");
+  const width = treeWidth || Math.max(0, $("pane").offsetWidth - 12) || 236;
+  const padRight = $("pane").classList.contains("editable") ? Math.max(6, rowHeight) : 6;
+  const fixed = (isPage(item) ? 34 : 40) + padRight;
+  const left = row_indent(at, Math.max(0, width - fixed));
+  el.style.cssText = `top:calc(var(--row)*${item.pos});--left:${left}px` +
+    (item.color ? `;--color:${item.color}` : "");
   if (el.tabIndex !== (item === tab ? 0 : -1)) el.tabIndex = item === tab ? 0 : -1;
   const label = el.children[isPage(item) ? 1 : 2];
   if (query) label.replaceChildren(...marked(name));
@@ -689,12 +695,17 @@ export function settleName() {
 
 // follows the size of the window, the pane and the text
 function measure() {
-  const [row, view] = [$("row-size").getBoundingClientRect().height, tree.clientHeight];
+  const [row, view, wide] = [$("row-size").getBoundingClientRect().height, tree.clientHeight, list.clientWidth];
   if (!row) return;
-  const changed = row !== rowHeight || view !== viewHeight;
+  const changed = row !== rowHeight || view !== viewHeight || (wide > 0 && wide !== treeWidth);
   rowHeight = row;
   viewHeight = view;
+  if (wide > 0) treeWidth = wide;
   render(changed);
+}
+
+export function reindentTree() {
+  if (items.length) render(true);
 }
 
 export function paneShown(open) {

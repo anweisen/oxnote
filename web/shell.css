@@ -289,16 +289,13 @@ main {
 #tree > .rows { position: relative; overflow-anchor: none; }
 #row-size { position: absolute; top: 0; height: var(--row); visibility: hidden; }
 .entry {
-  --indent: calc(var(--at) * 12px + var(--more, 0px));
-  /* a label keeps more than half of its row, however deep it is */
-  --left: min(var(--indent), 44%);
   position: absolute;
   width: 100%;
   height: var(--row);
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 6px 0 calc(var(--left) + 20px);
+  padding: 0 6px 0 calc(var(--left) + var(--more, 0px) + 20px);
   border-radius: 5px;
   contain: layout;
   color: var(--dim);
@@ -311,23 +308,19 @@ main {
   position: absolute;
   inset: 0 auto 0 10px;
   width: var(--left);
-  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 12px);
+  --wide: min(var(--left), var(--indent-full));
+  background:
+    repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--indent-step)) 0 0 / var(--wide) 100% no-repeat,
+    repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--indent-deep)) var(--indent-full) 0 / max(0px, var(--left) - var(--indent-full)) 100% no-repeat;
   pointer-events: none;
 }
 .entry .label { flex: 1; line-height: var(--row); }
 .heading { color: var(--fg); }
 /* past the mark of its section */
-.page { --more: 12px; }
-/* none below the mark, only below arrows */
-.page::before {
-  --above: calc((var(--at) - var(--under-pages, 0)) * 12px);
-  --guides: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 12px);
-  background: var(--guides) 0 0 / var(--above) 100% no-repeat,
-    var(--guides) calc(var(--above) + 12px) 0 / calc(var(--under-pages, 0) * 12px) 100% no-repeat;
-}
+.page { --more: var(--indent-step); }
 .arrow {
   position: absolute;
-  left: var(--left);
+  left: calc(var(--left) + var(--more, 0px));
   width: 20px;
   height: var(--row);
   display: grid;

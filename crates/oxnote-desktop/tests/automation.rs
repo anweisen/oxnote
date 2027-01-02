@@ -9654,3 +9654,42 @@ fn cut_off_titles_show_hints_on_hover_and_long_press() {
   assert_eq!(state(&mut c)["tooltip"]["name"], bar_title);
   stop(app, c);
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn list_rows_indent_14_then_4_and_keep_title_room() {
+  let dir = TempDir::new("deep-indent");
+  let book = oxnote_core::synthetic::hard_notebook(oxnote_core::synthetic::Hard::Deep);
+  let path = dir.join("deep.oxnote");
+  let mut store = Store::create(FsStorage::new(&path), book.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(book), 0).unwrap();
+  let (app, mut c) = start_fixture(&dir, &path);
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let controls = state(&mut c)["controls"].clone();
+  let row = |i: usize| rect_of(&controls[format!("row:{i}")]);
+  for d in 1..=4 {
+    let step = row(d)[0] - row(d - 1)[0];
+    assert!((step - 14.0).abs() < 0.5, "depth {d} step {step}");
+  }
+  for d in 5..=12 {
+    let step = row(d)[0] - row(d - 1)[0];
+    assert!((step - 4.0).abs() < 0.5, "depth {d} step {step}");
+  }
+  for i in 0..=18 {
+    let inner_w = row(i)[2] - 4.0;
+    assert!(inner_w >= 95.5, "row {i} title width {inner_w} < 96");
+  }
+  // narrow drawer at 320 px still leaves at least 96 px for every title
+  c.ok(json!({"cmd": "resize", "width": 320.0, "height": 568.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let nav = state(&mut c)["nav_button"].clone();
+  shell_click(&mut c, &nav);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let narrow = state(&mut c)["controls"].clone();
+  for i in 0..=12 {
+    let inner_w = rect_of(&narrow[format!("row:{i}")])[2] - 4.0;
+    assert!(inner_w >= 95.5, "narrow row {i} title width {inner_w} < 96");
+  }
+  stop(app, c);
+}
