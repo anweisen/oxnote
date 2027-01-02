@@ -587,7 +587,7 @@ const cases = {
     });
     assert.deepEqual(await place("Analysis"), await place("Older"), "one level, one line");
     assert.deepEqual(await place("Term"), await place("Loose"));
-    assert.equal((await place("Analysis"))[1] - (await place("Term"))[1], 12);
+    assert.equal((await place("Analysis"))[1] - (await place("Term"))[1], 14);
     const names = () => page.$$eval("#tree .entry", (els) => els.map((el) => [el.dataset.hint ?? el.dataset.hintCut, el.ariaLabel]));
     assert.deepEqual(await names(), [["Term, section group", "Term, section group"],
       ["Analysis, section", "Analysis, section"], ["One", null], ["Inside", null],

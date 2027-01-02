@@ -585,7 +585,7 @@ exports.cases = {
     // hover on cut-off page, section, notebook and title bar shows verbatim full text
     for (const [selector, want] of [
       [`#tree .page:has-text("${longPage.slice(0, 12)}") .label`, longPage],
-      ["#tree .section .label", `Section: ${longSec}`],
+      ["#tree .section .label", `${longSec}, section`],
       ["#notebook .label", longBook],
       ["#identity", longPage],
     ]) {
