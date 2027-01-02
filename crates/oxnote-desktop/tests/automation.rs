@@ -9464,11 +9464,14 @@ fn controls_switch_between_mouse_and_finger_only_after_release() {
   assert_eq!(live_box(&narrow_mouse, "settings:0"), [32, 32]);
   assert!(has_live(&narrow_mouse, "undo:0"), "undo returns at 390 px with mouse");
 
-  // pen hover switches from touch back to 32 px right away when nothing is pressed
+  // a mouse that hovers switches back right away when nothing is pressed, a pen never does
   c.ok(json!({"cmd": "hover", "x": 200.0, "y": 400.0, "by": "touch"}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["touch_targets"], true);
   c.ok(json!({"cmd": "hover", "x": 200.0, "y": 400.0, "by": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["touch_targets"], true);
+  c.ok(json!({"cmd": "hover", "x": 210.0, "y": 400.0, "by": "mouse"}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(state(&mut c)["touch_targets"], false);
   stop(app, c);

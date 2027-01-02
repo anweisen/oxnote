@@ -1,6 +1,7 @@
-//! Whether controls have their size for a finger or for a mouse and pen, and when they switch.
+//! Whether controls have their size for a finger or for a mouse, and when they switch.
 //!
-//! The size follows the last pointer that was used, and changes only while nothing is pressed, so that a control does
+//! The size follows the finger or the mouse, whichever was used last. A pen leaves it as it is: in writing it takes turns
+//! with the palm, and the page would move by the height of the bars each time. It changes only while nothing is pressed, so that a control does
 //! not move under the pointer before its release arrives and the canvas does not change size during a stroke.
 
 use crate::hint::By;
@@ -63,7 +64,11 @@ impl Targets {
   /// A pointer event arrived. `pressed`: whether any pointer is down after this event.
   /// Returns whether the active size changed.
   pub fn see(&mut self, by: By, pressed: bool) -> bool {
-    self.wanted = by == By::Finger;
+    match by {
+      By::Finger => self.wanted = true,
+      By::Mouse => self.wanted = false,
+      By::Pen => {}
+    }
     self.settle(pressed)
   }
 
@@ -123,10 +128,26 @@ mod tests {
     // hover switches right away
     assert!(t.see(By::Finger, false));
     assert!(t.touch());
-    assert!(t.see(By::Pen, false));
+    assert!(t.see(By::Mouse, false));
     assert!(!t.touch());
-    // pen and mouse are the same fine size
-    assert!(!t.see(By::Mouse, false));
+  }
+
+  #[test]
+  fn a_pen_that_takes_turns_with_the_palm_moves_nothing() {
+    for touch in [false, true] {
+      let mut t = Targets::new(touch);
+      assert!(!t.see(By::Pen, false) && !t.see(By::Pen, true) && !t.settle(false));
+      assert_eq!(t.touch(), touch);
+    }
+    let mut t = Targets::new(true);
+    for _ in 0..3 {
+      assert!(!t.see(By::Finger, true) && !t.settle(false));
+      assert!(!t.see(By::Pen, true) && !t.settle(false));
+    }
+    // the switch a finger waits for comes even so
+    let mut t = Targets::new(false);
+    assert!(!t.see(By::Finger, true) && !t.see(By::Pen, true));
+    assert!(t.settle(false) && t.touch());
   }
 
   #[test]

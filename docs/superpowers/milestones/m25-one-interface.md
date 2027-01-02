@@ -226,11 +226,12 @@ they change for both hosts (`PointerTargets` on the web); `TARGET_TOUCH_WEB` is 
 
 - With touch every control is at least 44 px (icons, colour swatches and stroke dots keep their size), rows are 34 px,
   and with a mouse controls are 32 px (caption buttons 38 px wide with a mouse, 44 px with touch; clear, notice, licence
-  and menu controls included). Both hosts switch from the last pointer used and never while a pointer is pressed; on the
+  and menu controls included). Both hosts follow the finger or the mouse, whichever was used last, and never
+  switch while a pointer is pressed. A pen changes nothing: with the palm it would move the page again and again; on the
   web a tap settles after its `click` so a menu does not grow out from under the finger before the command runs.
-- At 390 px with touch, 44 px header buttons plus window buttons need 402 px. Instead of shrinking silently, Undo and
-  Redo move under "More" below `HISTORY_SHOWN_TOUCH` (448 px / 28 rem) in `oxnote_ui::layout`, using the same order as
-  task 12; at 320 px with touch all remaining header buttons stay 44 px.
+- At 390 px with touch, 44 px header buttons plus window buttons need 402 px. Instead of shrinking silently, on the
+  desktop Undo and Redo move under "More" below `HISTORY_SHOWN_TOUCH` (448 px) in `oxnote_ui::layout`. The web has no
+  window buttons: a phone keeps both in the bar down to 360 px, as with a mouse.
 - The three overlaps on the web are gone: `#here` clears `#resize` while continuing its divider, clear buttons sit beside
   their fields inside `.field`, and `.entry input` sits beside the expand arrow at row height (`var(--row)`).
 - Canvas redraws on switching mouse <-> finger: switching to touch (bars grow by 12 px) draws 0 page renders (the page

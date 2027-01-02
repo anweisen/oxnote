@@ -979,12 +979,6 @@ kbd {
   /* with large text and a finger they are wider than the window */
   header > button { flex: 0 1 var(--target); min-width: calc(var(--icon) + 4px); padding: 0; }
 }
-@media (width < 28rem) and (pointer: coarse) {
-  :root:not([data-touch="false"]) .commands { display: none; }
-}
-@media (width < 28rem) {
-  :root[data-touch="true"] .commands { display: none; }
-}
 @media (pointer: coarse) {
   :root:not([data-touch="false"]) #settings .field kbd { display: none; }
 }

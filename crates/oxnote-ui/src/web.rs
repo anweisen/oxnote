@@ -261,7 +261,6 @@ mod tests {
       up_to(layout::LIST_BESIDE),
       up_to(layout::COMMANDS_NAMED),
       below(layout::HISTORY_SHOWN),
-      below(layout::HISTORY_SHOWN_TOUCH),
       from(layout::TOOLS_NAMED),
     ];
     let queries = sheet

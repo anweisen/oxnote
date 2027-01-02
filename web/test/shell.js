@@ -1177,11 +1177,12 @@ const cases = {
     await painted(page);
     assert.equal((await frames()) - beforeSame, 0, "same pointer kind redraws nothing");
 
-    // at 390 px with touch, Undo and Redo move under More so every bar button stays 44 px
+    // no buttons of a window here: a phone keeps Undo and Redo in the bar
     await page.setViewportSize({ width: 390, height: 844 });
     await painted(page);
-    assert.equal(await page.locator("#undo").isVisible(), false, "undo under More at 390 px with touch");
-    assert.deepEqual(await sizeOf("#more"), [44, 44]);
+    for (const id of ["navigation", "more", "undo", "redo", "settings-button"]) {
+      assert.deepEqual(await sizeOf("#" + id), [44, 44], id + " at 390 px");
+    }
 
     // mouse press waits for release before shrinking back
     await dispatch("pointerdown", "mouse", 1, 1);
@@ -1194,7 +1195,7 @@ const cases = {
     await painted(page);
     await page.waitForFunction(() => window.oxnote.quiet());
     assert.deepEqual(await sizeOf("#settings-button"), [32, 32]);
-    assert.equal(await page.locator("#undo").isVisible(), true, "undo returns to bar at 390 px with mouse");
+    assert.equal(await page.locator("#undo").isVisible(), true, "with a mouse too");
     assert.ok((await renders()) - beforeMouseRenders <= 1, "at most one page render when switching to mouse");
     assert.ok((await frames()) - beforeMouseFrames <= 1, "at most one canvas frame when switching to mouse");
   },

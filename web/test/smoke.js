@@ -1892,6 +1892,7 @@ server.listen(0, async () => {
     await touchTap('#settings [data-choice="strong"]');
     check((await chosenPressure()) === "strong", `touch selects strong: ${await chosenPressure()}`);
     // fit at 1280 and in a narrow viewport
+    const fingerRowHeight = (await penRowBox()).height;
     for (const [vw, vh] of [[1280, 800], [640, 700]]) {
       await inkPage.setViewportSize({ width: vw, height: vh });
       const gearBox = await inkPage.locator("#settings-button").boundingBox();
@@ -1905,7 +1906,7 @@ server.listen(0, async () => {
         panelBox && panelBox.x >= 0 && panelBox.x + panelBox.width <= vw + 1 && panelBox.height > 100,
         `web settings fit at ${vw}x${vh}`,
       );
-      check(rowBox.height === penRowHeight, `web pen row keeps its height at ${vw}x${vh}`);
+      check(rowBox.height === fingerRowHeight, `web pen row keeps its height at ${vw}x${vh}`);
     }
     await inkPage.setViewportSize({ width: 1280, height: 800 });
     await inkPage.keyboard.press("Escape");
@@ -1967,6 +1968,8 @@ server.listen(0, async () => {
 
     // fingers draw until a pen is seen, then pan (one) and zoom (two); a palm during a pen stroke is ignored
     const touch = await start(browser, errors);
+    // without a pointer: a mouse would change the size of the controls back, and the page moves with that
+    const choose = (selector) => touch.waitForSelector(selector + ":enabled").then((el) => el.evaluate((to) => to.click()));
     await pickFolder(touch, notebook);
     await touch.evaluate(() => {
       window.oxnote.setTool("pen");
@@ -2054,7 +2057,7 @@ server.listen(0, async () => {
       `a palm neither draws nor ends the pen stroke: ${JSON.stringify(got)}`,
     );
     // the toggle makes fingers draw again
-    await touch.click("#touch");
+    await choose("#touch");
     await touch.waitForTimeout(400);
     await drag(tx - 100, ty - 120, 60, 0);
     got = await taken();
@@ -2062,7 +2065,7 @@ server.listen(0, async () => {
     check((await stored()).touch === "draw", "the toggle is remembered");
     // M10-22: a second finger turns what the first one began into pan and zoom, a later one leaves the stroke alone
     const fittedShot = async () => {
-      await touch.click("#fit");
+      await choose("#fit");
       await touch.waitForFunction(() => window.oxnote.quiet());
       return shot();
     };
@@ -2094,7 +2097,7 @@ server.listen(0, async () => {
     const zoom4 = await touch.evaluate(() => window.oxnote.viewer().zoom());
     check(got.at(-1)?.[0] === "pointer_up", `a stroke drawn for a while stays: ${JSON.stringify(got)}`);
     check(Math.abs(zoom4 / zoom2 - 1) < 0.01, `and the page where it was (${zoom2} -> ${zoom4})`);
-    await touch.click("#undo");
+    await choose("#undo");
     await touch.waitForTimeout(400);
     // M10-3 with "Touch: draw": a palm stroke that ended just before the pen comes into range is taken back, one in
     // progress when the pen hovers is dropped, and a contact larger than a finger draws nothing. Ink is measured where
@@ -2170,8 +2173,8 @@ server.listen(0, async () => {
     // switching the touch mode is the user's own action: the finger stroke before it stays
     const blank6 = await ink(-80);
     await drag(tx + 60, ty - 80, 90, 5);
-    await touch.click("#touch");
-    await touch.click("#touch");
+    await choose("#touch");
+    await choose("#touch");
     await pen("mouseMoved", tx - 200, ty - 150, false);
     await touch.waitForTimeout(200);
     const kept6 = await ink(-80);
@@ -2180,12 +2183,12 @@ server.listen(0, async () => {
     // choosing a tool, the hand too, is the user's own action: the finger stroke before it stays
     const blank9 = await ink(50);
     await drag(tx + 60, ty + 50, 90, 5);
-    await touch.click("#t-hand");
+    await choose("#t-hand");
     await pen("mouseMoved", tx - 200, ty - 150, false);
     await touch.waitForTimeout(200);
     const kept9 = await ink(50);
     check(kept9 > blank9, `a finger stroke before choosing the hand stays (${blank9} -> ${kept9})`);
-    await touch.click("#t-pen");
+    await choose("#t-pen");
     await touch.waitForTimeout(400);
     // a contact that grows into a palm mid-stroke draws nothing
     await taken();
@@ -2232,18 +2235,19 @@ server.listen(0, async () => {
     // any press outside the stage is the user's own action, through one hook (toolbar, page list, panels): a Fit width
     // first, so that the one under test leaves the view and the measured band in place
     await touch.evaluate(() => window.oxnote.setTool("pen"));
-    await touch.click("#fit");
+    await choose("#fit");
     await touch.waitForTimeout(400);
     const pageList = async () => {
       const b = await touch.locator("#tree").boundingBox();
-      await touch.mouse.click(b.x + b.width / 2, b.y + b.height - 5);
+      await fingers("touchStart", [[b.x + b.width / 2, b.y + b.height - 5]]);
+      await fingers("touchEnd", []);
     };
     for (const [y, what, press] of [
-      [250, "Fit width", () => touch.click("#fit")],
+      [250, "Fit width", () => choose("#fit")],
       [-200, "a press on the page list", pageList],
       [-240, "a key press", () => touch.keyboard.press("Shift")],
       [210, "click-only activation of Fit width", () => touch.evaluate(() => document.getElementById("fit").click())],
-      [130, "choosing a colour", () => touch.click('#pen-row [data-choice="blue"]')],
+      [130, "choosing a colour", () => choose('#pen-row [data-choice="blue"]')],
       [170, "click-only activation of Hand", () => touch.evaluate(() => document.getElementById("t-hand").click())],
     ]) {
       const blank = await ink(y);

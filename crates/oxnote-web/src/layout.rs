@@ -75,7 +75,7 @@ mod page {
     }
   }
 
-  /// Whether controls are sized for a finger or a mouse/pen ([`Targets`]).
+  /// Whether controls are sized for a finger or a mouse ([`Targets`]).
   #[wasm_bindgen]
   pub struct PointerTargets(Targets);
 

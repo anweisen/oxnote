@@ -26,7 +26,8 @@ pub const COMMANDS_SHOWN: f32 = 672.;
 /// Undo and Redo stay in the bar down to this with a mouse. Below it the title and the buttons of the window need
 /// their room.
 pub const HISTORY_SHOWN: f32 = 360.;
-/// With a finger (44 px controls), Undo and Redo go under "More" below this so 390 px keeps every button at 44 px.
+/// The same for fingers where the buttons of the window are in the bar too: the desktop. Without them there is room for
+/// both down to `HISTORY_SHOWN`.
 pub const HISTORY_SHOWN_TOUCH: f32 = 448.;
 /// From this width on the tools have their names. With the colours of a pen the row takes 1181 in German, 1268 with the
 /// larger buttons for fingers in English.

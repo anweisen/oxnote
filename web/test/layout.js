@@ -181,9 +181,7 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
     for (const { id, web, state: inState, at, count, sync } of controls) {
       if (!web || (sync && (sync === "seen") !== state.endsWith("-seen"))) continue;
       const when = at?.web ?? {};
-      const above = (touch ? when.touch_above ?? when.above : when.above) ?? 0;
-      const upTo = (touch ? when.touch_up_to ?? when.up_to : when.up_to) ?? Infinity;
-      if (width / scale <= above || width / scale > upTo) continue;
+      if (width / scale <= (when.above ?? 0) || width / scale > (when.up_to ?? Infinity)) continue;
       if (when.scrolls && strip.scrollWidth <= strip.clientWidth + 1) continue;
       // the list stays in these
       const listed = ["rename", "hovered-page", "hovered-section", "here"].includes(state) && "list";
