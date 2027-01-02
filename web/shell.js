@@ -519,8 +519,9 @@ function menuFor(target, at) {
   if (target.closest("#dock")) return keep(() => t.tools, dockMenu);
   if (target.closest("header")) {
     const pid = currentItem()?.id ?? null;
+    const title = () => currentItem()?.name ?? ($("identity").textContent !== "oxnote" ? $("identity").textContent : undefined);
     return keep(() => t.window, () => (app.notebook() === nb && (currentItem()?.id ?? null) === pid ? barMenu() : null),
-      { name: () => currentItem()?.name });
+      { name: title });
   }
   if (target.closest("#stage") || target === document.body) {
     const pid = app.pageId();

@@ -36,7 +36,11 @@ const idOf = (el) => {
 };
 const cut = (el) => [el, ...el.querySelectorAll("*")].some((part) =>
   part.scrollWidth > part.clientWidth + 1 && part.clientWidth && getComputedStyle(part).overflowX !== "visible");
-const saysOf = (el) => el.dataset.hint || (el.dataset.hintCut && cut(el) ? el.dataset.hintCut : "");
+const saysOf = (el) => {
+  if (el.dataset.hint) return { text: el.dataset.hint, cut: false };
+  if (el.dataset.hintCut && cut(el)) return { text: el.dataset.hintCut, cut: true };
+  return null;
+};
 const hostOf = (target) => (target instanceof Element ? target.closest("[data-hint], [data-hint-cut]") : null);
 const hinting = (target) => {
   const el = hostOf(target);
@@ -59,7 +63,8 @@ const sentence = (text) => text.replace(/^./u, (c) => c.toUpperCase());
 function draw(fade = false) {
   const says = on?.isConnected && saysOf(on);
   if (!says) return hide();
-  box.replaceChildren(Object.assign(document.createElement("span"), { textContent: sentence(says) }));
+  const text = says.cut ? says.text : sentence(says.text);
+  box.replaceChildren(Object.assign(document.createElement("span"), { textContent: text }));
   if (keysOf(on.dataset.action)) box.append(capsOf(on.dataset.action));
   const opening = !shown;
   if (opening) {

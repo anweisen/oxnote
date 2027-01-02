@@ -5130,8 +5130,15 @@ impl Viewer {
               })
           }),
       )
-      .child(
-        div()
+      .child({
+        let weight = if selected {
+          gpui::FontWeight::SEMIBOLD
+        } else if !matches!(kind, RowKind::Page(_)) {
+          gpui::FontWeight::BOLD
+        } else {
+          gpui::FontWeight::NORMAL
+        };
+        let d = div()
           .id(("label", i))
           .flex_1()
           .min_w_0()
@@ -5147,7 +5154,7 @@ impl Viewer {
             #[cfg(gui_test)]
             let d = {
               let key = format!("row:{i}"); // i18n-ok: control id
-              automation::layout::button(d, key, 2., automation::layout::Text::Line(label, 0.))
+              automation::layout::button(d, key, 2., automation::layout::Text::ToldWidth(label))
             };
             d
           })
@@ -5158,6 +5165,9 @@ impl Viewer {
               .on_press(
                 format_args!("row:{i}"), // i18n-ok: control id
                 cx.listener(move |this, _, window, cx| {
+                  if this.take_hint_long_pressed() {
+                    return;
+                  }
                   if let RowKind::Page(id) = kind {
                     if let Some(doc) = &mut this.doc {
                       doc.tree.go_to(kind);
@@ -5171,8 +5181,9 @@ impl Viewer {
                   }
                 }),
               )
-          }),
-      )
+          });
+        hints::hinted_cut(d, ("row", i), label.to_owned(), weight, (Side::Below, 2.), None, cx)
+      })
   }
 }
 
@@ -5339,6 +5350,14 @@ impl Render for Viewer {
             .is_some_and(|p| (p.x - e.position.x).abs().max((p.y - e.position.y).abs()) > px(8.))
         {
           this.cancel_card_long_press();
+        }
+        if this.tooltips.long_press.is_some()
+          && this
+            .tooltips
+            .long_origin
+            .is_some_and(|p| (p.x - e.position.x).abs().max((p.y - e.position.y).abs()) > px(8.))
+        {
+          this.cancel_hint_long_press();
         }
       }))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {

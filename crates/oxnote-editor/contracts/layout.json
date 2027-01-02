@@ -147,8 +147,6 @@
     }
   },
   "known": [
-    {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row#13"], "cases": ["deep/1280/800"],
-      "why": "A long title ends in an ellipsis, and no tooltip tells the rest."},
     {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row"], "cases": ["double"],
       "why": "Rows and buttons keep their height when the text is twice as large: its line is higher than the room inside."},
     {"host": "desktop", "state": "settings", "rule": "cut", "ids": [
@@ -163,8 +161,6 @@
         "fit", "insert", "open-file", "open-folder", "redo", "replace-pdf", "undo"
       ], "cases": ["double/320/568"],
       "why": "Rows and buttons keep their height when the text is twice as large: its line is higher than the room inside."},
-    {"host": "desktop", "state": "list", "rule": "cut", "ids": ["row#1", "row#2"], "cases": ["long-titles"],
-      "why": "A long title ends in an ellipsis, and no tooltip tells the rest."},
     {"host": "web", "state": "question", "rule": "outside", "ids": ["answer-yes"], "cases": ["double/320/568"],
       "why": "With text at 200 % the question is higher than the smallest window: the last answer comes into view only by scrolling."},
     {"host": "web", "state": "list", "rule": "small=7", "ids": ["resize"], "cases": [

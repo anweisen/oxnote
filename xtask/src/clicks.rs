@@ -99,6 +99,24 @@ const ELSEWHERE: &[(&str, &str, usize, &str)] = &[
   ),
   (
     "app/hints.rs",
+    "on_mouse_down",
+    1,
+    "a cut-off title: a long press with a finger shows its tooltip",
+  ),
+  (
+    "app/hints.rs",
+    "on_mouse_up",
+    1,
+    "a cut-off title: the end of a long press",
+  ),
+  (
+    "app/hints.rs",
+    "on_mouse_up_out",
+    1,
+    "a cut-off title: the end of a long press outside",
+  ),
+  (
+    "app/hints.rs",
     "on_mouse_event",
     3,
     "a tooltip follows the pointer and goes with a press",

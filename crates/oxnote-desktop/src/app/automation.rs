@@ -69,6 +69,8 @@ pub(super) mod layout {
   pub enum Text<'a> {
     /// None, or its tooltip tells it.
     Told,
+    /// Horizontal ellipsis is told by a cut-off tooltip; still checks vertical fit.
+    ToldWidth(&'a str),
     Line(&'a str, f32),
     /// Only the widest word is measured: that all lines have room, `outside` and the height of the control tell.
     /// The last number is its size, as a part of that of the control.
@@ -137,6 +139,10 @@ pub(super) mod layout {
     };
     match text {
       Text::Told => false,
+      Text::ToldWidth(text) => {
+        let line = line(text, size);
+        line.ascent + line.descent > inner.height
+      }
       Text::Line(text, beside) => {
         let line = line(text, size);
         line.width > inner.width - px(beside) || line.ascent + line.descent > inner.height
@@ -175,19 +181,25 @@ pub(super) mod layout {
     if !active() {
       return d;
     }
-    let (words, beside, part) = match text {
-      Text::Told => (None, 0., None),
-      Text::Line(text, beside) => (Some(text.to_owned()), beside, None),
-      Text::Wraps(text, beside, part) => (Some(text.to_owned()), beside, Some(part)),
+    enum Own {
+      Told,
+      ToldWidth(String),
+      Line(String, f32),
+      Wraps(String, f32, f32),
+    }
+    let own = match text {
+      Text::Told => Own::Told,
+      Text::ToldWidth(text) => Own::ToldWidth(text.to_owned()),
+      Text::Line(text, beside) => Own::Line(text.to_owned(), beside),
+      Text::Wraps(text, beside, part) => Own::Wraps(text.to_owned(), beside, part),
     };
     let probe = canvas(
       move |b, window, cx| {
-        let text = match &words {
-          None => Text::Told,
-          Some(text) => match part {
-            Some(part) => Text::Wraps(text, beside, part),
-            None => Text::Line(text, beside),
-          },
+        let text = match &own {
+          Own::Told => Text::Told,
+          Own::ToldWidth(text) => Text::ToldWidth(text),
+          Own::Line(text, beside) => Text::Line(text, *beside),
+          Own::Wraps(text, beside, part) => Text::Wraps(text, *beside, *part),
         };
         let inner = size(b.size.width - px(2. * border), b.size.height - px(2. * border));
         // a control that cuts off its own text is clipped inside its border: there the clip is that of its outline

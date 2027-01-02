@@ -10,14 +10,14 @@ function show(page, rows, { refresh = false, mark = -1 } = {}) {
   return list(page, rows.map((row) => ({ ...row, page: row.depth ? count++ : null })), { refresh, mark });
 }
 
-function list(page, rows, { refresh = false, mark = -1 } = {}) {
+function list(page, rows, { refresh = false, mark = -1, name = "" } = {}) {
   const kind = (row) => row.kind ?? (row.page === null ? "section" : "page");
-  return page.evaluate(async ([rows, refresh, mark]) => {
+  return page.evaluate(async ([rows, refresh, mark, name]) => {
     const { foldAll, outline, markPage } = await import("./tree.js");
-    outline(rows, markPage, { refresh });
+    outline(rows, markPage, { refresh, name });
     if (!refresh) foldAll(false);
     markPage(mark);
-  }, [rows.map((row) => ({ ...row, kind: kind(row) })), refresh, mark]);
+  }, [rows.map((row) => ({ ...row, kind: kind(row) })), refresh, mark, name]);
 }
 
 const focused = (page) => page.evaluate(() => {

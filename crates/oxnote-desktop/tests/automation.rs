@@ -9547,3 +9547,110 @@ fn controls_switch_between_mouse_and_finger_only_after_release() {
   assert_eq!(state(&mut c)["touch_targets"], false);
   stop(app, c);
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn cut_off_titles_show_hints_on_hover_and_long_press() {
+  let dir = TempDir::new("cut-titles");
+  let notebook = dir.join("cut.oxnote");
+  let long_sec = "long section title ".repeat(12);
+  let long_page = "a".repeat(200);
+  let mut store = Store::create(FsStorage::new(&notebook), Notebook::new("N").id, Uuid::from_u128(1)).unwrap();
+  let s1 = SectionId::new();
+  let s2 = SectionId::new();
+  let mut op1 = section_op(s1, &long_sec);
+  if let Op::CreateSection { pos, .. } = &mut op1 {
+    *pos = "a0".into();
+  }
+  let mut op2 = section_op(s2, "Sec");
+  if let Op::CreateSection { pos, .. } = &mut op2 {
+    *pos = "a1".into();
+  }
+  store
+    .apply(
+      vec![
+        Op::SetNotebook {
+          name: Some("N".into()),
+          color: None,
+        },
+        op1,
+        page_op(s1, "Short", "a0"),
+        page_op(s1, &long_page, "a1"),
+        op2,
+        page_op(s2, "Tiny", "a0"),
+      ],
+      0,
+    )
+    .unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "resize", "width": 1280.0, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // short page and section rows show no tooltip on hover
+  for key in ["row:1", "row:3"] {
+    c.ok(json!({"cmd": "hover", "x": 900.0, "y": 500.0}));
+    hover_control(&mut c, key);
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(state(&mut c)["tooltip"].is_null(), "{key} is not cut off");
+  }
+
+  // cut-off section and lowercase page rows show the exact full title on hover
+  c.ok(json!({"cmd": "hover", "x": 900.0, "y": 500.0}));
+  hover_control(&mut c, "row:0");
+  tooltip(&mut c, &long_sec);
+  c.ok(json!({"cmd": "hover", "x": 900.0, "y": 500.0}));
+  hover_control(&mut c, "row:2");
+  tooltip(&mut c, &long_page);
+
+  // touch long press on a cut-off row shows its full title without switching pages, and stays after lift
+  c.ok(json!({"cmd": "hover", "x": 900.0, "y": 500.0}));
+  tooltip(&mut c, "");
+  assert_eq!(state(&mut c)["page"], "Short");
+  let row2 = state(&mut c)["controls"]["row:2"].clone();
+  let (rx, ry) = centre(&row2);
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": rx, "y": ry, "by": "touch"}));
+  tooltip(&mut c, &long_page);
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": rx, "y": ry, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tooltip"]["name"], long_page);
+  assert_eq!(state(&mut c)["page"], "Short", "long press did not open the row");
+  // next press dismisses it
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": 900.0, "y": 500.0, "by": "touch"}));
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": 900.0, "y": 500.0, "by": "touch"}));
+  tooltip(&mut c, "");
+
+  // touch long press on a non-cut-off row shows no tooltip
+  let row1 = state(&mut c)["controls"]["row:1"].clone();
+  let (sx, sy) = centre(&row1);
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": sx, "y": sy, "by": "touch"}));
+  std::thread::sleep(Duration::from_millis(650));
+  assert!(state(&mut c)["tooltip"].is_null(), "short row shows no long-press hint");
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": sx, "y": sy, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  // title bar: short title shows no hint; cut-off title shows on hover and touch long press
+  c.ok(json!({"cmd": "resize", "width": 600.0, "height": 800.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "hover", "x": 300.0, "y": 500.0, "by": "mouse"}));
+  hover_control(&mut c, "title:0");
+  std::thread::sleep(Duration::from_millis(550));
+  assert!(state(&mut c)["tooltip"].is_null(), "short title bar shows no hint");
+
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let bar_title = format!("{long_page}  ·  N");
+  c.ok(json!({"cmd": "hover", "x": 300.0, "y": 500.0, "by": "mouse"}));
+  hover_control(&mut c, "title:0");
+  tooltip(&mut c, &bar_title);
+  c.ok(json!({"cmd": "hover", "x": 300.0, "y": 500.0, "by": "mouse"}));
+  tooltip(&mut c, "");
+  let title_box = state(&mut c)["controls"]["title:0"].clone();
+  let (tx, ty) = centre(&title_box);
+  c.ok(json!({"cmd": "mouse", "phase": "down", "x": tx, "y": ty, "by": "touch"}));
+  tooltip(&mut c, &bar_title);
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": tx, "y": ty, "by": "touch"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tooltip"]["name"], bar_title);
+  stop(app, c);
+}

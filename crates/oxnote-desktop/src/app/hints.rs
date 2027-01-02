@@ -6,6 +6,8 @@ use std::cell::Cell;
 use gpui::{AnyElement, AvailableSpace, DispatchPhase, Stateful, Task};
 use oxnote_editor::shortcuts::{Action, Combo, Group, SHORTCUTS};
 use oxnote_ui::hint::{By, Hints, SHOW_MS, Side, look, place};
+use oxnote_ui::motion;
+use oxnote_ui::values::size;
 
 use super::*;
 
@@ -52,6 +54,10 @@ pub(super) struct Tooltips {
   tooltip: Option<Tooltip>,
   /// Waits for the pause of the pointer.
   pause: Option<Task<()>>,
+  /// Waits for a finger long press on a cut-off title.
+  pub(super) long_press: Option<Task<()>>,
+  long_pressed: bool,
+  pub(super) long_origin: Option<gpui::Point<Pixels>>,
   scene: Scene,
   /// Kept, as GPUI also tells of a hover while it paints, when the system has no pointer event at hand.
   pointer: Rc<Cell<Pointed>>,
@@ -116,6 +122,110 @@ pub(super) fn hinted(
       };
       this.hover_control(id, over.then(tooltip), window, cx);
     }))
+}
+
+/// Whether `text` drawn in Noto Sans at `font_size` and `weight` does not fit in `room`.
+pub(super) fn text_cut(text: &str, font_size: f32, weight: gpui::FontWeight, room: Pixels, window: &Window) -> bool {
+  if text.is_empty() || room <= px(0.) {
+    return false;
+  }
+  let mut font = window.text_style().font();
+  font.family = SharedString::new_static("Noto Sans"); // i18n-ok: font family
+  font.weight = weight;
+  let run = gpui::TextRun {
+    len: text.len(),
+    font,
+    ..Default::default()
+  };
+  let line = window
+    .text_system()
+    .layout_line(SharedString::from(text.to_owned()), px(font_size), &[run], None);
+  line.width > room + px(1.)
+}
+
+/// A title whose full text shows as a tooltip only when cut off: on hover with a mouse or pen, and on a long press with
+/// a finger. `room_of`: container bounds when the title sits inside a wider drag area.
+pub(super) fn hinted_cut(
+  control: Stateful<gpui::Div>,
+  id: ControlId,
+  name: impl Into<SharedString>,
+  weight: gpui::FontWeight,
+  (side, border): (Side, f32),
+  room_of: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>,
+  cx: &Context<Viewer>,
+) -> Stateful<gpui::Div> {
+  let bounds = Rc::new(Cell::new(Bounds::default()));
+  let name: SharedString = name.into();
+  let at = bounds.clone();
+  #[cfg(gui_test)]
+  let viewer = cx.entity();
+  let hover_name = name.clone();
+  let hover_bounds = bounds.clone();
+  let hover_room = room_of.clone();
+  let press_bounds = bounds;
+  control
+    .child(
+      canvas(
+        move |b, _, _cx| {
+          at.set(b);
+          #[cfg(gui_test)]
+          viewer.update(_cx, |v, _| v.tooltips.controls.insert(id, b));
+        },
+        |_, _, _, _| {},
+      )
+      .absolute()
+      .inset(px(-border)),
+    )
+    .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+      if !*over {
+        return this.hover_control(id, None, window, cx);
+      }
+      let b = hover_bounds.get();
+      let room = hover_room
+        .as_ref()
+        .and_then(|r| *r.borrow())
+        .map_or(b.size.width - px(2. * border), |r| r.size.width);
+      let font_size = size::TEXT * (f32::from(window.rem_size()) / 16.);
+      let tip = text_cut(&hover_name, font_size, weight, room, window).then(|| Tooltip {
+        name: hover_name.clone(),
+        keys: None,
+        side,
+        control: b,
+      });
+      this.hover_control(id, tip, window, cx);
+    }))
+    .on_mouse_down(
+      MouseButton::Left,
+      cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+        if super::pointed_by(window) != By::Finger {
+          return;
+        }
+        let b = press_bounds.get();
+        let room = room_of
+          .as_ref()
+          .and_then(|r| *r.borrow())
+          .map_or(b.size.width - px(2. * border), |r| r.size.width);
+        let font_size = size::TEXT * (f32::from(window.rem_size()) / 16.);
+        if !text_cut(&name, font_size, weight, room, window) {
+          return;
+        }
+        let tip = Tooltip {
+          name: name.clone(),
+          keys: None,
+          side,
+          control: b,
+        };
+        this.begin_hint_long_press(id, tip, e.position, cx);
+      }),
+    )
+    .on_mouse_up(
+      MouseButton::Left,
+      cx.listener(|this, _, _, _| this.cancel_hint_long_press()),
+    )
+    .on_mouse_up_out(
+      MouseButton::Left,
+      cx.listener(|this, _, _, _| this.cancel_hint_long_press()),
+    )
 }
 
 /// Names of colours and window buttons stand in the middle of sentences elsewhere.
@@ -227,9 +337,48 @@ impl Viewer {
   /// A press, a key or a scroll.
   pub(super) fn dismiss_tooltip(&mut self, cx: &mut Context<Self>) {
     self.tooltips.pause = None;
+    self.tooltips.long_press = None;
+    self.tooltips.long_origin = None;
+    self.tooltips.long_pressed = false;
     if self.tooltips.hints.dismiss(self.tooltips.pointer.get().moves) {
       cx.notify();
     }
+  }
+
+  fn begin_hint_long_press(
+    &mut self,
+    id: ControlId,
+    tooltip: Tooltip,
+    position: gpui::Point<Pixels>,
+    cx: &mut Context<Self>,
+  ) {
+    self.tooltips.long_press = None;
+    self.tooltips.long_pressed = false;
+    self.tooltips.long_origin = Some(position);
+    let delay = Duration::from_millis(u64::from(motion::LONG_PRESS_MS));
+    self.tooltips.long_press = Some(cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(delay).await;
+      let _ = this.update(cx, |this, cx| {
+        this.tooltips.long_press = None;
+        this.tooltips.long_origin = None;
+        let busy = this.inking || this.mouse.is_some() || this.drag.is_some() || this.card.is_open();
+        if this.tooltips.hints.long_press(id, busy) {
+          this.tooltips.tooltip = Some(tooltip);
+          this.tooltips.long_pressed = true;
+          this.title_drag.set(false);
+          cx.notify();
+        }
+      });
+    }));
+  }
+
+  pub(super) fn cancel_hint_long_press(&mut self) {
+    self.tooltips.long_press = None;
+    self.tooltips.long_origin = None;
+  }
+
+  pub(super) fn take_hint_long_pressed(&mut self) -> bool {
+    std::mem::take(&mut self.tooltips.long_pressed)
   }
 
   /// The tooltip above everything else, and what makes it go wherever the pointer is.

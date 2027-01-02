@@ -119,6 +119,21 @@ impl<K: Copy + PartialEq> Hints<K> {
     shown
   }
 
+  /// A long press on a cut-off title with a finger: shows its tooltip at once unless busy.
+  pub fn long_press(&mut self, control: K, busy: bool) -> bool {
+    if busy {
+      return false;
+    }
+    *self = Self {
+      over: Some(control),
+      since: 0,
+      shown: true,
+      left: None,
+      dismissed: None,
+    };
+    true
+  }
+
   /// The control whose tooltip shows.
   pub fn shown(&self) -> Option<K> {
     self.over.filter(|_| self.shown)
@@ -251,6 +266,19 @@ mod tests {
     assert!(!hints.due(5000));
     assert_eq!(hints.over('a', By::Pen, false, 4, 5000), Some(SHOW_MS));
     assert!(hints.due(5500));
+  }
+
+  #[test]
+  fn a_long_press_shows_unless_busy_and_dismisses_normally() {
+    let mut hints = Hints::default();
+    assert!(!hints.long_press('a', true));
+    assert_eq!(hints.shown(), None);
+    assert!(hints.long_press('a', false));
+    assert_eq!(hints.shown(), Some('a'));
+    assert!(hints.dismiss(2));
+    assert_eq!(hints.shown(), None);
+    assert_eq!(hints.over('b', By::Mouse, false, 2, 100), None);
+    assert_eq!(hints.over('b', By::Mouse, false, 3, 200), Some(SHOW_MS));
   }
 
   #[test]

@@ -730,7 +730,7 @@ impl Viewer {
         ))
       })
       .child(self.commands(&s.plan, None, s.history, cx))
-      .child(self.drag_area(&s.name))
+      .child(self.drag_area(&s.name, cx))
       .when_some(s.sync.as_ref(), |d, sync| {
         let now = Instant::now();
         let glyph = glyph::sync_glyph(
@@ -1150,8 +1150,22 @@ impl Viewer {
     .size_0()
   }
 
-  fn drag_area(&self, name: &str) -> impl IntoElement + use<> {
-    let name = name.to_owned();
+  fn drag_area(&self, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let name: SharedString = name.to_owned().into();
+    let title = hints::hinted_cut(
+      div()
+        .id("title-text")
+        .max_w_full()
+        .truncate()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(name.clone()),
+      ("title", 0),
+      name,
+      gpui::FontWeight::SEMIBOLD,
+      (Side::Below, 0.),
+      Some(self.caption[0].clone()),
+      cx,
+    );
     div()
       .id("drag")
       .flex_1()
@@ -1192,7 +1206,7 @@ impl Viewer {
             }
           })
       })
-      .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+      .child(title)
   }
 }
 

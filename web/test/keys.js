@@ -569,6 +569,55 @@ exports.cases = {
     assert.deepEqual(nameless, []);
   },
 
+  async "cut-off titles in list, notebook and title bar show verbatim on hover and in touch menus"(page, tools) {
+    await editable(page, tools);
+    const longPage = "a".repeat(200);
+    const longSec = "section ".repeat(25).trim();
+    const longBook = "notebook ".repeat(20).trim();
+    await list(page, [
+      { id: "s", label: longSec, depth: 0, page: null, kind: "section" },
+      { id: "a", label: "short", depth: 1, page: 0 },
+      { id: "b", label: longPage, depth: 1, page: 1 },
+    ], { mark: 1, name: longBook });
+    await page.setViewportSize({ width: 700, height: 800 });
+    await page.waitForTimeout(50);
+
+    // hover on cut-off page, section, notebook and title bar shows verbatim full text
+    for (const [selector, want] of [
+      [`#tree .page:has-text("${longPage.slice(0, 12)}") .label`, longPage],
+      ["#tree .section .label", `Section: ${longSec}`],
+      ["#notebook .label", longBook],
+      ["#identity", longPage],
+    ]) {
+      await away(page);
+      assert.equal((await point(page, selector)).name, want, selector);
+    }
+
+    // short row shows no tooltip
+    await away(page);
+    await page.mouse.move(...(await middle(page, '#tree .page:has-text("short") .label')));
+    await page.waitForTimeout(550);
+    assert.equal(await tooltip(page), null);
+
+    // touch long press opens the menu with the full title at top and no second tooltip
+    const cdp = await page.context().newCDPSession(page);
+    for (const [selector, want] of [
+      [`#tree .page:has-text("${longPage.slice(0, 12)}") .label`, `${longSec} / ${longPage}`],
+      ["#notebook .label", longBook],
+      ["#identity", longPage],
+    ]) {
+      const [x, y] = await middle(page, selector);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await page.waitForSelector("#menu .name");
+      assert.equal(await page.textContent("#menu .name"), want, selector);
+      assert.equal(await tooltip(page), null, "no tooltip alongside menu: " + selector);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#menu", { state: "detached" });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+  },
+
   async "a tooltip follows the language while it shows, with a comma in the width"(page, tools) {
     await editable(page, tools);
     await choose(page, "pen");
