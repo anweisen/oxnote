@@ -234,6 +234,8 @@ async function hostBudgets(page, check, cdp) {
       ["jump", () => page.mouse.wheel(0, 8000)],
     ]) {
       await run(name, moving, { redraws: 1 }, action);
+      // half a second after the finger the controls get its size, and the canvas another height
+      if (name === "fling") await page.waitForFunction(() => document.documentElement.dataset.touch === "true");
     }
 
     await page.locator('#tree .page[data-page="0"]').click();
