@@ -990,13 +990,13 @@ fn a_bare_page_is_read_back_without_drawing_it_again() {
     tip: ink_tip(InkTool::Pen, Color::BLACK, 2.0),
     at: Point::new(-500.0, -500.0),
   };
-  for (size, sizes) in [((120, 80), 1), ((120, 80), 1), ((170, 90), 2), ((100, 90), 3)] {
+  for (size, warmed) in [((120, 80), 1), ((170, 90), 2), ((100, 90), 3), ((120, 80), 3)] {
     let v = view(size, 1.0, Point::ZERO);
     let before = canvas.composites();
     let bare = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
     let mut bgra = oxnote_canvas::render_step_to_bgra(d, q, &mut canvas, &v);
     assert_eq!(canvas.composites(), before, "nothing above it at {size:?}");
-    assert_eq!(canvas.sampled_sizes(), sizes, "the pen does not wait at {size:?}");
+    assert_eq!(canvas.warmed(), warmed, "once for each size, {size:?}");
     bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
     assert!(bare == bgra, "the order at {size:?}");
     assert!(
@@ -1009,6 +1009,13 @@ fn a_bare_page_is_read_back_without_drawing_it_again() {
     assert!(drawn == bare, "the same picture at {size:?}");
     canvas.set_preview(None);
   }
+  // drawn at once at a new size: nothing is left to make ready
+  canvas.set_preview(Some(far));
+  let v = view((130, 90), 1.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  canvas.set_preview(None);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.warmed(), 3);
 }
 
 #[test]

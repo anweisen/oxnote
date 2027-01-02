@@ -152,8 +152,11 @@ is slower beyond the distance of two equal builds. Median in ms, before / after;
   on both pages: nothing slower, a wider window 9.9 to 9.0 and 16 to 15 ms, a sample of the pen 23 / 23. One value is
   unclear: few strokes, Settings open, 640 to 600, 0.4 ms more work on the main thread, the picture not later.
 - The software renderer compiles for 8 ms when a shader first reads a texture of a new size. The copy would have left that
-  to the first sample of the pen, so one pixel is drawn at each new size. Test: `a_bare_page_is_read_back_without_drawing_it_again`.
-  Not measured: a real GPU, macOS.
+  to the first sample of the pen, so one pixel is drawn at each new size, into a target of its own, and only on a software
+  adapter: a real GPU does nothing for it. The last 256 sizes are remembered, because the pixel takes 0.8 ms at each step
+  of a resize. First sample after a new size 2.1 ms (2.0 before this task), 8.9 without the pixel; 640 to 680 with 20,000
+  strokes as above. Tests: `a_bare_page_is_read_back_without_drawing_it_again`,
+  `a_long_resize_does_not_grow_the_list_of_sizes`. Not measured: a real GPU, macOS.
 
 Where the focus goes (done; the rule is `oxnote-ui/src/focus.rs`, its cases `contracts/focus.json`; web and desktop follow
 it, the same mistakes on both had been found by pressing every control):

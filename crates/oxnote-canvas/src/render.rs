@@ -175,9 +175,9 @@ pub struct Renderer {
   /// The last frame left `target` as it was for that reason.
   bare: bool,
   composites: u64,
-  /// Sizes at which the page cache was read by a shader while pictures are read back. llvmpipe compiles for each size a
-  /// texture has at its first use, which takes 8 ms. A bare page would leave that to the first sample of a pen.
-  sampled: HashSet<(u32, u32)>,
+  /// On a software adapter only.
+  warm: Option<Warm>,
+  warmed: u64,
   /// Draw only this much of the target for now, from its top left corner; `None` for all of it.
   pub part: Option<(u32, u32)>,
   /// The view scrolls: content ahead that is large is worth its memory.
@@ -888,6 +888,58 @@ impl Overlay {
   }
 }
 
+/// llvmpipe compiles for each size a texture has when a shader first reads it, which takes 8 ms. A bare page would leave
+/// that to the first sample of a pen, so its cache is read into one pixel at a new size.
+struct Warm {
+  pixel: wgpu::TextureView,
+  sizes: RecentSizes,
+}
+
+/// The last sizes at which the page cache was read, the oldest first. The pixel takes 0.8 ms at each step of a resize,
+/// so sizes met before go without.
+#[derive(Default)]
+struct RecentSizes(VecDeque<(u32, u32)>);
+
+impl RecentSizes {
+  const MOST: usize = 256;
+
+  /// Whether `size` is a new one.
+  fn add(&mut self, size: (u32, u32)) -> bool {
+    if self.0.contains(&size) {
+      return false;
+    }
+    if self.0.len() == Self::MOST {
+      self.0.pop_front();
+    }
+    self.0.push_back(size);
+    true
+  }
+}
+
+#[test]
+fn a_long_resize_does_not_grow_the_list_of_sizes() {
+  let mut sizes = RecentSizes::default();
+  assert!((0..1000).all(|w| sizes.add((w, 700))));
+  assert_eq!(sizes.0.len(), RecentSizes::MOST);
+  assert!(!sizes.add((999, 700)), "a recent one is known");
+  assert!(sizes.add((0, 700)), "the oldest went");
+}
+
+fn compiles_when_drawing(adapter: wgpu::DeviceType) -> bool {
+  adapter == wgpu::DeviceType::Cpu
+}
+
+#[test]
+fn only_a_software_adapter_is_warmed() {
+  use wgpu::DeviceType::*;
+  assert!(compiles_when_drawing(Cpu));
+  assert!(
+    ![Other, IntegratedGpu, DiscreteGpu, VirtualGpu]
+      .into_iter()
+      .any(compiles_when_drawing)
+  );
+}
+
 fn layer(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: (u32, u32)) -> Layer {
   let texture = device.create_texture(&wgpu::TextureDescriptor {
     label: Some("oxnote highlighter layer"),
@@ -1056,6 +1108,7 @@ struct WarmupResources {
 /// non-blocking on ANGLE/Metal while the old canvas keeps drawing.
 pub struct RendererBuilder {
   format: wgpu::TextureFormat,
+  warm: Option<Warm>,
   uniforms: wgpu::Buffer,
   uniform_layout: wgpu::BindGroupLayout,
   uniform_group: wgpu::BindGroup,
@@ -1387,10 +1440,28 @@ impl RendererBuilder {
     #[cfg(not(target_arch = "wasm32"))]
     let threads = {
       let info = device.adapter_info();
-      info.backend != wgpu::Backend::Gl && info.device_type != wgpu::DeviceType::Cpu
+      info.backend != wgpu::Backend::Gl && !compiles_when_drawing(info.device_type)
     };
+    let warm = compiles_when_drawing(device.adapter_info().device_type).then(|| {
+      let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("oxnote warm"),
+        size: wgpu::Extent3d::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+      });
+      Warm {
+        pixel: texture.create_view(&Default::default()),
+        sizes: RecentSizes::default(),
+      }
+    });
     Self {
       format,
+      warm,
       uniforms,
       uniform_layout,
       uniform_group,
@@ -2159,7 +2230,8 @@ impl RendererBuilder {
       read_back: false,
       bare: false,
       composites: 0,
-      sampled: HashSet::new(),
+      warm: self.warm,
+      warmed: 0,
       part: None,
       scrolling: false,
       dirty: None,
@@ -2239,8 +2311,8 @@ impl Renderer {
     self.composites
   }
 
-  pub fn sampled_sizes(&self) -> usize {
-    self.sampled.len()
+  pub fn warmed(&self) -> u64 {
+    self.warmed
   }
 
   /// Where the last frame is instead of in its target. The alpha there means something else.
@@ -3632,8 +3704,15 @@ impl Renderer {
     };
     self.bare = self.read_back && !above && self.mark.len == 0;
     self.composites += u64::from(!self.bare);
-    let first = self.read_back && self.sampled.insert(size);
-    if !self.bare || first {
+    let new = self
+      .warm
+      .as_mut()
+      .filter(|_| self.read_back)
+      .and_then(|w| w.sizes.add(size).then_some(&w.pixel));
+    let pixel = new.filter(|_| self.bare);
+    self.warmed += u64::from(pixel.is_some());
+    // a bare page leaves `target` alone
+    if let Some(target) = pixel.or((!self.bare).then_some(target)) {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("oxnote overlays"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3652,11 +3731,8 @@ impl Renderer {
       });
       pass.set_pipeline(&self.blit);
       pass.set_bind_group(0, &self.cache.as_ref().expect("page cache").group, &[]);
-      if self.bare {
-        scissor(&mut pass, [0, 0, 1, 1]);
-      }
       pass.draw(0..3, 0..1);
-      if scene.is_some() && self.page.is_some() {
+      if !self.bare && scene.is_some() && self.page.is_some() {
         if let Some(lifted) = &lifted {
           self.composite_lifted(&mut pass, lifted);
           scissor(&mut pass, [0, 0, size.0, size.1]);

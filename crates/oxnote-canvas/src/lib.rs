@@ -1135,10 +1135,10 @@ impl Canvas {
     self.renderer.composites()
   }
 
-  /// Test hook: at how many sizes the cached page is ready to be drawn with something above it.
+  /// Test hook: how often a cached page that was not drawn was read into one pixel, on a software adapter only.
   #[doc(hidden)]
-  pub fn sampled_sizes(&self) -> usize {
-    self.renderer.sampled_sizes()
+  pub fn warmed(&self) -> u64 {
+    self.renderer.warmed()
   }
 
   /// Pixels drawn for those parts.
