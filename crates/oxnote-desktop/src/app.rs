@@ -630,6 +630,18 @@ struct Place {
   page: Option<PageId>,
 }
 
+fn read_input(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+  #[cfg(gui_test)]
+  {
+    let waiting = path.with_extension("waiting");
+    let start = std::time::Instant::now();
+    while waiting.exists() && start.elapsed().as_secs() < 15 {
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+  }
+  std::fs::read(path)
+}
+
 fn file_name(path: &std::path::Path) -> String {
   path
     .file_name()
@@ -2950,7 +2962,7 @@ impl Viewer {
     }
     let reading = self.reads(Text::new(|l| file_names(l, &paths)));
     let read = cx.background_executor().spawn(async move {
-      let bytes: Vec<_> = paths.iter().map(std::fs::read).collect();
+      let bytes: Vec<_> = paths.iter().map(|path| read_input(path)).collect();
       (paths, bytes)
     });
     cx.spawn(async move |this, cx| {
@@ -4395,7 +4407,7 @@ impl Viewer {
     // chosen in the dialog for a notebook that is closed by now: nothing here waits for it
     let reading = (self.watch == watch).then(|| self.reads(file_name(&path).into()));
     let read = cx.background_executor().spawn(async move {
-      let bytes = std::fs::read(&path);
+      let bytes = read_input(&path);
       (path, bytes)
     });
     cx.spawn(async move |this, cx| {

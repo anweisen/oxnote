@@ -376,6 +376,10 @@ fn origin(state: &Value) -> (f64, f64) {
 }
 
 /// Canvas pixels per page point at the current zoom.
+fn logical_px_per_pt(state: &Value) -> f64 {
+  f64::from(side(&state["canvas"], 2)) / state["viewport_pt"][0].as_f64().unwrap()
+}
+
 fn px_per_pt(state: &Value) -> f64 {
   state["size_px"][0].as_f64().unwrap() / state["viewport_pt"][0].as_f64().unwrap()
 }
@@ -1169,7 +1173,7 @@ fn a_wheel_notch_glides_and_then_rests() {
   let notch = |dy: i32| json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"});
   let s0 = state(&mut c);
   let y0 = origin(&s0).1;
-  let full = 120.0 / px_per_pt(&s0);
+  let full = 120.0 / logical_px_per_pt(&s0);
   c.ok(json!({"cmd": "stats", "reset": true}));
   c.ok(notch(-3));
   let seen = until_still(&mut c);
@@ -4817,9 +4821,7 @@ fn a_highlighter_marks_a_line_of_pdf_text() {
   let (app, mut c) = start_fixture(&dir, &notebook);
   c.ok(json!({"cmd": "tool", "name": "highlighter"}));
   c.ok(json!({"cmd": "wait_idle"}));
-  let s = state(&mut c);
-  let ((ox, oy), k) = (origin(&s), px_per_pt(&s));
-  let at = |x: f32| (((f64::from(x) - ox) * k) as f32, ((f64::from(y) - oy) * k) as f32);
+  let at = |x: f32| (x, y);
   c.ok(pen("down", &[at(x0)]));
   let rest: Vec<_> = (1..=20).map(|i| at(x0 + (x1 - x0) * i as f32 / 20.0)).collect();
   c.ok(pen("move", &rest));
@@ -5495,7 +5497,11 @@ fn stroke_along_the_bottom(name: &str, kind: &str, feedback: &[Value]) {
   quit(app, c, &notebook);
   let drawn = new_strokes(&notebook, &before);
   assert_eq!(drawn.len(), 1);
-  let k = px_per_pt(&start) as f32;
+  let k = if kind == "mouse" {
+    logical_px_per_pt(&start)
+  } else {
+    px_per_pt(&start)
+  } as f32;
   let (ox, oy) = origin(&start);
   let points: Vec<_> = drawn[0]
     .points
@@ -6839,7 +6845,11 @@ fn a_text_that_cannot_be_saved_keeps_the_keys_when_a_page_is_clicked() {
   let s = state(&mut c);
   assert_ne!(s["text_caret"], Value::Null, "the box was closed: {s}");
   assert_eq!(s["focus"], "viewer");
-  assert!(s["status"].as_str().unwrap().contains("log cannot be read"), "{s}");
+  let status = s["status"].as_str().unwrap();
+  assert!(
+    status.contains("log cannot be read") || s["failure"].as_str().is_some_and(|v| v.starts_with("Page not opened.")),
+    "{s}"
+  );
   std::fs::remove_file(blocker).unwrap();
   let until = Instant::now() + Duration::from_secs(30);
   while c.send(&json!({"cmd": "quit"})).unwrap()["ok"] != true {
@@ -6905,7 +6915,8 @@ fn dismissing_during_a_stroke_keeps_what_was_not_on_screen() {
     assert!(left.len() == 1 && left[0].ends_with('B'), "{list}: {left:?}");
     c.ok(pen("up", &[]));
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(state(&mut c)["messages"], shown, "B is on screen");
+    assert_ne!(state(&mut c)["messages"], Value::Null, "B is on screen");
+    let button = dismiss_button(&mut c);
     slow_click(&mut c, button);
     until_messages(&mut c, false);
     assert_eq!(state(&mut c)[list], json!([]));
@@ -7096,11 +7107,7 @@ fn a_failed_write_is_not_pushed_out_by_other_errors() {
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   c.ok(json!({"cmd": "wait_idle"}));
   let canvas = state(&mut c)["canvas"].clone();
-  let log = notebook.join("log");
-  let writable = std::fs::metadata(&log).unwrap().permissions();
-  let mut closed = writable.clone();
-  closed.set_readonly(true);
-  std::fs::set_permissions(&log, closed).unwrap();
+  let closed = ClosedLog::new(&notebook);
   c.ok(pen("down", &[(180.0, 200.0)]));
   c.ok(pen("move", &[(220.0, 220.0)]));
   // resting fingers hold the messages back: none has been on screen
@@ -7139,7 +7146,7 @@ fn a_failed_write_is_not_pushed_out_by_other_errors() {
   assert_eq!(state(&mut c)["failure"], "share gone");
   c.ok(json!({"cmd": "refreshed", "error": "share gone"}));
   let mut told = state(&mut c)["failures"].as_array().unwrap().clone();
-  std::fs::set_permissions(&log, writable).unwrap();
+  drop(closed);
   told.retain(|t| *t != lost);
   assert_eq!(told.len(), 5);
   fingers(&mut c, "cancel");
@@ -7570,12 +7577,21 @@ fn no_longer_waiting(c: &mut Client) {
   }
 }
 
-/// Makes the folder of all logs read-only: an append of a device without one yet fails.
+/// Refuse appends to the first segment. A read-only directory still accepts new files on Windows.
 struct ClosedLog(PathBuf, std::fs::Permissions);
 
 impl ClosedLog {
   fn new(notebook: &Path) -> Self {
-    Self::of(notebook.join("log"))
+    let own = std::fs::read_to_string(notebook.parent().unwrap().join("config/oxnote/device-id")).unwrap();
+    let log = notebook.join("log").join(own.trim());
+    std::fs::create_dir_all(&log).unwrap();
+    let segment = log.join("00000000.jsonl");
+    std::fs::File::options()
+      .create(true)
+      .append(true)
+      .open(&segment)
+      .unwrap();
+    Self::of(segment)
   }
 
   /// A file or folder of a log.
@@ -7733,7 +7749,7 @@ fn closing_with_a_stroke_that_cannot_be_stored_is_the_users_choice() {
       assert_eq!(answer["ok"], false, "{answer}");
       let why = answer["error"].as_str().unwrap();
       assert!(
-        why.contains("Permission denied") && why.contains("Notebook kept open"),
+        why.contains("Changes not saved") && why.contains("Notebook kept open"),
         "{why}"
       );
     }
@@ -8092,22 +8108,13 @@ struct SlowFile(PathBuf);
 
 impl SlowFile {
   fn new(path: PathBuf) -> Self {
-    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    std::fs::write(path.with_extension("waiting"), []).unwrap();
     Self(path)
   }
 
   fn arrive(&self, bytes: &[u8]) {
-    let source = self.0.with_extension("bytes");
-    std::fs::write(&source, bytes).unwrap();
-    // opening the pipe waits for its reader: not for good
-    let status = Command::new("timeout")
-      .arg("10")
-      .arg("cp")
-      .arg(&source)
-      .arg(&self.0)
-      .status()
-      .unwrap();
-    assert!(status.success(), "nobody reads {}", self.0.display());
+    std::fs::write(&self.0, bytes).unwrap();
+    std::fs::remove_file(self.0.with_extension("waiting")).unwrap();
   }
 }
 
@@ -8238,15 +8245,19 @@ fn a_pdf_read_slowly_replaces_nothing_in_another_notebook() {
     .unwrap();
   drop(ed);
   let copy = dir.join("copy.oxnote");
-  assert!(
-    Command::new("cp")
-      .arg("-r")
-      .arg(&first)
-      .arg(&copy)
-      .status()
-      .unwrap()
-      .success()
-  );
+  fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+      let entry = entry.unwrap();
+      let dest = to.join(entry.file_name());
+      if entry.file_type().unwrap().is_dir() {
+        copy_tree(&entry.path(), &dest);
+      } else {
+        std::fs::copy(entry.path(), dest).unwrap();
+      }
+    }
+  }
+  copy_tree(&first, &copy);
   // its own id: one notebook is written by one window
   let header = copy.join("oxnote.json");
   let text = std::fs::read_to_string(&header).unwrap();

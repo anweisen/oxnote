@@ -358,6 +358,12 @@ fine. To repair before M25-3 reaches `main`:
   The page list stayed in place. The notice layout still updates, but the resize test now draws 0 canvas frames instead
   of 10. The readback host on other platforms still needs to render when its image size changes.
 
-Open, in both builds: no Snap Layouts when the pointer rests on the maximise button. 18 automation tests fail on Windows,
-several because they call Unix commands: make them run there or skip them with the reason. Not checked: 100 and 150 %
-scaling, a real pen and fingers.
+- On Windows at 125 %, 17 of the original 18 failing cases now pass in targeted runs. Besides resize, the tests now use
+  the right units for input, block the log file instead of its directory, check the reported failure, let a new notice
+  change width and use Rust for delayed reads and directory copies. No change to other platforms' input or storage.
+- Still open: `counts::an_action_builds_no_more_than_today`. In the Windows readback host the tools fit at 680 px and
+  scroll at 640. Repeated WaitIdle requests can trigger the builds being counted. Without polling, three readings two
+  seconds apart stayed at 19 title, 21 tree and 18 dock builds for both notebook sizes. A probe at 640 with one WaitIdle
+  still exceeded limits (menu dock 5 vs 3). Separate test overhead from app work before changing any limits.
+
+Open in both builds: no Snap Layouts on hover. Not checked: 100 and 150 % scaling, a real pen and fingers.
