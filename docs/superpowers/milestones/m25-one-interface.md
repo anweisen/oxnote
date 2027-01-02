@@ -284,6 +284,15 @@ Done: Undo and Redo are off, on desktop and web, while there is nothing to undo 
   stroke stands upright without its number. The commands of the title bar keep their names in a wide window: they are
   used rarely.
 
+- Open (user, 2027-01-02): contrast and accessibility of what is drawn, not only of the values. The test in
+  `oxnote-ui/src/values.rs` holds every text colour against every ground in both themes (4.5:1 after WCAG 2), and the edge
+  of a control against the panel (3:1). It does not see opacity in the style sheet, the colours of sections in the page
+  list, nor an edge on another ground (light: 2.84 under the pointer, 2.73 on a selected one; dark: 2.44 there). With the
+  gallery: a check of each component in each state, both themes, in the browser with axe-core (names, roles, contrast;
+  test only, MPL-2.0). To decide there: the selected tool stands out from the bar by 1.25:1 in the light theme and 1.47:1
+  in the dark one and by the colour of its icon; now that the names are gone it needs a mark with 3:1. Also the high
+  contrast mode of the system (`forced-colors`), which nothing looks at yet.
+
 ### M25-5 Field, list row, dialog
 
 Status: open. The desktop gets a text field with input methods; a sample list works in the gallery.
