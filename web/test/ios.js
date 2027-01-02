@@ -129,14 +129,25 @@ const states = [
   ["page at last", "", "#stage", ""],
 ];
 
-// a simulator that has just started may take longer than simctl waits
+function start() {
+  simctl("boot", udid);
+  simctl("bootstatus", udid, "-b");
+}
+
+// a simulator that has just started may take longer than simctl waits, and some never answer until they start again
 async function open(url) {
-  for (let left = 4; ; left--) {
+  for (let tried = 1; ; tried++) {
     try {
       return simctl("openurl", udid, url);
     } catch (e) {
-      if (!left) throw e;
-      await sleep(10000);
+      if (tried === 15) throw e;
+      if (tried % 5) {
+        await sleep(10000);
+        continue;
+      }
+      console.log("the simulator does not answer, it starts again");
+      simctl("shutdown", udid);
+      start();
     }
   }
 }
@@ -152,8 +163,7 @@ async function main() {
   if (!phone) throw new Error("no iPhone simulator with iOS 26 or newer");
   console.log(`${phone.name}, ${system}`);
   udid = phone.udid;
-  if (phone.state !== "Booted") simctl("boot", udid);
-  simctl("bootstatus", udid, "-b");
+  if (phone.state !== "Booted") start();
   const url = `http://127.0.0.1:${server.address().port}/web/index.html`;
   await open(url);
 

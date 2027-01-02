@@ -243,6 +243,8 @@ busy machine one answer of it takes 1 to 3 seconds and a new canvas needs about 
 "One stroke, ended once" (`canvas`, 2027-01-02, CI: 2 down, 3 up): a pen that rests for half a second gives way to a
 mouse, as it should, and a machine held up between two events of the test looks the same. With a pause of 600 ms there the
 old test fails with the same numbers. Its events carry their own times now, 8 ms apart, and it passes with that pause.
+The iPhone simulator of CI (2027-01-02) refused five times within two minutes of its start to open the page, so nothing was
+tested. After five refusals it is started again, twice at most.
 "New page" in `counts` (76 calls, at most 75, 2027-01-01): a page is laid out for 8 ms and then goes on in another call, and
 sometimes another frame, on a machine slowed down 8 times. No time passes inside a call into the viewer any more while the
 calls are counted. The limit is as before, and calls or frames more than that still fail.
