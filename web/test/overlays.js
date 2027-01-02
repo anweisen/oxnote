@@ -2375,6 +2375,15 @@ const cases = {
       { label: "Finger moves the page", more: null, checked: "false", hasTick: false },
       { label: "Open in Settings…", more: null, checked: null, hasTick: false },
     ]);
+    // the two lines stand together in the middle of their entry
+    const [above, between, below] = await page.evaluate(() => {
+      const more = document.querySelector("#menu small");
+      const [row, first, second] = [more.closest("button"), more.previousElementSibling, more].map((el) =>
+        el.getBoundingClientRect());
+      return [first.top - row.top, second.top - first.bottom, row.bottom - second.bottom];
+    });
+    assert.ok(between < 3, `no gap between the two lines: ${between}`);
+    assert.ok(Math.abs(above - below) < 2, `as much room above as below: ${above}, ${below}`);
     // Choose "Finger moves the page"
     await page.locator("#menu button", { hasText: "Finger moves the page" }).click();
     assert.equal(await page.getAttribute("#touch", "aria-pressed"), "false");

@@ -271,6 +271,10 @@ Status: open. Button, toggle, choice, tooltip, menu, card, notice; tool bar and 
 
 Done: Undo and Redo are off, on desktop and web, while there is nothing to undo or redo.
 
+- Fixed (user, 2027-01-02), web only: the entry with two lines in the menu of the touch switch had 8 px too much above and
+  below its second line, because the rule for the hint of an empty window applied to every `small`. The desktop lays its
+  row out by itself and never had it.
+
 ### M25-5 Field, list row, dialog
 
 Status: open. The desktop gets a text field with input methods; a sample list works in the gallery.
