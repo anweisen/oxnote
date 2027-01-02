@@ -5603,7 +5603,8 @@ fn side_dock_click(name: &str, dock: &str, width: f32) {
   let (_dir, _, _, app, mut c) = open_fixture(name);
   click_settings_button(&mut c);
   click_settings_item(&mut c, dock);
-  c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+  // high enough for all colours and widths: the last ones are scrolled away at 800
+  c.ok(json!({"cmd": "resize", "width": width, "height": 1000.0}));
   c.ok(json!({"cmd": "wait_idle"}));
   let open = state(&mut c);
   assert_eq!(open["settings_open"], true);
