@@ -5,6 +5,7 @@
 // screen, in which what lies beside the bar must be what ends the screen. Without a notebook: the simulator of a hosted
 // runner takes 15 s for a picture of one, and Safari gives up on the page. A colour stands for the paper.
 const { execFileSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -54,7 +55,8 @@ const server = http.createServer((req, res) => {
   if (name === "/web/index.html") return res.end(fs.readFileSync(file, "utf8").replace("</body>", client + "</body>"));
   fs.createReadStream(file).pipe(res);
 });
-async function run(step, ms = 60000) {
+// a hosted runner can stand still for more than a minute
+async function run(step, ms = 240000) {
   const said = await new Promise((done, failed) => {
     const late = setTimeout(() => failed(new Error(`no answer from the page to: ${step.slice(0, 80)}`)), ms);
     answer = (said) => (clearTimeout(late), done(said));
@@ -75,7 +77,14 @@ function picture(name, scale) {
   const [start, width, rows, bytes] = [data.readUInt32LE(10), data.readInt32LE(18), data.readInt32LE(22), data.readUInt16LE(28) / 8];
   const line = Math.ceil((width * bytes) / 4) * 4;
   const height = Math.abs(rows);
+  const sum = createHash("sha256");
+  // without the clock
+  for (let y = Math.round(60 * scale); y < height; y++) {
+    const from = start + (rows > 0 ? height - 1 - y : y) * line;
+    sum.update(data.subarray(from, from + width * bytes));
+  }
   return {
+    sum: sum.digest("hex"),
     at(x, y) {
       const near = [[], [], []];
       for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
@@ -164,6 +173,8 @@ async function main() {
   console.log(JSON.stringify(size));
   let failed = 0;
   let first = null;
+  let before = "";
+  let plain = "";
   for (const [name, show, what, hide] of states) {
     await run(show);
     await sleep(1500);
@@ -173,7 +184,18 @@ async function main() {
       failed++;
       console.log(`FAIL ${name}: there ${there}, the document is scrolled by ${scrolled}, menus ${menus}`);
     }
-    const screen = picture(name.replaceAll(" ", "-"), size.scale);
+    // each state looks different from the one before, and only the page like the page. The simulator can stand still
+    // for half a minute while Settings opens or closes, whatever the page does (2027-01-02, seen with older builds too)
+    let screen = picture(name.replaceAll(" ", "-"), size.scale);
+    const old = () => screen.sum === before || (what !== "#stage" && screen.sum === plain);
+    for (let waited = 1; old(); waited++) {
+      if (waited > 30) throw new Error(name + ": its picture never came");
+      await sleep(2000);
+      screen = picture(name.replaceAll(" ", "-"), size.scale);
+      console.log(`${name}: nothing new was drawn, picture ${waited + 1}`);
+    }
+    before = screen.sum;
+    plain ||= before;
     // scripts may hear 0 while Safari shows the document scrolled: only the picture tells
     const top = Array.from({ length: 30 }, (_, i) => screen.at(size.width - 5, 60 + 5 * i).join());
     if (what === "#stage" && String(first ??= top) !== String(top)) {
