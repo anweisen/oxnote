@@ -5592,7 +5592,15 @@ fn unlimited_frames() -> WindowOptions {
 
 pub fn run(mut opts: Options) {
   let automation_channel = opts.automation.take();
-  gpui_platform::application().run(move |cx: &mut App| {
+  #[cfg(gui_test)]
+  let application = if automation_channel.is_some() && std::env::var_os("OXNOTE_TEST_CACHED_VIEWS").is_some() {
+    gpui::Application::new_inaccessible(gpui_platform::current_platform(false))
+  } else {
+    gpui_platform::application()
+  };
+  #[cfg(not(gui_test))]
+  let application = gpui_platform::application();
+  application.run(move |cx: &mut App| {
     if let Err(err) = cx.text_system().add_fonts(vec![
       std::borrow::Cow::Borrowed(include_bytes!("../../oxnote-canvas/fonts/NotoSans-Regular.ttf")),
       std::borrow::Cow::Borrowed(include_bytes!("../../oxnote-canvas/fonts/NotoSans-Bold.ttf")),

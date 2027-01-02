@@ -315,7 +315,13 @@ fn counts_with(pages: usize) -> Vec<Cost> {
   store.apply(into_ops(nb), 0).unwrap();
   drop(store);
   let other = Store::open(FsStorage::new(&notebook), Uuid::from_u128(0xc0)).unwrap();
-  let (app, c) = start_fixture(&dir, &notebook);
+  // Measure cached views without a connected accessibility client. Include the touch switch so the tools
+  // overflow at 680 px without crossing the 672 px breakpoint for the page list and title bar.
+  let (app, c) = start_fixture_env(
+    &dir,
+    &notebook,
+    &[("OXNOTE_TEST_CACHED_VIEWS", "1"), ("OXNOTE_PEN_INPUT", "1")],
+  );
   let mut run = Run {
     c,
     other,

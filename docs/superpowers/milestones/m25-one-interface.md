@@ -364,12 +364,13 @@ fine. To repair before M25-3 reaches `main`:
   The page list stayed in place. The notice layout still updates, but the resize test now draws 0 canvas frames instead
   of 10. The readback host on other platforms still needs to render when its image size changes.
 
-- On Windows at 125 %, 17 of the original 18 failing cases now pass in targeted runs. Besides resize, the tests now use
-  the right units for input, block the log file instead of its directory, check the reported failure, let a new notice
-  change width and use Rust for delayed reads and directory copies. No change to other platforms' input or storage.
-- Still open: `counts::an_action_builds_no_more_than_today`. In the Windows readback host the tools fit at 680 px and
-  scroll at 640. Repeated WaitIdle requests can trigger the builds being counted. Without polling, three readings two
-  seconds apart stayed at 19 title, 21 tree and 18 dock builds for both notebook sizes. A probe at 640 with one WaitIdle
-  still exceeded limits (menu dock 5 vs 3). Separate test overhead from app work before changing any limits.
+- On Windows at 125 %, all 18 original failures now pass in targeted runs. Besides resize, the tests now use the right
+  units for input, block the log file instead of its directory, check the reported failure, let a new notice change
+  width and use Rust for delayed reads and directory copies.
+- Fixed the setup of `counts::an_action_builds_no_more_than_today`. A connected accessibility client needs every view
+  built for the tree even when its state is unchanged. Only the cache test starts without that client. It includes the
+  touch switch so the tools overflow at 680 px without changing the page list or title bar. With 300 and 3000 pages,
+  60 stroke samples built no bars or list, and the menu built the dock three times for three whole-window refreshes.
+  The limits, the polling and accessibility in the app are unchanged.
 
 Open in both builds: no Snap Layouts on hover. Not checked: 100 and 150 % scaling, a real pen and fingers.
