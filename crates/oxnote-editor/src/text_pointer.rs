@@ -78,6 +78,7 @@ struct Last {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextPointer {
+  finger: bool,
   contact: Option<Contact>,
   last: Option<Last>,
 }
@@ -85,6 +86,7 @@ pub struct TextPointer {
 impl TextPointer {
   /// A pointer goes down with the text tool. `extend`: Shift is held.
   pub fn down(&mut self, kind: PointerKind, s: &Sample, extend: bool, zoom: f32) -> TextSteps {
+    self.finger = kind == PointerKind::Touch;
     let at = Point::new(s.x, s.y);
     let near = again_px(kind) * PT_PER_PX / zoom;
     let before = self.last.filter(|l| {
@@ -119,6 +121,26 @@ impl TextPointer {
       press: Some(press),
       drag: None,
     }
+  }
+
+  pub fn title_height(&self, zoom: f32) -> f32 {
+    if self.finger { 44.0 * PT_PER_PX / zoom } else { 0.0 }
+  }
+
+  /// A tap that could have panned the page. A drawing tool keeps its usual behaviour.
+  pub fn title_tap(
+    &mut self,
+    tool: Option<crate::Tool>,
+    kind: PointerKind,
+    at: Point,
+    time: u32,
+    zoom: f32,
+  ) -> Option<TextPress> {
+    if !matches!(tool, None | Some(crate::Tool::Text)) {
+      return None;
+    }
+    let down = self.down(kind, &Sample::new(at.x, at.y, time), false, zoom);
+    down.press.or(self.up().press)
   }
 
   /// It moved; `px_per_pt`: canvas pixels for each point of the page.

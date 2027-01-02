@@ -34,7 +34,7 @@ pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand}
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{PRESSURE_OPTIONS, Presets, PressureOption, Settings, ToolSettings};
 pub use text_pointer::{TextPointer, TextPress, TextSteps, TextUnit};
-pub use textbox::{Motion, TextCaret, TextPos};
+pub use textbox::{Motion, TextCaret, TextPos, TitleKey};
 pub use tool_keys::{TAP_MS, ToolKeys};
 
 /// Typing pause after which a text box's edits are written to the store.

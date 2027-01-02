@@ -538,6 +538,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Closes the text box without what was typed since it was written last.
   fn cancel_text(&mut self, page: PageId) -> Result<(), EditorError> {
     let Some(t) = self.text.take() else { return Ok(()) };
+    if t.original_title.is_some() {
+      self.delta.header = true;
+      return Ok(());
+    }
     self.delta.changed_blocks.push(t.block);
     self.selection_rect = None;
     self.bounds.remove(&t.block);

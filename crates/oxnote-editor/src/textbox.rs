@@ -35,6 +35,12 @@ pub enum Motion {
   DocEnd,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TitleKey {
+  Keep,
+  Cancel,
+}
+
 /// What a press took first. It stays selected while the pointer drags on, by `unit`.
 #[derive(Clone, Copy, Debug)]
 struct Grip {
@@ -56,6 +62,8 @@ pub struct TextCaret {
 
 #[derive(Clone, Debug)]
 pub struct TextBox {
+  /// Original name for a header edit. Its block id is only a key for the layout.
+  pub original_title: Option<String>,
   pub block: BlockId,
   pub page: PageId,
   /// Whether the block exists in the store (false for a box clicked into existence and not written yet).
@@ -80,6 +88,7 @@ pub struct TextBox {
 impl TextBox {
   pub fn new(block: BlockId, page: PageId, stored: bool, pos: String, position: Point, content: TextContent) -> Self {
     let mut t = Self {
+      original_title: None,
       block,
       page,
       stored,

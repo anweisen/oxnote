@@ -145,6 +145,7 @@ struct Drawing {
 
 #[derive(Clone, Debug, Default)]
 pub struct InputRouter {
+  tap: Option<(u32, Device, (f32, f32))>,
   mode: TouchMode,
   pen_seen: bool,
   pen_expected: bool,
@@ -300,6 +301,7 @@ impl InputRouter {
 
   /// A pointer goes down at pixel `at`.
   pub fn down(&mut self, id: u32, device: Device, at: (f32, f32), t: f64, press: Press) -> Route {
+    self.tap = None;
     match device {
       Device::Pen => {
         self.pen_arrives(t);
@@ -347,6 +349,9 @@ impl InputRouter {
             Route::Pan
           }
           Button::Primary if press.hand || press.ctrl => {
+            if !press.ctrl {
+              self.tap = Some((id, device, at));
+            }
             self.primary = Some(Primary {
               id,
               device,
@@ -403,6 +408,9 @@ impl InputRouter {
           self.gesture_moved = false;
           self.gesture_pinched = false;
         }
+        if self.fingers.is_empty() {
+          self.tap = Some((id, device, at));
+        }
         self.fingers.push(Finger { id, at });
         self.gesture_pinched |= self.fingers.len() == 2;
         Route::Gesture
@@ -412,6 +420,12 @@ impl InputRouter {
 
   /// A pointer moves to pixel `at`.
   pub fn moved(&mut self, id: u32, at: (f32, f32)) -> Route {
+    if let Some((pointer, _, start)) = self.tap
+      && pointer == id
+      && start != at
+    {
+      self.tap = None;
+    }
     if let Some(p) = &mut self.primary
       && p.id == id
     {
@@ -464,6 +478,17 @@ impl InputRouter {
     route
   }
 
+  /// Before a real lift only. A second contact, a drag or a context menu rules out a tap.
+  pub fn tap(&self, id: u32) -> Option<(Device, (f32, f32))> {
+    let (pointer, device, at) = self.tap?;
+    (pointer == id && (self.primary.is_some_and(|p| p.id == id) || self.fingers.iter().any(|f| f.id == id)))
+      .then_some((device, at))
+  }
+
+  pub fn cancel_tap(&mut self) {
+    self.tap = None;
+  }
+
   /// A pointer lifts or is cancelled.
   pub fn up(&mut self, id: u32) -> Route {
     if self.primary.is_some_and(|p| p.id == id) {
@@ -512,6 +537,22 @@ mod tests {
       hand: true,
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn a_single_still_hand_contact_can_edit_a_title() {
+    for device in [Device::Touch, Device::Mouse] {
+      let mut r = InputRouter::default();
+      r.down(1, device, (10.0, 15.0), 0.0, hand_press());
+      assert_eq!(r.tap(1), Some((device, (10.0, 15.0))));
+      r.moved(1, (15.0, 15.0));
+      r.moved(1, (10.0, 15.0));
+      assert_eq!(r.tap(1), None);
+    }
+    let mut r = InputRouter::default();
+    r.down(1, Device::Touch, (10.0, 15.0), 0.0, hand_press());
+    r.down(2, Device::Touch, (20.0, 15.0), 0.0, hand_press());
+    assert!(r.tap(1).is_none() && r.tap(2).is_none());
   }
 
   #[test]

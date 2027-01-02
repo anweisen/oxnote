@@ -23,6 +23,7 @@ pub const DIRECT_ENV: &str = "OXNOTE_DIRECT";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PenEvent {
+  Tap(PointerKind, (f32, f32)),
   Down(PointerKind, Sample),
   Move(Vec<Sample>),
   Up,
@@ -531,6 +532,11 @@ impl PenInput {
     if phase != TouchPhase::Down && self.promoted(id, matches!(phase, TouchPhase::Up | TouchPhase::Cancel)) {
       return TouchAction::Promote;
     }
+    if phase == TouchPhase::Up
+      && let Some((_, at)) = self.router.borrow().tap(id)
+    {
+      self.push(PenEvent::Tap(PointerKind::Touch, at));
+    }
     let route = match phase {
       TouchPhase::Down => self.router.borrow_mut().down(
         id,
@@ -711,6 +717,7 @@ impl PenInput {
         }
         PenEvent::View { .. }
         | PenEvent::Release { .. }
+        | PenEvent::Tap(..)
         | PenEvent::Contact
         | PenEvent::Touchpad { .. }
         | PenEvent::Erases(_)

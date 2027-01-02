@@ -56,6 +56,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// then the next page of its section opens, else the one before, else the nearest of another section, and with the
   /// last page of the notebook none is open. The undo history goes on without the steps of deleted pages.
   pub fn tree_edit(&mut self, edit: TreeEdit) -> Result<Uuid, EditorError> {
+    if let TreeEdit::Rename { id, name } = &edit
+      && self.editing_title()
+      && self.page == Some(PageId(*id))
+    {
+      self.look()?;
+      return self.rename(*id, name.trim());
+    }
     self.settle()?;
     match edit {
       TreeEdit::NewPageAfter(page) => {
@@ -350,18 +357,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok((pos, moved.collect()))
   }
 
-  fn rename(&mut self, id: Uuid, name: &str) -> Result<Uuid, EditorError> {
+  pub(super) fn title_op(&self, id: PageId, title: String) -> Op {
+    Op::UpdatePage {
+      id,
+      title: Some(title),
+      level: None,
+      section: None,
+      pos: None,
+      modified_ms: Some(self.now),
+    }
+  }
+
+  pub(super) fn rename(&mut self, id: Uuid, name: &str) -> Result<Uuid, EditorError> {
     let page = PageId(id);
     let op = if let Some(p) = self.meta().pages.get(&page) {
       self.place_of(page)?;
-      (p.title != name).then(|| Op::UpdatePage {
-        id: page,
-        title: Some(name.into()),
-        level: None,
-        section: None,
-        pos: None,
-        modified_ms: Some(self.now),
-      })
+      (p.title != name).then(|| self.title_op(page, name.into()))
     } else {
       self.depth(id).ok_or(EditorError::NoSuchEntry(id))?;
       if name.is_empty() {
@@ -459,7 +470,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let keeps = |change: &Change| {
       let page = match change {
-        Change::Block { page, .. } => Some(*page),
+        Change::Title { page, .. } | Change::Block { page, .. } => Some(*page),
         Change::Text(edit) => Some(edit.page),
         Change::Place(place) => Some(place.page),
         Change::Marks(_) | Change::TextSwap(_) => change.marks().map(|m| m.page),

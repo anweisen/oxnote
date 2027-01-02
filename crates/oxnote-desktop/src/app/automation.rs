@@ -1206,6 +1206,7 @@ impl Viewer {
     if kind == WireKind::Mouse && phase == Phase::Down {
       self.keep_touch_strokes();
     }
+    let tap = self.with_router(|r| r.tap(id));
     let route = self.with_router(|r| match phase {
       Phase::Down => r.down(id, device, at, t, press),
       Phase::Move => r.moved(id, at),
@@ -1218,6 +1219,11 @@ impl Viewer {
     let takeover = route == Route::CancelThenPointer;
     let mut events = crate::pen::palm_events(palm, a.inking.get().is_some(), takeover);
     let pointer = kind.pointer_kind();
+    if phase == Phase::Up
+      && let Some((_, at)) = tap
+    {
+      events.push(PenEvent::Tap(pointer, at));
+    }
     let told = events.len();
     if events.contains(&PenEvent::PalmCancel) {
       a.inking.set(None);

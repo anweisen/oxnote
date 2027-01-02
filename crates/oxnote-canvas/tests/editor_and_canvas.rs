@@ -815,6 +815,51 @@ fn writing_does_not_hold_back_a_page_on_its_way() {
 
 /// Many strokes that came back all over the page wait on top for a page: typing meanwhile does not begin it again.
 #[test]
+fn title_layout_replaces_only_the_header_and_matches_a_prepared_page() {
+  let Some(gpu) = gpu() else { return };
+  let mut page = Page::new("");
+  page.created_ms = Some(0);
+  page.blocks.push(layer(
+    Point::ZERO,
+    vec![bar(Point::new(40.0, 100.0), Point::new(220.0, 160.0), Color::BLACK)],
+  ));
+  let mut host = Host::new(
+    &gpu,
+    page.clone(),
+    Notebook::new("t"),
+    MemoryAssetStore::new(),
+    usize::MAX,
+  );
+  let key = BlockId::new();
+  let context = host.ed.page_context();
+  for title in ["", "A long title crossing the end of the rule", "one", ""] {
+    let h = PageHeader {
+      page: page.id,
+      title: title.into(),
+      created_ms: page.created_ms,
+      editing: Some(key),
+    };
+    host.canvas.update_header(&gpu.0, &gpu.1, &context, &h, "Untitled");
+    let r = host.canvas.caret_rect(key, 0, 0).unwrap();
+    assert_eq!(r.origin.x, 36.0);
+    assert_eq!(host.canvas.title_hit(Point::new(36.0, 26.0), 0.0).unwrap().offset, 0);
+    let pixels = shown(&gpu, &mut host.canvas, &host.assets);
+    if title.is_empty() {
+      continue;
+    }
+    page.title = title.into();
+    let mut other = Host::new(
+      &gpu,
+      page.clone(),
+      Notebook::new("t"),
+      MemoryAssetStore::new(),
+      usize::MAX,
+    );
+    assert!(pixels == shown(&gpu, &mut other.canvas, &other.assets));
+  }
+}
+
+#[test]
 fn typing_does_not_restart_a_page_that_strokes_wait_for() {
   let Some(gpu) = gpu() else { return };
   for n in [60, 600] {

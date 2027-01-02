@@ -194,6 +194,8 @@ pub struct Viewer {
   text_finger: bool,
   /// See [`Self::text_quiet`].
   text_quiet: bool,
+  title_changed: bool,
+  title_language: Lang,
   /// Its key is held: the hand, whatever is selected.
   space: bool,
   /// What the buttons of the pen mean.
@@ -541,6 +543,8 @@ impl Viewer {
       text: TextPointer::default(),
       text_finger: false,
       text_quiet: false,
+      title_changed: false,
+      title_language: Lang::En,
       space: false,
       pen: PenButtons::default(),
       pen_erases: false,
@@ -1099,7 +1103,7 @@ impl Viewer {
     self.changes += 1;
     if let Some(opened) = &mut self.opened {
       // it asks for what is done below
-      opened.editor.take_delta();
+      self.title_changed |= opened.editor.take_delta().title_changed;
     }
     self.drop_preparing();
     // a press on the page before is not the first of two here
@@ -1875,13 +1879,19 @@ impl Viewer {
   /// the text tool on typed text. Elsewhere it draws, and holds still for a shape.
   pub fn holds_at(&mut self, x: f32, y: f32) -> bool {
     let (px, p) = (Point::new(x, y), self.view.to_page(Point::new(x, y)));
-    let inside = self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p));
+    let inside = self
+      .opened
+      .as_mut()
+      .is_some_and(|o| o.editor.typing_at(p) || o.editor.editing_title() && self.canvas.title_hit(p, 0.0).is_some());
     let tool = self.keys.tool_for(self.tool, PointerKind::Touch, inside);
     if !self.router.touch_draws() || self.pans_at(tool, px) {
       return true;
     }
     let canvas = &self.canvas;
-    let picks = |o: &mut Opened| o.editor.text_picks(p, |block, p| canvas.text_hit(block, p));
+    let picks = |o: &mut Opened| {
+      o.editor.can_edit_title() && canvas.title_hit(p, 0.0).is_some()
+        || o.editor.text_picks(p, |block, p| canvas.text_hit(block, p))
+    };
     tool == Some(Tool::Text) && !self.opening() && self.opened.as_mut().is_some_and(picks)
   }
 
@@ -2079,7 +2089,10 @@ impl Viewer {
     let at = self.view.to_page(Point::new(x, y));
     let mut picked = false;
     self.run_on_canvas(|e, canvas| {
-      picked = e.text_pick(at, |block, p| canvas.text_hit(block, p))?;
+      picked = match canvas.title_hit(at, 0.0) {
+        Some(hit) => e.title_pick(at, hit)?,
+        None => e.text_pick(at, |block, p| canvas.text_hit(block, p))?,
+      };
       Ok(())
     });
     if picked {
@@ -2112,9 +2125,63 @@ impl Viewer {
 
   /// Escape: nothing comes of a finger that is down with the text tool and has not done anything yet.
   pub fn text_ignore(&mut self) {
+    self.router.cancel_tap();
     if self.text.is_held() {
       self.text.ignore();
     }
+  }
+
+  pub fn title_locale(&mut self, tag: &str) {
+    self.title_language = said::language(tag);
+  }
+
+  pub fn take_title_rows(&mut self) -> Option<String> {
+    if !std::mem::take(&mut self.title_changed) {
+      return None;
+    }
+    let editor = &self.opened.as_ref()?.editor;
+    let (rows, _) = tree_from_index(&editor.index());
+    let (page, away) = self.place(editor.page_id());
+    Some(serde_json::json!({"rows":rows, "page":page, "page_away":away}).to_string())
+  }
+
+  pub fn title_cursor(&self, x: f32, y: f32) -> Option<bool> {
+    if self.space || self.opening() || !matches!(self.tool, None | Some(Tool::Text)) {
+      return None;
+    }
+    self.canvas.title_hit(self.view.to_page(Point::new(x, y)), 0.0)?;
+    Some(self.opened.as_ref()?.editor.can_edit_title())
+  }
+
+  pub fn title_tap(&mut self, id: u32, time: f64) -> bool {
+    let Some((device, (x, y))) = self.router.tap(id) else {
+      return false;
+    };
+    if self.space || self.opening() || !self.opened.as_ref().is_some_and(|o| o.editor.can_edit_title()) {
+      return false;
+    }
+    let p = self.view.to_page(Point::new(x, y));
+    let Some(press) = self
+      .text
+      .title_tap(self.tool, pen::kind(device), p, time as u32, self.view.zoom)
+    else {
+      return false;
+    };
+    if self
+      .canvas
+      .title_hit(p, self.text.title_height(self.view.zoom))
+      .is_none()
+    {
+      return false;
+    }
+    if let Some(text) = self.keys.picked(self.tool) {
+      self.select(Some(text));
+    }
+    self.select_text(&TextSteps {
+      press: Some(press),
+      drag: None,
+    });
+    true
   }
 
   pub fn undo(&mut self) {
@@ -2191,6 +2258,23 @@ impl Viewer {
   pub fn queue_text_key(&mut self, key: &str, held: u8, repeat: bool) -> bool {
     if !self.editing_text() {
       return false;
+    }
+    if let Some(action) = self.opened.as_ref().and_then(|o| o.editor.title_key(key)) {
+      match action {
+        oxnote_editor::TitleKey::Keep => {
+          self.commands.push_text_blur();
+          return true;
+        }
+        oxnote_editor::TitleKey::Cancel => {
+          self.flush_commands(None);
+          self.edit(|e| {
+            e.discard_title();
+            Ok(())
+          });
+          self.give_tool_back();
+          return true;
+        }
+      }
     }
     let Some(k) = text_key(key, shortcuts::held(held)) else {
       return false;
@@ -2404,6 +2488,10 @@ impl Viewer {
   }
 
   /// Whether typed text waits to be written: the page then calls `tick` until it does not.
+  pub fn tick_due(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.tick_due())
+  }
+
   pub fn needs_tick(&self) -> bool {
     self.opened.as_ref().is_some_and(|o| o.editor.needs_tick())
   }
@@ -3228,6 +3316,9 @@ impl Viewer {
       o.editor.set_block_bounds(rects);
     }
     again |= self.lay_out(&p.blocks);
+    if self.opened.as_ref().is_some_and(|o| o.editor.title_open()) {
+      self.update_header();
+    }
     self.set_bounds();
     if p.switch {
       self.nav.stop();
@@ -3488,9 +3579,24 @@ impl Viewer {
     self.apply_delta();
   }
 
+  fn update_header(&mut self) {
+    if let Some(o) = &self.opened
+      && let Some(h) = o.editor.header()
+    {
+      self.canvas.update_header(
+        &self.device,
+        &self.queue,
+        &o.editor.page_context(),
+        &h,
+        oxnote_i18n::msg::untitled(self.title_language),
+      );
+    }
+  }
+
   fn apply_delta(&mut self) {
     let Some(opened) = &mut self.opened else { return };
     let delta = opened.editor.take_delta();
+    self.title_changed |= delta.title_changed;
     // a stroke in progress or a drag is not on the page yet
     if !delta.is_empty() {
       self.changes += 1;
@@ -3517,6 +3623,9 @@ impl Viewer {
     let on_screen = !self.opening();
     let mut prepare = delta.reload;
     if on_screen {
+      if delta.header || delta.title_changed {
+        self.update_header();
+      }
       self.tell_strokes(&events);
       prepare |= self.lay_out(&delta.changed_blocks);
       // added strokes grow the content, and with it how far the page scrolls
@@ -3568,7 +3677,11 @@ impl Viewer {
         return self.text.ignore();
       }
       self.text_quiet = false;
-      self.run_on_canvas(|e, canvas| e.text_press(press, |block, p| canvas.text_hit(block, p)));
+      let height = self.text.title_height(self.view.zoom);
+      self.run_on_canvas(|e, canvas| match canvas.title_hit(press.at, height) {
+        Some(hit) => e.title_press(press, hit, false),
+        None => e.text_press(press, |block, p| canvas.text_hit(block, p)),
+      });
       self.apply_delta();
     }
     if let Some(to) = steps.drag {
@@ -3594,9 +3707,15 @@ impl Viewer {
       return;
     }
     let p = self.view.to_page(px);
-    let inside = self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p));
+    let inside = self
+      .opened
+      .as_mut()
+      .is_some_and(|o| o.editor.typing_at(p) || o.editor.editing_title() && self.canvas.title_hit(p, 0.0).is_some());
     let stays = self.keys.tool_for(self.tool, kind, inside) == self.tool;
-    if stays && (self.editable() || self.has_text_at(px)) {
+    if stays
+      && (self.editable() || self.has_text_at(px))
+      && (inside || !self.opened.as_ref().is_some_and(|o| o.editor.editing_title()))
+    {
       return;
     }
     self.flush_commands(None);

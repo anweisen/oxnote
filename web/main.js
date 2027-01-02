@@ -300,6 +300,8 @@ function redrawInput() {
 }
 
 // the selected tool's cursor, hidden exactly while the frame on screen shows the hovering tip instead
+/** @type {boolean | undefined} */
+let titleCursor;
 let toolCursor = "";
 let shownCursor = null;
 // the mouse is on a scroll bar
@@ -307,7 +309,8 @@ let overBar = false;
 let contextLost = false;
 
 function showCursor() {
-  const cursor = overBar || selected < 0 ? "default" : !contextLost && viewer?.previewing() ? "none" : toolCursor;
+  const cursor = overBar || selected < 0 ? "default" : !contextLost && viewer?.previewing() ? "none" :
+    titleCursor == null ? toolCursor : titleCursor ? "text" : "default";
   if (cursor === shownCursor) return;
   shownCursor = cursor;
   $("stage").style.cursor = cursor;
@@ -1980,6 +1983,8 @@ function showTool() {
 
 function afterEdit(requestDraw = true) {
   if (!viewer) return;
+  const renamed = viewer.take_title_rows();
+  if (renamed) return followed(JSON.parse(renamed));
   showTool();
   tellError();
   waitOver();
@@ -2001,7 +2006,7 @@ function afterEdit(requestDraw = true) {
   } else if (document.activeElement === text) focusPage();
   // typed text is written after a pause in typing, which needs the editor clock to move; while edits are paused it is
   // written by what ends that
-  if (viewer.needs_tick() && !tickTimer) {
+  if (viewer.tick_due() && !tickTimer) {
     if (viewer.paused()) {
       if (!inking) tellPaused(true);
     } else tickTimer = setTimeout(() => {
@@ -2600,6 +2605,7 @@ function setLanguage(tag) {
     viewer?.set_language(tag);
   } catch {}
   oxLang.change(tag);
+  viewer?.title_locale(lang());
   if (!viewer) return;
   if (!gone()) return saveSettings();
   // a crashed viewer writes no settings: the language is kept all the same
@@ -2727,6 +2733,7 @@ function input() {
   let hoverType = "";
   const unhover = () => {
     if (hovers && viewer?.hover_end()) redraw();
+    titleCursor = undefined;
     hovers = false;
     hoverType = "";
   };
@@ -2747,6 +2754,7 @@ function input() {
     }
     const [x, y] = read(e, here);
     hovers = true;
+    titleCursor = e.pointerType === "mouse" ? viewer.title_cursor(x, y) : undefined;
     hoverType = e.pointerType;
     if (viewer.hover(deviceOf(e), e.buttons, x, y)) redraw();
     showCursor();
@@ -2868,7 +2876,9 @@ function input() {
       if (e.type === "pointerup") paused();
     }
     const near = e.pointerType === "pen" && pointersDown.state(e.pointerId) === SILENT;
+    const tapped = e.pointerType !== "pen" && e.type === "pointerup" && viewer.title_tap(e.pointerId, e.timeStamp);
     const said = viewer.lift(e.pointerId, deviceOf(e), e.buttons, e.timeStamp);
+    if (tapped) afterEdit();
     // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
     if (said & 1 && e.type === "pointerup") redrawInput();
     else if (said & 1) viewer.stop_motion();
@@ -3164,6 +3174,7 @@ async function main() {
   [canvas.width, canvas.height] = presenter.size();
   try {
     viewer = await newViewer();
+    viewer.title_locale(lang());
   } catch (e) {
     status(() => t.no_gpu(`${e}`));
     live($("hint"), () => t.cannot_draw);

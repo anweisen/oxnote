@@ -27,6 +27,11 @@ pub struct Spot {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Change {
+  Title {
+    page: PageId,
+    from: String,
+    to: String,
+  },
   Block {
     id: BlockId,
     page: PageId,
@@ -47,7 +52,10 @@ pub enum Change {
     anchor: Option<StrokeId>,
   },
   /// A stroke that goes to another ink block and keeps its id.
-  Move { from: Spot, to: Spot },
+  Move {
+    from: Spot,
+    to: Spot,
+  },
   /// The stroke as drawn and the strokes in its place, all in one ink block: never both
   /// (see `Editor::swap_in_batch`).
   Swap(Vec<Change>),
@@ -258,6 +266,11 @@ impl Change {
         to_text: !swap.to_text,
         ..*swap
       })),
+      Change::Title { page, from, to } => Change::Title {
+        page,
+        from: to,
+        to: from,
+      },
       Change::Document { id, from, to } => Change::Document { id, from: to, to: from },
     }
   }
@@ -319,7 +332,7 @@ impl Change {
         fix(&mut swap.marks.id);
         fix(&mut swap.ink_block);
       }
-      Change::Document { .. } => {}
+      Change::Title { .. } | Change::Document { .. } => {}
     }
   }
 }

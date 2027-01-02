@@ -45,6 +45,25 @@ fn selected(c: &mut Client) -> Option<String> {
   state(c)["text_caret"]["selected"].as_str().map(String::from)
 }
 
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn hand_edits_the_title_and_undo_restores_it() {
+  let (_dir, _, _, app, mut c) = open_fixture("title-hand");
+  let before = state(&mut c)["page"].clone();
+  c.ok(json!({"cmd":"tool", "name":"hand"}));
+  press(&mut c, (65.0, 26.0), json!({}));
+  assert!(!state(&mut c)["text_caret"].is_null());
+  for key in ["ctrl-a", "x->x", "enter"] {
+    c.ok(json!({"cmd":"key", "keys":key}));
+  }
+  c.ok(json!({"cmd":"wait_idle"}));
+  assert_eq!(state(&mut c)["page"], "x");
+  c.ok(json!({"cmd":"key", "keys":"ctrl-z"}));
+  c.ok(json!({"cmd":"wait_idle"}));
+  assert_eq!(state(&mut c)["page"], before);
+  stop(app, c);
+}
+
 fn apart() {
   std::thread::sleep(Duration::from_millis(600));
 }

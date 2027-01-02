@@ -128,6 +128,8 @@ pub enum Item {
 /// A replaced stroke (moved, undone move) shows up as removed and added.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageDelta {
+  pub header: bool,
+  pub title_changed: bool,
   /// Prepare the whole page again (page switched, remote changes arrived).
   pub reload: bool,
   /// Strokes in block coordinates with their block's origin on the page (its position plus what it is anchored to,
@@ -602,6 +604,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn tick(&mut self, now_ms: i64) -> Result<(), EditorError> {
     self.now = now_ms;
     if let Some(t) = &self.text
+      && (t.original_title.is_none() || self.text_left())
       && now_ms - t.last_edit >= TEXT_COMMIT_MS
     {
       self.write_typed()?;
@@ -612,6 +615,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Whether text waits to be written, so the host should keep calling [`Editor::tick`].
   pub fn needs_tick(&self) -> bool {
     self.text.as_ref().is_some_and(|t| t.dirty) || self.text_left()
+  }
+
+  pub fn tick_due(&self) -> bool {
+    self.needs_tick() && !self.editing_title()
   }
 
   pub fn page_id(&self) -> Option<PageId> {
@@ -644,6 +651,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.typed.clear();
     self.invalidate(true);
     self.delta = PageDelta {
+      title_changed: self.delta.title_changed,
       reload: true,
       ..Default::default()
     };
@@ -658,7 +666,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let ps = self.meta().pages.get(&id)?;
     let hidden = self.hidden_blocks(id);
     let mut order = self.order(id);
-    if let Some(t) = self.text.as_ref().filter(|t| t.page == id)
+    if let Some(t) = self
+      .text
+      .as_ref()
+      .filter(|t| t.original_title.is_none() && t.page == id)
       && !order.iter().any(|(_, b)| *b == t.block)
     {
       order.push((t.pos.as_str(), t.block));
@@ -687,7 +698,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let ps = self.meta().pages.get(&id)?;
     let hidden = self.hidden_blocks(id);
     let mut order = self.order(id);
-    if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
+    if let Some(t) = self
+      .text
+      .as_ref()
+      .filter(|t| t.original_title.is_none() && !t.stored && t.page == id)
+    {
       order.push((t.pos.as_str(), t.block));
       order.sort_unstable();
     }
@@ -719,7 +734,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// A block as it is now (with unwritten text).
   pub fn block(&self, id: BlockId) -> Option<Block> {
-    if let Some(t) = self.text.as_ref().filter(|t| t.block == id) {
+    if let Some(t) = self
+      .text
+      .as_ref()
+      .filter(|t| t.original_title.is_none() && t.block == id)
+    {
       // the text it had is not copied
       let written = self.any_block(id);
       let (position, size, anchor) = written.map_or((t.position, None, None), |s| {
@@ -970,6 +989,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source) else {
       return Ok(());
     };
+    if t.original_title.is_some() {
+      return Ok(());
+    }
     let id = t.block;
     if t.stored && t.base.as_ref().is_some_and(|b| s.same_text_base(id, b)) {
       return Ok(());
@@ -1023,6 +1045,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let Some(FailedText { change, .. }) = self.failed_text.take() else {
       return;
     };
+    if let Change::Title { page, to, .. } = &change {
+      if self.meta().pages.get(page).is_some_and(|p| p.title == *to) {
+        self.record_text(change);
+        self.delta.title_changed = true;
+      }
+      return;
+    }
     let Change::Block { id, to, .. } = &change else { return };
     let id = *id;
     if *to != self.placed(id) {
@@ -1601,7 +1630,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// before it and a text box with nothing in it closes. While edits are paused, what it removed comes back after that.
   /// Other gestures cancel as with [`Editor::pointer_cancel`].
   pub fn palm_cancel(&mut self) -> Result<(), EditorError> {
-    if self.text.as_ref().is_some_and(|t| !t.stored && t.is_empty()) {
+    if self
+      .text
+      .as_ref()
+      .is_some_and(|t| t.original_title.is_none() && !t.stored && t.is_empty())
+    {
       self.text_blur()?;
     }
     let Some((_, selection)) = self.touch.take() else {
@@ -2359,7 +2392,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn in_open_text(&mut self, p: Point) -> Result<bool, EditorError> {
     self.page.ok_or(EditorError::NoPage)?;
-    let Some(id) = self.text.as_ref().map(|t| t.block) else {
+    let Some(id) = self
+      .text
+      .as_ref()
+      .filter(|t| t.original_title.is_none())
+      .map(|t| t.block)
+    else {
       return Ok(false);
     };
     Ok(self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p)))
@@ -2429,6 +2467,103 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.delta.changed_blocks.push(tb.block);
     self.text = Some(tb);
     Ok(())
+  }
+
+  pub fn title_pick(&mut self, at: Point, hit: TextHit) -> Result<bool, EditorError> {
+    if !self.can_edit_title() {
+      return Ok(false);
+    }
+    self.title_press(
+      &TextPress {
+        at,
+        unit: crate::TextUnit::Word,
+        extend: false,
+      },
+      hit,
+      true,
+    )?;
+    Ok(true)
+  }
+
+  pub fn title_key(&self, key: &str) -> Option<crate::TitleKey> {
+    if !self.editing_title() {
+      return None;
+    }
+    match key {
+      "Enter" | "enter" | "Tab" | "tab" => Some(crate::TitleKey::Keep),
+      "Escape" | "escape" => Some(crate::TitleKey::Cancel),
+      _ => None,
+    }
+  }
+
+  pub fn title_open(&self) -> bool {
+    self.text.as_ref().is_some_and(|t| t.original_title.is_some())
+  }
+
+  pub fn editing_title(&self) -> bool {
+    self.title_open() && !self.text_left()
+  }
+
+  pub fn can_edit_title(&self) -> bool {
+    self.page.is_some_and(|p| self.meta().pages.contains_key(&p)) && self.store_writable() && self.gesture.is_none()
+  }
+
+  pub fn header(&self) -> Option<oxnote_core::PageHeader> {
+    let page = self.page?;
+    let ps = self.meta().pages.get(&page)?;
+    let draft = self.text.as_ref().filter(|t| t.original_title.is_some());
+    let name = draft.map_or_else(|| ps.title.clone(), |t| t.content.plain_text());
+    Some(oxnote_core::PageHeader {
+      page,
+      title: name,
+      created_ms: ps.created_ms,
+      editing: draft.map(|t| t.block),
+    })
+  }
+
+  pub fn title_press(&mut self, press: &TextPress, hit: TextHit, pick: bool) -> Result<(), EditorError> {
+    if !self.can_edit_title() {
+      return Ok(());
+    }
+    let extend = self.editing_title() && press.extend;
+    if !self.editing_title() {
+      self.text_blur()?;
+      let page = self.page.ok_or(EditorError::NoPage)?;
+      let title = self
+        .meta()
+        .pages
+        .get(&page)
+        .ok_or(EditorError::NoSuchPage(page))?
+        .title
+        .trim()
+        .to_owned();
+      let mut t = TextBox::new(
+        BlockId::new(),
+        page,
+        false,
+        String::new(),
+        Point::ZERO,
+        TextContent::default(),
+      );
+      t.insert(&title);
+      t.original_title = Some(title);
+      self.text = Some(t);
+      self.delta.header = true;
+    }
+    self.with_text(|t| {
+      if pick {
+        t.pick(hit)
+      } else {
+        t.press(hit, press.unit, extend)
+      }
+    })
+  }
+
+  pub fn discard_title(&mut self) {
+    if self.editing_title() {
+      self.text = None;
+      self.delta.header = true;
+    }
   }
 
   /// A press of the text tool ([`crate::TextPointer`]): [`Editor::text_click`], then it takes what it asks for at the
@@ -2542,6 +2677,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let first = t.stored && !t.dirty;
     t.dirty = true;
     t.last_edit = now;
+    if let Some(original) = &t.original_title {
+      t.dirty = t.content.plain_text().trim() != original;
+      self.delta.header = true;
+      return Ok(());
+    }
     self.delta.changed_blocks.push(t.block);
     if first && let Source::Store(s) = &mut self.source {
       s.prepare_text_update(t.block);
@@ -2557,10 +2697,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Typed or IME-committed text; `\n` starts a new paragraph.
   pub fn text_insert(&mut self, s: &str) -> Result<(), EditorError> {
+    if self.editing_title() {
+      let line = s
+        .replace("\r\n", " ")
+        .replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+      return self.edit_text(|t| t.insert(&line));
+    }
     self.edit_text(|t| t.insert(s))
   }
 
   pub fn text_enter(&mut self) -> Result<(), EditorError> {
+    if self.editing_title() {
+      return self.text_blur();
+    }
     self.edit_text(TextBox::enter)
   }
 
@@ -2602,10 +2751,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   pub fn text_toggle_bold(&mut self) -> Result<(), EditorError> {
+    if self.editing_title() {
+      return Ok(());
+    }
     self.edit_text(|t| t.toggle(|s: &TextStyle| s.bold, |s, v| s.bold = v))
   }
 
   pub fn text_toggle_italic(&mut self) -> Result<(), EditorError> {
+    if self.editing_title() {
+      return Ok(());
+    }
     self.edit_text(|t| t.toggle(|s: &TextStyle| s.italic, |s, v| s.italic = v))
   }
 
@@ -2628,6 +2783,44 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
     let Some(t) = &self.text else { return Ok(()) };
+    if t.original_title.is_some() {
+      if !closing {
+        return Ok(());
+      }
+      if t.dirty {
+        let page = t.page;
+        let to = t.content.plain_text().trim().to_owned();
+        self.look()?;
+        if self.text.is_none() {
+          return Ok(());
+        }
+        let from = self
+          .meta()
+          .pages
+          .get(&page)
+          .ok_or(EditorError::NoSuchPage(page))?
+          .title
+          .clone();
+        if from != to {
+          if let Err(e) = self.rename(page.0, &to) {
+            if let Some(append) = self.store().and_then(Store::failed_append) {
+              self.failed_text = Some(FailedText {
+                change: Change::Title { page, from, to },
+                updates: Vec::new(),
+                append: Some(append),
+              });
+            }
+            return Err(e);
+          }
+          self.record(vec![Change::Title { page, from, to }]);
+          self.delta.title_changed = true;
+        }
+      }
+      self.text = None;
+      self.delta.header = true;
+      self.forget_told();
+      return Ok(());
+    }
     if t.dirty || (closing && t.stored && t.goes_when_left()) {
       self.write_text(closing)?;
     }

@@ -92,7 +92,53 @@ const pauses = async (page) => {
   await page.waitForFunction(() => window.oxnote.viewer().paused());
 };
 
+const titlePoint = (page) => page.evaluate(() => {
+  const b = document.getElementById("canvas").getBoundingClientRect();
+  const v = JSON.parse(window.oxnote.viewer().view_state());
+  return [b.left + (64 - v.x) * v.zoom * 4 / 3, b.top + (26 - v.y) * v.zoom * 4 / 3];
+});
+
 exports.cases = {
+  async "text: Hand edits an empty page title, undo restores it and a tap opens the keyboard"(page, tools) {
+    await tools.pickFolder(page, tools.notebook);
+    await page.click("#new-page");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !window.oxnote.viewer().opening());
+    await choose(page, "hand");
+    const at = await titlePoint(page);
+    const row = page.locator("#tree [aria-current]");
+    const before = await row.textContent();
+    await page.mouse.move(...at);
+    assert.equal(await page.locator("#stage").evaluate((el) => el.style.cursor), "text");
+    await page.mouse.click(...at);
+    assert.ok(await held(page));
+    await page.keyboard.type("Header test");
+    await page.keyboard.press("Enter");
+    await painted(page);
+    assert.match(await row.textContent(), /Header test/);
+    await page.keyboard.press("Control+z");
+    await painted(page);
+    assert.equal(await row.textContent(), before);
+    const touch = await touches(page);
+    await touch("touchStart", at);
+    await touch("touchEnd");
+    await painted(page);
+    assert.ok(await held(page));
+    assert.notEqual(await inputMode(page), "none");
+    await page.keyboard.type("discard");
+    await page.keyboard.press("Escape");
+    await painted(page);
+    assert.equal(await row.textContent(), before);
+  },
+
+  async "text: Hand cannot edit a read-only title"(page, { open }) {
+    await open(page, "testdata/onenote-rs/New Section Group");
+    await choose(page, "hand");
+    await page.mouse.click(...await titlePoint(page));
+    assert.equal(await typing(page), false);
+    assert.notEqual(await page.locator("#stage").evaluate((el) => el.style.cursor), "text");
+  },
+
   async "text: a press that leaves picked text puts the page right, whatever else it does"(page, tools) {
     const [x, y] = await typed(page, tools, ["one two three"]);
     const at = await words(page, x, y);

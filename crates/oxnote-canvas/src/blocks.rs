@@ -41,6 +41,42 @@ enum Shown {
 }
 
 impl Canvas {
+  pub fn title_hit(&self, p: Point, min_height: f32) -> Option<oxnote_core::TextHit> {
+    self.scene.as_ref()?.title_hit(p, min_height)
+  }
+
+  pub fn update_header(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    context: &dyn PageContext,
+    header: &oxnote_core::PageHeader,
+    untitled: &str,
+  ) {
+    let Some(scene) = self.scene.as_mut().filter(|s| s.page == Some(header.page)) else {
+      return;
+    };
+    let mut b = crate::scene::Builder::new(&mut self.fonts, &scene.image_infos, context);
+    b.title_line(
+      &header.title,
+      header.created_ms,
+      self.prep.header_date,
+      header.editing.map(|_| untitled),
+    );
+    b.end_part();
+    let laid = crate::parts::Laid {
+      scene: b.scene,
+      rect: Rect::default(),
+    };
+    let mut todo = Followup::default();
+    scene.take_part(0, &mut todo);
+    scene.put_part(0, laid, &mut todo);
+    scene.parts[0].block = header.editing;
+    self.renderer.update_blocks(device, queue, scene, &todo);
+    self.refit();
+    self.plan = None;
+  }
+
   /// Shows blocks of `page` as they are now, each laid out alone: what that costs depends on the block, not on the
   /// page. Strokes that came or went are told first ([`Canvas::update_strokes`]), and `changes` also has the blocks of
   /// [`Canvas::added_blocks`]: strokes of a block that was not there yet get their places from it.

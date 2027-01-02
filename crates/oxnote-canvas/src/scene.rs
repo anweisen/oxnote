@@ -434,9 +434,36 @@ impl Scene {
 
   /// The top-level paragraph of text block `block` nearest to page point `p`, and the place in it.
   pub fn text_hit(&self, block: BlockId, p: Point) -> Option<TextHit> {
-    /// How far beside a line a point still counts as on it, in points.
-    const BESIDE: f32 = 3.0;
     let at = self.part_of(block)?;
+    self.hit_in(at, p)
+  }
+
+  pub fn title_hit(&self, p: Point, min_height: f32) -> Option<TextHit> {
+    let part = self.parts.first()?;
+    let title = (part.counts.texts > 0).then(|| &self.texts[0]);
+    let width = title.map_or(0.0, |t| t.size.width);
+    let right = header::layout(header::Line { width, baseline: 0.0 }).rule.right();
+    let top = title.map_or(header::TITLE_BASELINE - header::TITLE_SIZE, |t| t.origin.y);
+    let extra = (min_height - (header::RULE_Y - top)).max(0.0) / 2.0;
+    if !(header::LEFT..=right).contains(&p.x)
+      || !(top - extra..=header::RULE_Y + extra).contains(&p.y)
+      || self
+        .blocks
+        .values()
+        .any(|r| (r.origin.x..=r.right()).contains(&p.x) && (r.origin.y..=r.bottom()).contains(&p.y))
+    {
+      return None;
+    }
+    Some(self.hit_in(0, p).unwrap_or(TextHit {
+      item: 0,
+      offset: 0,
+      under: 0,
+      inside: false,
+    }))
+  }
+
+  fn hit_in(&self, at: usize, p: Point) -> Option<TextHit> {
+    const BESIDE: f32 = 3.0;
     let first = self.before(at).texts;
     let paragraphs = &self.parts[at].paragraphs;
     let text = |i: usize| &self.texts[first + paragraphs[i].1];
@@ -913,18 +940,27 @@ impl<'a> Builder<'a> {
   /// The title, a rule under it and the created date with the time (see [`header`]); nothing for a page without a
   /// title.
   pub fn header(&mut self, page: &Page, header_date: HeaderDateFormat) {
-    let title = page.title.trim();
-    if title.is_empty() {
+    self.title_line(page.title.trim(), page.created_ms, header_date, None);
+  }
+
+  pub fn title_line(&mut self, title: &str, created: Option<i64>, header_date: HeaderDateFormat, hint: Option<&str>) {
+    if title.is_empty() && hint.is_none() {
       return;
     }
-    let (buffer, size, baseline) = self.header_text(title, header::TITLE_SIZE, header::TITLE_FONT, header::TITLE_COLOR);
+    let (label, color) = if title.is_empty() {
+      (hint.unwrap_or_default(), header::DATE_COLOR)
+    } else {
+      (title, header::TITLE_COLOR)
+    };
+    let (buffer, size, baseline) = self.header_text(label, header::TITLE_SIZE, header::TITLE_FONT, color);
+    self.part.paragraphs.push((0, 0));
     let l = header::layout(header::Line {
       width: size.width,
       baseline,
     });
     self.text(buffer, l.title, size);
     self.shape(Shape::rect(l.rule, rgba(header::RULE_COLOR)));
-    let Some(ms) = page.created_ms else { return };
+    let Some(ms) = created else { return };
     let created = header_date(ms);
     let (date, date_size, date_baseline) =
       self.header_text(&created.date, header::DATE_SIZE, header::DATE_FONT, header::DATE_COLOR);
@@ -2058,6 +2094,25 @@ mod tests {
     );
     let run = scene.texts[0].buffer.layout_runs().next().unwrap();
     assert!(run.glyphs.iter().all(|g| g.font_id == light));
+  }
+
+  #[test]
+  fn title_targets_the_line_even_when_empty_and_blocks_win() {
+    let nb = Notebook::new("t");
+    let mut p = page(Vec::new());
+    p.title.clear();
+    let scene = build(&p, &nb);
+    assert!(scene.texts.is_empty());
+    assert_eq!(scene.title_hit(Point::new(36.0, 30.0), 0.0).unwrap().offset, 0);
+    assert!(scene.title_hit(Point::new(35.0, 30.0), 0.0).is_none());
+    assert!(scene.title_hit(Point::new(244.0, 30.0), 0.0).is_none());
+    assert!(scene.title_hit(Point::new(240.0, 10.0), 0.0).is_none());
+    assert!(scene.title_hit(Point::new(240.0, 10.0), 44.0).is_some());
+    p.title = "long title ".repeat(10);
+    p.blocks.push(text_block(70.0, 20.0, Some(90.0), vec![para("body")]));
+    let scene = build(&p, &nb);
+    assert!(scene.title_hit(Point::new(80.0, 26.0), 0.0).is_none());
+    assert!(scene.title_hit(Point::new(260.0, 26.0), 0.0).unwrap().offset > 0);
   }
 
   #[test]

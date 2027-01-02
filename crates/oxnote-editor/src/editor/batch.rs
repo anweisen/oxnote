@@ -35,6 +35,7 @@ pub struct UndoBatch {
 enum PendingOp {
   /// Superseded by a later coalesced `UpdateBlock` at the target `pending_ops` index.
   Redirect(usize),
+  Title(PageId, String),
   PutDocument(PdfDocument),
   CreateBlock {
     id: BlockId,
@@ -250,6 +251,7 @@ pub(super) struct FailedSteps {
 #[derive(Default)]
 struct Batch {
   pending_ops: Vec<PendingOp>,
+  titles: FastMap<PageId, String>,
   docs: FastMap<DocumentId, DocVirtual>,
   /// Index of the first `PendingOp::PutDocument` per document in `pending_ops` (safe to update in place).
   doc_op_idx: FastMap<DocumentId, usize>,
@@ -690,6 +692,7 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
     Change::Block { from: None, .. } => 15,
     Change::Text(edit) => text_cost_us(edit.items()),
     Change::Place(_) => 15,
+    Change::Title { .. } => 10,
     Change::Document { from: Some(_), .. } => 40,
     Change::Document { from: None, .. } => 0,
     Change::Swap(v) => estimate_inverse_group_us(v, cap_us),
@@ -1033,6 +1036,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           {
             let (cur, next) = (Some(cur), Some(Arc::new(next)));
             self.stage_block(batch, place.id, place.page, cur, next, check, applied)?;
+          }
+        }
+        Change::Title { page, from, to } => {
+          let current = batch
+            .titles
+            .get(&page)
+            .or_else(|| self.meta().pages.get(&page).map(|p| &p.title));
+          if current == Some(&from) {
+            batch.titles.insert(page, to.clone());
+            batch.push(PendingOp::Title(page, to.clone()));
+            applied.push(Change::Title { page, from, to });
           }
         }
         Change::Document { id, from, to } => {
@@ -1735,6 +1749,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             ends[i] = target;
           }
         }
+        PendingOp::Title(page, name) => ops.push(self.title_op(page, name)),
         PendingOp::PutDocument(doc) => {
           ops.push(Op::PutDocument { document: doc });
           doc_changed = true;
@@ -2020,6 +2035,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Updates page cache, bounds, delta and spatial index once after a successful store write.
   fn finish_commit_effects(&mut self, batch: &mut Batch, doc_changed: bool) {
+    self.delta.title_changed |= self.page.is_some_and(|p| batch.titles.contains_key(&p));
     let mut drop_cache = doc_changed;
     let mut drop_index = doc_changed;
     if doc_changed {

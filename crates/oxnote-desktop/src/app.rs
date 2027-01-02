@@ -289,6 +289,7 @@ struct Viewer {
   targets: Targets,
   /// Any mouse or touch button currently down in the GPUI window.
   mouse_pressed: bool,
+  title_cursor: bool,
   sync_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   nav_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
   /// The page list where it was drawn last.
@@ -820,7 +821,12 @@ impl Viewer {
     if let (Some(doc), Some(id)) = (&mut self.doc, page) {
       match doc.editor.open_page(id) {
         // it asks for what is done below
-        Ok(()) => drop(doc.editor.take_delta()),
+        Ok(()) => {
+          if doc.editor.take_delta().title_changed {
+            doc.index = doc.editor.index();
+            doc.tree.rebuild(&doc.index);
+          }
+        }
         Err(e) => {
           let stays = doc.editor.page_id().is_some();
           self.edit_failed(&e, Some(&msg::page_not_opened));
@@ -1064,6 +1070,9 @@ impl Viewer {
       }
       self.still = None;
       let mut page_bounds = self.host.set_prepared(window, page);
+      if self.doc.as_ref().is_some_and(|d| d.editor.title_open()) {
+        self.update_header();
+      }
       prepare = Some(took);
       self.redraw = true;
       // before the next page is asked for: that starts these anew
@@ -1798,6 +1807,17 @@ impl Viewer {
     prepare
   }
 
+  fn update_header(&mut self) {
+    if let Some(doc) = &self.doc
+      && let Some(h) = doc.editor.header()
+    {
+      let context = doc.editor.page_context();
+      self.host.with_canvas(&mut |device, queue, canvas| {
+        canvas.update_header(device, queue, &context, &h, msg::untitled(self.lang));
+      });
+    }
+  }
+
   /// Hands the editor's changes to the canvas: strokes and changed blocks directly, the rest by preparing the page
   /// again. A drag lifts the selected strokes at its start and only moves them on the GPU until the drop.
   fn apply_delta(&mut self, cx: &mut Context<Self>) {
@@ -1832,6 +1852,12 @@ impl Viewer {
       }
     });
     let mut prepare = replay(&events, Some(&mut doc.editor), &mut *self.host) || delta.reload;
+    if delta.header || delta.title_changed {
+      self.update_header();
+    }
+    if delta.title_changed {
+      self.rebuild_tree(cx);
+    }
     if !delta.reload {
       prepare |= self.lay_out(&delta.changed_blocks);
     }
@@ -1870,6 +1896,8 @@ impl Viewer {
     self.drain_pen(cx);
     self.flush_commands(None, None, cx);
     self.cancel_text();
+    self.title_cursor = false;
+    self.host.hover().title.set(false);
     self.tool = tool;
     match tool {
       Some(t) => self.edit(cx, |e| e.set_tool(t)),
@@ -2105,6 +2133,22 @@ impl Viewer {
 
   /// The mouse hovers at `at` over the canvas, or no longer (`None`). A frame only where that changes the preview.
   fn hover(&mut self, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+    let title = at.is_some_and(|pos| {
+      if self.space
+        || self.blank
+        || !matches!(self.tool, None | Some(Tool::Text))
+        || !self.doc.as_ref().is_some_and(|d| d.editor.can_edit_title())
+      {
+        return false;
+      }
+      let s = self.sample(pos, window);
+      self.title_hit(oxnote_core::Point::new(s.x, s.y), 0.0).is_some()
+    });
+    if title != self.title_cursor {
+      self.title_cursor = title;
+      self.host.hover().title.set(title);
+      cx.notify();
+    }
     if self.host.sees_pointer() {
       return;
     }
@@ -2218,7 +2262,11 @@ impl Viewer {
       self.drag = None;
     }
     if let Some((id, _)) = mouse_pointer(e.button) {
+      let tap = self.with_router(|r| r.tap(id));
       self.mouse_up(id, cx);
+      if let Some((_, at)) = tap {
+        self.title_tap(PointerKind::Mouse, at, cx);
+      }
     }
   }
 
@@ -2358,6 +2406,40 @@ impl Viewer {
   }
 
   /// What the pointer does with the text tool, at the places that the canvas knows.
+  fn title_hit(&mut self, p: oxnote_core::Point, height: f32) -> Option<oxnote_core::TextHit> {
+    let mut hit = None;
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| hit = canvas.title_hit(p, height));
+    hit
+  }
+
+  fn title_tap(&mut self, kind: PointerKind, at: (f32, f32), cx: &mut Context<Self>) {
+    if self.space || self.blank || !self.doc.as_ref().is_some_and(|d| d.editor.can_edit_title()) {
+      return;
+    }
+    let p = self.view.to_page(oxnote_core::Point::new(at.0, at.1));
+    let now = self.started.elapsed().as_millis() as u32;
+    let Some(press) = self.text.title_tap(self.tool, kind, p, now, self.view.zoom) else {
+      return;
+    };
+    if self.title_hit(p, self.text.title_height(self.view.zoom)).is_none() {
+      return;
+    }
+    self.select_text(
+      &TextSteps {
+        press: Some(press),
+        drag: None,
+      },
+      cx,
+    );
+    if let Some(text) = self.tool_keys.picked(self.tool) {
+      self.tool = Some(text);
+      self.edit(cx, |e| e.set_tool(text));
+      self.sync_pen();
+    }
+  }
+
   fn select_text(&mut self, steps: &TextSteps, cx: &mut Context<Self>) {
     if let Some(press) = &steps.press {
       let reads = self.doc.as_mut().is_some_and(|d| d.editor.has_text_at(press.at));
@@ -2367,7 +2449,11 @@ impl Viewer {
         return;
       }
       self.focus_canvas = true;
-      if let Some(result) = self.with_text_layout(|ed, hit| ed.text_press(press, hit)) {
+      let title = self.title_hit(press.at, self.text.title_height(self.view.zoom));
+      if let Some(result) = self.with_text_layout(|ed, hit| match title {
+        Some(h) => ed.title_press(press, h, false),
+        None => ed.text_press(press, hit),
+      }) {
         self.edit_ended(result, None);
       }
       self.edited(cx);
@@ -2386,7 +2472,11 @@ impl Viewer {
   /// The right button on typed text, whatever the tool: its box is open afterwards with the word selected, and the tool
   /// comes back once it closes.
   fn pick_text(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
-    let Some(result) = self.with_text_layout(|ed, hit| ed.text_pick(p, hit)) else {
+    let title = self.title_hit(p, 0.0);
+    let Some(result) = self.with_text_layout(|ed, hit| match title {
+      Some(h) => ed.title_pick(p, h),
+      None => ed.text_pick(p, hit),
+    }) else {
       return;
     };
     let picked = matches!(result, Ok(true));
@@ -2405,9 +2495,11 @@ impl Viewer {
     let Some(editor) = self.doc.as_mut().map(|d| &mut d.editor) else {
       return;
     };
-    let inside = editor.typing_at(p);
+    let title = editor.editing_title();
+    let stays_open = !editor.is_read_only() || editor.text_caret().is_none() || editor.has_text_at(p);
+    let inside = editor.typing_at(p) || title && self.title_hit(p, 0.0).is_some();
     let stays = self.tool_keys.tool_for(self.tool, kind, inside) == self.tool;
-    if stays && (!editor.is_read_only() || editor.text_caret().is_none() || editor.has_text_at(p)) {
+    if stays && stays_open && (!title || inside) {
       return;
     }
     self.edit(cx, |ed| ed.text_blur());
@@ -2703,6 +2795,7 @@ impl Viewer {
         }
         cx.notify();
       }
+      PenEvent::Tap(kind, at) => self.title_tap(kind, at, cx),
       PenEvent::Contact => {
         self.dismiss_tooltip(cx);
         self.press_closes_drawer(cx);
@@ -2806,6 +2899,20 @@ impl Viewer {
     let (mods, shift) = (mods_of(e), k.modifiers.shift);
     let ctrl = mods & (shortcuts::CTRL | shortcuts::TYPES) == shortcuts::CTRL;
     let action = action_of(e, KeyPlace::TextBox);
+    if let Some(action) = doc.editor.title_key(&k.key) {
+      match action {
+        oxnote_editor::TitleKey::Keep => self.queue_command(|q| q.push_text_blur(), cx),
+        oxnote_editor::TitleKey::Cancel => {
+          self.flush_commands(Some(window), None, cx);
+          self.edit(cx, |e| {
+            e.discard_title();
+            Ok(())
+          });
+          self.give_tool_back(cx);
+        }
+      }
+      return true;
+    }
     match (k.key.as_str(), ctrl) {
       ("enter", false) => self.queue_command(|q| q.push_text_enter(repeat), cx),
       // GPUI reports space without a key_char on some platforms
@@ -2895,7 +3002,7 @@ impl Viewer {
     if !self.inking {
       self.track_writes(cx);
     }
-    let needs = self.doc.as_ref().is_some_and(|d| d.editor.needs_tick());
+    let needs = self.doc.as_ref().is_some_and(|d| d.editor.tick_due());
     if !needs || self.tick_scheduled {
       return;
     }
@@ -5621,7 +5728,9 @@ impl Render for Viewer {
                         paint_entity.update(cx, |this, cx| {
                           this.paint_canvas(bounds, window, cx);
                           // GPUI cannot hide the cursor: a crosshair on the tip instead
-                          if !this.host.sees_pointer() && this.host.hover().preview().is_some() {
+                          if this.title_cursor {
+                            window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+                          } else if !this.host.sees_pointer() && this.host.hover().preview().is_some() {
                             window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
                           }
                         });
@@ -5743,6 +5852,7 @@ pub fn run(mut opts: Options) {
               around_page: layout::Input::default(),
               targets: Targets::new(false),
               mouse_pressed: false,
+              title_cursor: false,
               list_bounds: Rc::default(),
               messages_bounds: Rc::default(),
               sync_button: Rc::default(),

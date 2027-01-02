@@ -117,6 +117,8 @@ pub enum Pointer {
   /// As the system and GPUI have it.
   #[default]
   System,
+  #[cfg(windows)]
+  Text,
   /// The frame on screen has the tip.
   Hidden,
   Tip(TipLook),

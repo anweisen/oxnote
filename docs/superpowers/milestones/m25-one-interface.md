@@ -425,3 +425,21 @@ fine. To repair before M25-3 reaches `main`:
   The limits, the polling and accessibility in the app are unchanged.
 
 Open in both builds: no Snap Layouts on hover. Not checked: 100 and 150 % scaling, a real pen and fingers.
+
+### M25-9 Edit the title on the page (user, 2027-01-02)
+
+Status: implemented on the web and desktop. Device checks below remain open.
+
+- With Hand a still click or tap on the title borrows Text until the edit ends. A drag still moves the page. With Text
+  the mouse, pen and finger select as in M25-7. A finger set to pan can also tap with Text. Other tools keep their
+  gestures. A block over the title wins. Read-only notebooks and paused edits open no title.
+- The line reaches from the start of the title to the end of its rule and is at least 44 screen pixels high for touch.
+  Without a title the same area opens it. Only while editing, an empty title shows the rule and the page list's
+  translated name for an untitled page.
+- The editor uses its text box for selection, clipboard, keyboard and IME. It keeps a single plain line, replacing pasted
+  line breaks with spaces. The canvas lays out just the header again. There is no block in the notebook.
+- Enter, Tab, leaving the title or closing keeps a changed name as one page rename and one undo step. Escape cancels
+  as in the list. An unchanged draft leaves a concurrent rename alone. A changed one wins when kept.
+- Web uses the text input and menu of M25-7. Desktop uses the same input paths as its other text boxes, with the
+  same limits on context menus. Check the keyboard and long press on phones and tablets, pen and touch on Windows,
+  native cursor and IME on Windows and macOS.

@@ -47,6 +47,7 @@ pub fn taken<S: Storage, C: Storage>(editor: Option<&Editor<S, C>>, tool: Option
 
 #[derive(Default)]
 pub struct Hover {
+  pub title: Cell<bool>,
   tips: Cell<Tips>,
   at: Cell<Option<(PointerKind, (f32, f32))>>,
   /// The window lost the focus. Not "has it": some window managers never say that it came.

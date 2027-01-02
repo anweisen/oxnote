@@ -900,6 +900,9 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
 fn set_pointer(shared: &Shared, on_screen: bool) {
   let hover = &shared.hover;
   let mut pointer = tip_cursor::pointer(hover.look(), hover.preview().is_some(), on_screen);
+  if pointer == Pointer::System && hover.title.get() {
+    pointer = Pointer::Text;
+  }
   if shared.pointer.get() == pointer {
     return;
   }
@@ -907,6 +910,7 @@ fn set_pointer(shared: &Shared, on_screen: bool) {
   let cursor = match pointer {
     // SAFETY: the arrow is a shared system cursor
     Pointer::System => unsafe { LoadCursorW(None, IDC_ARROW) }.ok(),
+    Pointer::Text => unsafe { LoadCursorW(None, IDC_IBEAM) }.ok(),
     Pointer::Hidden => None,
     Pointer::Tip(look) => match shared.cursors.borrow_mut().get(look, cursor::make) {
       Some((cursor, unused)) => {

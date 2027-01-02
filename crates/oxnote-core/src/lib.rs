@@ -4,6 +4,14 @@
 //! unbounded canvas of positioned [`Block`]s. Everything that a user can create or edit carries a stable uuid so
 //! that an operation-based sync can address it. Lengths are points (1/72 inch), see [`geom`].
 
+/// The header as shown on the page, including a draft. The layout key only lives for the edit.
+pub struct PageHeader {
+  pub page: PageId,
+  pub title: String,
+  pub created_ms: Option<i64>,
+  pub editing: Option<BlockId>,
+}
+
 pub mod asset;
 pub mod background;
 pub mod block;

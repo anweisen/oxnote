@@ -81,6 +81,127 @@ fn drag(ed: &mut Editor<MemoryStorage>, at: Point) -> bool {
   ed.text_drag(at, hit).unwrap()
 }
 
+fn title(ed: &mut Editor<MemoryStorage>) {
+  let press = TextPress {
+    at: Point::new(40.0, 25.0),
+    unit: TextUnit::Char,
+    extend: false,
+  };
+  ed.title_press(
+    &press,
+    TextHit {
+      item: 0,
+      offset: 0,
+      under: 0,
+      inside: true,
+    },
+    false,
+  )
+  .unwrap();
+}
+
+#[test]
+fn title_is_one_rename_even_after_a_pause() {
+  let (mut ed, _) = editor();
+  let ops = ed.store().unwrap().op_count();
+  title(&mut ed);
+  assert_eq!(ed.text_caret().unwrap().caret.offset, 0);
+  ed.text_select_all().unwrap();
+  ed.text_toggle_bold().unwrap();
+  ed.text_toggle_italic().unwrap();
+  assert!(!ed.text_caret().unwrap().style.bold && !ed.text_caret().unwrap().style.italic);
+  ed.text_paste("one\r\ntwo\nthree").unwrap();
+  ed.tick(10000).unwrap();
+  assert_eq!(ed.store().unwrap().op_count(), ops);
+  assert_eq!(ed.page().unwrap().blocks.len(), 1);
+  assert_eq!(ed.header().unwrap().title, "one two three");
+  assert!(!ed.take_delta().reload);
+  ed.text_enter().unwrap();
+  assert_eq!(ed.store().unwrap().op_count(), ops + 1);
+  assert_eq!(ed.undo_len(), 1);
+  assert_eq!(ed.page().unwrap().title, "one two three");
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap().title, "P");
+  assert!(ed.redo().unwrap());
+  assert_eq!(ed.page().unwrap().title, "one two three");
+}
+
+#[test]
+fn title_may_be_empty_and_escape_leaves_it_alone() {
+  let (mut ed, _) = editor();
+  title(&mut ed);
+  ed.text_select_all().unwrap();
+  assert_eq!(ed.text_cut().unwrap().unwrap(), "P");
+  ed.text_blur().unwrap();
+  assert_eq!(ed.page().unwrap().title, "");
+  title(&mut ed);
+  ed.text_insert("ignored").unwrap();
+  ed.discard_title();
+  assert_eq!(ed.page().unwrap().title, "");
+  assert_eq!(ed.undo_len(), 1);
+  let (nb, block) = notebook();
+  let mut read = opened(Editor::read_only(&nb), block);
+  title(&mut read);
+  assert!(read.text_caret().is_none());
+}
+
+#[test]
+fn only_a_changed_title_wins_over_another_writer() {
+  for changed in [false, true] {
+    let (mut ed, _) = editor();
+    let id = ed.page_id().unwrap();
+    title(&mut ed);
+    ed.text_insert("local").unwrap();
+    if !changed {
+      ed.text_move(Motion::Home, false).unwrap();
+      for _ in 0..5 {
+        ed.text_delete().unwrap();
+      }
+    }
+    ed.store_mut()
+      .unwrap()
+      .apply(
+        vec![oxnote_store::Op::UpdatePage {
+          id,
+          title: Some("other".into()),
+          level: None,
+          section: None,
+          pos: None,
+          modified_ms: None,
+        }],
+        10,
+      )
+      .unwrap();
+    ed.refresh().unwrap();
+    ed.text_blur().unwrap();
+    assert_eq!(ed.page().unwrap().title, if changed { "localP" } else { "other" });
+    assert_eq!(ed.undo_len(), usize::from(changed));
+    if changed {
+      ed.undo().unwrap();
+      assert_eq!(ed.page().unwrap().title, "other");
+    }
+  }
+}
+
+#[test]
+fn a_list_rename_does_not_replace_a_draft_and_undo_while_typing_keeps_the_other_name() {
+  let (mut ed, _) = editor();
+  title(&mut ed);
+  ed.text_insert("local").unwrap();
+  let page = ed.page_id().unwrap();
+  ed.tree_edit(oxnote_editor::TreeEdit::Rename {
+    id: page.0,
+    name: "other".into(),
+  })
+  .unwrap();
+  assert_eq!(ed.header().unwrap().title, "localP");
+  assert!(ed.has_pending_input());
+  assert!(!ed.tick_due());
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap().title, "other");
+  assert!(ed.text_caret().is_none());
+}
+
 fn selected(ed: &Editor<MemoryStorage>) -> String {
   ed.text_copy().unwrap_or_default()
 }
