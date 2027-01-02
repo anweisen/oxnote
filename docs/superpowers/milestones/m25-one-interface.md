@@ -352,8 +352,14 @@ fine. To repair before M25-3 reaches `main`:
 
 - Fixed on Windows (2027-01-02). Right-click on the draggable caption opens the native system menu, including when
   maximised. Alt+Space still works. Other platforms keep their own caption handling.
-- From the pen to the picture with 20,000 strokes: median 1.400 to 1.614 ms, p95 12.9 to 13.5 (1225 samples, 6 rounds, every
-  round slower). The small page is the same (1.590 and 1.596). The pen may not get slower: find out why and repair it.
+- Open: pen to present on 20,000 strokes. The original comparison rose from 1.400 to 1.614 ms median (small page
+  1.590 to 1.596). Six interleaved rounds per release at 850 by 663 canvas pixels narrowed it to `467ee4ce`.
+  Compared with its parent `8a72e7d3`, median/p95 in ms went from 1.459/13.382 to 1.622/13.843 (1224/1227 samples,
+  median higher in all six rounds). With one below-normal busy process on a logical processor excluded from both apps,
+  1.308/13.081 to 1.378/14.053 (1224 each, higher median in four of six). The gap shrank but the rounds overlap.
+  After pen down the median GPUI time fell from 1.072 to 0.219 ms without load and 1.003 to 0.183 with load.
+  The page copy removed from `awaits_page` ran every frame. The extra frame on page arrival is outside the stroke.
+  These traces do not measure clock speed. Repeat with only the page copy restored to isolate its effect.
 - Fixed on Windows (2027-01-02). Changing the window height changed the space for notices even with none on screen.
   The page list stayed in place. The notice layout still updates, but the resize test now draws 0 canvas frames instead
   of 10. The readback host on other platforms still needs to render when its image size changes.
