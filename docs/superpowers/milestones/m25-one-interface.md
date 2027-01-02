@@ -50,7 +50,8 @@ The size of a control for a finger is still 40 px on the web, not 44: with the l
 
 ### M25-3 Layout plan
 
-Status: open. Which regions, commands and overlays there are at which size is decided in Rust.
+Status: done (2027-01-02), checks on real devices open (Windows, macOS, iPhone, Android). Which regions, commands and
+overlays there are at which size is decided in Rust.
 
 **Nothing squeezes the page any more** (task 11, 2027-01-01). `oxnote_ui::layout::plan` says for both hosts what is
 beside the page, over it or closed:
@@ -253,6 +254,16 @@ they change for both hosts (`PointerTargets` on the web); `TARGET_TOUCH_WEB` is 
   has the browser's own text size.
 
 Open: on the desktop, at a width of 390 px and 200 % text, what is left of the title are two dots. It should go there.
+
+**Review of the step** (Codex, 2027-01-02): five findings, all repaired, each with a test that fails without it.
+
+- A tap that slid a little ran the command of another button on the web: the controls grew between the press and the
+  click. They wait for the click now.
+- They also grew under a finger that was scrolling. They wait until it is lifted.
+- The pen paid for that with a listener for each of its moves on the web. It is gone.
+- In a low window the hint with the whole title fitted on no side and did not come (both hosts). It now lies over the
+  control, on the side with more room.
+- The number of pages beside a section left 69 px of its title. It goes when the title would get less than 96 px (web).
 
 ### M25-4 Simple components and gallery
 

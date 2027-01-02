@@ -233,6 +233,13 @@ passes; "dropped notice shown" and "text waits in the open box" had the same gap
 with the width, and on a quick machine the scroll bars of an action before had not faded yet. Both are waited for now. It
 always is 30 styles and 110 calls since then, so its limits went down with it, from 40 to 37 and from 130 to 119: one more
 of either with each step is still too many.
+"A stroke holds it up" (`faults`, 2027-01-02, CI): the test looked 700 ms after it asked for the other canvas, and the
+page was still fetching the script of its worker. It waits now until the switch has begun. With that script 1.5 seconds
+late the old test fails with the message of CI, the new one passes.
+"The lent tool survives the change to another canvas" (`overlays`, 2027-01-02): with many pages on the software GPU of a
+busy machine one answer of it takes 1 to 3 seconds and a new canvas needs about 20 of them. The app gives a try up after
+5, 10 and 20 seconds and begins anew, so it had its canvas after more than the 40 seconds that the test waited. It waits
+90 now. Four runs of the part on a calm machine and 32 of the case alone passed before that.
 "New page" in `counts` (76 calls, at most 75, 2027-01-01): a page is laid out for 8 ms and then goes on in another call, and
 sometimes another frame, on a machine slowed down 8 times. No time passes inside a call into the viewer any more while the
 calls are counted. The limit is as before, and calls or frames more than that still fail.

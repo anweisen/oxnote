@@ -440,6 +440,9 @@ self.postMessage = (m) => setTimeout(post, 150, m);
       await pen("pointerdown", 200, 200);
       await pen("pointermove", 230, 210);
       let going = go(page, "worker");
+      // the page fetches the script of the worker first
+      const begun = () => window.oxnote.presenter.stats().switching;
+      await page.waitForFunction(begun, null, { polling: 5, timeout: 15000 }).catch(() => {});
       await page.waitForTimeout(700);
       const held = await stats();
       check(held.mode === "direct" && held.switching, `${name}: a stroke holds it up (${JSON.stringify(held)})`);

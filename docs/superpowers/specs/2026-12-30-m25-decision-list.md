@@ -11,6 +11,9 @@ This is a static audit of the interactive app, excluding CLI, automation and tes
 Rows describe independent choices, including cases with different answers. The destination column is a proposal.
 In mixed rows leave system observations and effects in the host and move the rule acting on them.
 
+Gone: 6 and 7 (values and icons, M25-2), 9 and 10 (hints and layout, M25-3). Partly done: the order and icons of 1
+(`bars.rs`), the numbers of 8 (`motion.rs`), the focus of 11 (`focus.rs`), the indent of 18 (`layout.rs`).
+
 | # | Repeated decision | Desktop | Browser | Single owner |
 |---|---|---|---|---|
 | 1 | Command order, grouping, button visibility, action, hint and keyboard association | A4319, D/app/chrome:519 | J/index.html:99, M570,1919,2807 | UI command registry |
@@ -18,11 +21,7 @@ In mixed rows leave system observations and effects in the host and move the rul
 | 3 | Which pen controls appear, swatch selection, width sample geometry (3.78×clamped vs piecewise 4× or +3) | A4378, D/app/chrome:349 | V1646, M1788, J/shell.js:20 | UI pen strip |
 | 4 | Pressure options, checked item, response change and focus | A3145,3265,3435 | V1664,1688, J/settings.js:139 | UI settings model |
 | 5 | Theme and dock schema, defaults, validation, switching (desktop light bool vs browser system choice) | D/settings:14, D/app/chrome:750 | J/index.html:19–39, J/settings.js:247,275 | Shared preferences, generate pre-wasm defaults |
-| 6 | Palette, spacing, control dimensions, selected, hover, pressed, disabled states | D/app/chrome:195,296,359 | J/shell.css:6,50,117 | One typed theme and state table |
-| 7 | Static path data and icon mapping for tools, navigation and commands | D/app/chrome:257 | J/icons.js:1, J/index.html:99 | One icon manifest |
 | 8 | Motion numbers copied from editor/motion, transition phases, interruption, suppression during input | D/app/glyph:81,184, D/app/card:98 | J/icons.js:52,125, J/menu.js:134, J/shell.css:923 | Generate keyframes and motion constants, retain native clocks |
-| 9 | Tooltip targets, capitalization, shortcut chips, busy suppression, dismissal | D/app/hints:115,153,180 | J/hints.js:35,54,108,138, J/keys.js:21 | UI hint descriptors, keep host truncation probe |
-| 10 | Narrow layout and overflow policy (820/1140 desktop vs 42/60/70 rem web), dock adaptation | A4286,4500,4584,4914, D/app/chrome:214 | J/shell.css:869–923, J/shell.js:37,421 | UI layout |
 | 11 | Pane exclusivity, reopening, overlay anchors, outside press/release, Escape and focus return | A3092–3255, D/app/card:75,191 | J/shell.js:37–72, J/modal.js:21–54, J/menu.js:33,207,306, M786 | UI overlay stack |
 | 12 | Sync and touch card presentation, enablement inputs, activation and action dispatch | D/app/card:293,380, A3047 | W/said:157,258, V1214,1299, M707,797,827,2504 | UI card, keep shared editor/menus ordering |
 | 13 | Language preference lookup and fallback, relabeling on change | i18n/lib:31, D/language:4, A3357,3413 | J/lang.js:13,45,67, M2460,2526 | i18n resolution, generated bootstrap lookup before wasm |

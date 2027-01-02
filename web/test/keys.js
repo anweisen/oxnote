@@ -216,7 +216,8 @@ exports.cases = {
     await page.keyboard.down("e");
     await page.evaluate(() => window.oxnote.presenter.surface().getContext("webgl2")
       .getExtension("WEBGL_lose_context").loseContext());
-    await page.waitForFunction(() => window.oxnote.presenter.stats().switches && window.oxnote.quiet(), null, { timeout: 40000 });
+    // on a busy machine the first tries are given up after 5, 10 and 20 seconds
+    await page.waitForFunction(() => window.oxnote.presenter.stats().switches && window.oxnote.quiet(), null, { timeout: 90000 });
     assert.equal(await tool(page), "eraser");
     await page.keyboard.up("e");
     assert.equal(await tool(page), "pencil");

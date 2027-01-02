@@ -340,5 +340,5 @@ gives the focus to the page.
 
 ## Closing step 3
 
-- [ ] One review by another provider over the step; CI green; pictures of both hosts at 390, 768 and 1280 px side by
+- [x] One review by another provider over the step; CI green; pictures of both hosts at 390, 768 and 1280 px side by
   side for the user; M25-3 `done`; decisions 9 and following of the list that are decided once now are ticked.
