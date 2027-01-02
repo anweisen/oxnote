@@ -3967,7 +3967,10 @@ fn shell_controls_preserve_the_page_and_reserve_the_dock() {
   let initial = state(&mut c);
   let canvas = &initial["canvas"];
   eprintln!("Initial canvas {canvas}");
-  assert_eq!(initial["appearance"], json!({"dock":"top","light":false,"list":null}));
+  assert_eq!(
+    initial["appearance"],
+    json!({"dock":"top","light":false,"list":null,"text_size":100})
+  );
   let (x, y) = centre(&initial["nav_button"]);
   c.ok(json!({"cmd":"click","x":x,"y":y}));
   c.ok(json!({"cmd":"wait_idle"}));

@@ -2,7 +2,7 @@
 // remembered for each notebook.
 import { maskOf } from "./icons.js";
 import { actionOf, focusedByKey, focusOn, keyFocused, moveFocus } from "./keys.js";
-import { row_indent } from "./pkg/oxnote_web.js";
+import { row_has_room, row_indent } from "./pkg/oxnote_web.js";
 
 /** @returns {any} */
 const $ = (id) => document.getElementById(id);
@@ -23,6 +23,7 @@ let tab;
 let selected;
 let choose;
 let rowHeight = 26;
+let digitWidth = 7.2;
 let viewHeight = 0;
 let treeWidth = 0;
 // how far the list was scrolled when it was hidden
@@ -375,12 +376,15 @@ export function clear() {
 function fill(item) {
   const { el, name, page, size } = item;
   el.item = item;
-  const { among, place: number } = query ? item.found : { among: item.parent, place: item.place };
+  const { among, place: order } = query ? item.found : { among: item.parent, place: item.place };
   const at = !query ? item.level - 1 : item.found.among.place ? 1 : 0;
   const width = treeWidth || Math.max(0, $("pane").offsetWidth - 12) || 236;
   const padRight = $("pane").classList.contains("editable") ? Math.max(6, rowHeight) : 6;
-  const fixed = (isPage(item) ? 34 : 40) + padRight;
-  const left = row_indent(at, Math.max(0, width - fixed));
+  // with the number of its pages, also while it is open and shows none: its title stays in its place
+  const number = isPage(item) || query ? 0 : 6 + digitWidth * String(item.pages).length;
+  const room = Math.max(0, width - (isPage(item) ? 34 : 40) - padRight);
+  const counts = number > 0 && row_has_room(room - number);
+  const left = row_indent(at, counts ? room - number : room);
   el.style.cssText = `top:calc(var(--row)*${item.pos});--left:${left}px` +
     (item.color ? `;--color:${item.color}` : "");
   if (el.tabIndex !== (item === tab ? 0 : -1)) el.tabIndex = item === tab ? 0 : -1;
@@ -417,9 +421,10 @@ function fill(item) {
   } else {
     el.ariaLabel = described(item, name, place);
     el.children[3].dataset.pages = item.pages;
+    el.children[3].hidden = !counts;
   }
   el.setAttribute("aria-level", at + 1);
-  el.setAttribute("aria-posinset", number);
+  el.setAttribute("aria-posinset", order);
   el.setAttribute("aria-setsize", among.size);
   if (size && !query) el.setAttribute("aria-expanded", !item.folded);
   else el.removeAttribute("aria-expanded");
@@ -700,6 +705,8 @@ function measure() {
   const changed = row !== rowHeight || view !== viewHeight || (wide > 0 && wide !== treeWidth);
   rowHeight = row;
   viewHeight = view;
+  // of .count
+  digitWidth = parseFloat(getComputedStyle(document.documentElement).fontSize) * .75 * .6;
   if (wide > 0) treeWidth = wide;
   render(changed);
 }

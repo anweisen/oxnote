@@ -151,7 +151,8 @@ pub enum Side {
 }
 
 /// The top left corner of a tooltip of `size` for the `control` (x, y, width, height) in a window of `window`: inside the
-/// window and never on the control. `None` if there is no such place.
+/// window and beside the control. One that fits on no side, such as a long title in a low window, lies over the control
+/// from the side with more room. `None` if it is wider than the window; a higher one shows its beginning.
 pub fn place(control: [f32; 4], size: [f32; 2], window: [f32; 2], side: Side) -> Option<[f32; 2]> {
   use look::{GAP, MARGIN};
   let [x, y, w, h] = control;
@@ -162,14 +163,17 @@ pub fn place(control: [f32; 4], size: [f32; 2], window: [f32; 2], side: Side) ->
     Side::Left => [Side::Left, Side::Right, Side::Below, Side::Above],
   };
   let room = [window[0] - size[0] - MARGIN, window[1] - size[1] - MARGIN];
-  if room[0] < MARGIN || room[1] < MARGIN {
+  if room[0] < MARGIN {
     return None;
+  }
+  if room[1] < MARGIN {
+    return Some([(x + (w - size[0]) / 2.).clamp(MARGIN, room[0]), MARGIN]);
   }
   let middle = [
     (x + (w - size[0]) / 2.).clamp(MARGIN, room[0]),
     (y + (h - size[1]) / 2.).clamp(MARGIN, room[1]),
   ];
-  order.into_iter().find_map(|side| {
+  let beside = order.into_iter().find_map(|side| {
     let at = match side {
       Side::Below => [middle[0], y + h + GAP],
       Side::Above => [middle[0], y - GAP - size[1]],
@@ -178,7 +182,9 @@ pub fn place(control: [f32; 4], size: [f32; 2], window: [f32; 2], side: Side) ->
     };
     let inside = (0..2).all(|i| (MARGIN..=room[i]).contains(&at[i]));
     inside.then_some(at)
-  })
+  });
+  let over = if y > window[1] - y - h { MARGIN } else { room[1] };
+  Some(beside.unwrap_or([middle[0], over]))
 }
 
 #[cfg(test)]
@@ -314,5 +320,20 @@ mod tests {
       Some([274., 101.])
     );
     assert_eq!(place([0., 0., 30., 30.], [500., 20.], window, Side::Below), None);
+  }
+
+  #[test]
+  fn a_long_title_in_a_low_window_shows_all_the_same() {
+    let window = [390., 320.];
+    let size = [320., 144.];
+    for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+      for (y, top) in [(140., 320. - 144. - look::MARGIN), (150., look::MARGIN)] {
+        let [px, py] = place([6., y, 236., 26.], size, window, side).unwrap();
+        assert!(px >= look::MARGIN && px + size[0] <= window[0] - look::MARGIN);
+        assert_eq!(py, top, "{side:?} {y}");
+      }
+      let [_, py] = place([6., 130., 236., 26.], [320., 400.], window, side).unwrap();
+      assert_eq!(py, look::MARGIN, "from its beginning");
+    }
   }
 }

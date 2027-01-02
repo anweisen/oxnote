@@ -78,8 +78,12 @@ let ready = false;
 /** @type {PointerTargets | null} */
 let targets = null;
 const touchTargets = () => targets?.touch() ?? matchMedia("(pointer: coarse)").matches;
-/** @type {Map<number, { x: number, y: number, moved: boolean }>} */
-const downPointers = new Map();
+/** @type {Set<number>} */
+const downPointers = new Set();
+// fingers that the browser scrolls with: no pointer event tells when they lift
+/** @type {Set<number>} */
+const scrolling = new Set();
+let fingers = false;
 let lastPointerBy = matchMedia("(pointer: coarse)").matches ? 2 : 0;
 let settleTimer = 0;
 let waitingClick = false;
@@ -119,7 +123,7 @@ const seePointer = (e, pressed) => {
 const settlePointer = (defer = false, waitMs = 0) => {
   if (!targets || downPointers.size || !targets.pending()) return;
   if (!defer) return flushSettle();
-  // wait for a tap's own click before moving controls out from under it
+  // wait for a tap's own click before moving controls out from under it, also of a finger that slid a little
   cancelSettle();
   waitingClick = true;
   settleTimer = window.setTimeout(flushSettle, waitMs);
@@ -582,20 +586,29 @@ export function shell(actions) {
   app = actions;
   /** @param {PointerEvent} e */
   const endPointer = (e) => {
-    const down = downPointers.get(e.pointerId);
+    if (e.type === "pointercancel" && e.pointerType === "touch" && fingers) return void scrolling.add(e.pointerId);
     downPointers.delete(e.pointerId);
-    const tap = e.type === "pointerup" && e.isTrusted && !down?.moved;
-    settlePointer(tap, e.pointerType === "touch" ? 500 : 0);
+    settlePointer(e.type === "pointerup" && e.isTrusted, e.pointerType === "touch" ? 500 : 0);
+  };
+  /** @param {TouchEvent} e */
+  const fingersUp = (e) => {
+    if (e.touches.length) return;
+    fingers = false;
+    if (!scrolling.size) return;
+    for (const id of scrolling) downPointers.delete(id);
+    scrolling.clear();
+    settlePointer();
   };
   window.addEventListener("pointerdown", (e) => {
     cancelSettle();
-    downPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, moved: false });
+    downPointers.add(e.pointerId);
     seePointer(e, true);
   }, true);
-  window.addEventListener("pointermove", (e) => {
-    const down = downPointers.get(e.pointerId);
-    if (down && !down.moved && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8) down.moved = true;
-  }, true);
+  window.addEventListener("touchstart", (e) => {
+    fingers = true;
+    // on what was touched: a row that scrolled out of the list is in no window any more
+    for (const type of ["touchend", "touchcancel"]) e.target.addEventListener(type, fingersUp, { passive: true });
+  }, { capture: true, passive: true });
   window.addEventListener("pointerup", endPointer, true);
   window.addEventListener("pointercancel", endPointer, true);
   window.addEventListener("click", () => {
@@ -604,6 +617,7 @@ export function shell(actions) {
   window.addEventListener("blur", () => {
     if (downPointers.size || waitingClick) {
       downPointers.clear();
+      scrolling.clear();
       flushSettle();
     }
   });

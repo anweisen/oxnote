@@ -52,6 +52,11 @@ pub fn row_indent(depth: usize, room: f32) -> f32 {
   raw.min((room - TITLE_MIN).max(0.))
 }
 
+/// Whether a row can show more beside its title, such as the number of its pages, which leaves it `room`.
+pub fn row_has_room(room: f32) -> bool {
+  room >= TITLE_MIN
+}
+
 /// The page list as the user left it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct List {

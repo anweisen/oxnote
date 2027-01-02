@@ -576,6 +576,29 @@ const cases = {
     await painted(page);
     await painted(page);
     for (const r of await read()) assert.ok(r.width >= 95.5, `180px ${r.id} width ${r.width} < 96`);
+    // with the number of its pages, or without it where both have no room
+    await page.evaluate(() => document.getElementById("pane").classList.add("editable"));
+    await list(page, [
+      { id: "g", label: "Group of many", depth: 0, page: null, kind: "group" },
+      { id: "s", label: "Section with many pages", depth: 1, page: null, kind: "section" },
+      ...Array.from({ length: 123 }, (_, i) => ({ id: `n${i}`, label: `Page ${i}`, depth: 2, page: i, kind: "page" })),
+    ], { mark: 0 });
+    const label = page.locator("#tree .section .label");
+    const arrow = page.locator("#tree .section .arrow");
+    for (const [wide, counts] of [[180, false], [215, true], [300, true]]) {
+      await page.evaluate((wide) => document.documentElement.style.setProperty("--pane", `${wide}px`), wide);
+      await painted(page);
+      await painted(page);
+      const open = (await label.boundingBox()).x;
+      await arrow.click();
+      await painted(page);
+      const box = await label.boundingBox();
+      assert.ok(box.width >= 95.5, `${wide}, with its count: ${box.width} < 96`);
+      assert.equal(box.x, open, `${wide}: it stays in its place`);
+      assert.equal(await page.locator("#tree .section .count").isVisible(), counts, `${wide}: the count`);
+      await arrow.click();
+      await painted(page);
+    }
     await page.evaluate(() => document.documentElement.style.removeProperty("--pane"));
   },
 
@@ -1231,6 +1254,51 @@ const cases = {
     assert.ok((await frames()) - beforeMouseFrames <= 1, "at most one canvas frame when switching to mouse");
   },
 
+  async "a tap that slides a little runs its command, before the controls grow"(page) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mouseFirst(page);
+    assert.equal(await heightOf(page, "#settings-button"), 32);
+    const touch = await fingerOf(page);
+    await page.evaluate(() => {
+      document.getElementById("more").click();
+      window.__ran = [];
+      for (const el of document.querySelectorAll("#menu button")) {
+        el.onclick = (e) => (e.stopPropagation(), window.__ran.push(el.textContent));
+      }
+    });
+    const item = page.locator("#menu button").nth(3);
+    const [b, name] = [await item.boundingBox(), await item.textContent()];
+    const [x, y] = [b.x + 40, b.y + b.height - 3];
+    await touch("touchStart", [x, y]);
+    await touch("touchMove", [x + 10, y]);
+    await touch("touchEnd");
+    await page.waitForFunction(() => window.__ran.length);
+    assert.deepEqual(await page.evaluate(() => window.__ran), [name]);
+    await page.waitForFunction(() => document.getElementById("settings-button").offsetHeight === 44);
+  },
+
+  async "nothing grows under a finger that scrolls"(page) {
+    await show(page, [section("a"), ...pagesOf("a", 200)]);
+    await mouseFirst(page);
+    await page.evaluate(() => window.addEventListener("pointercancel", () => (window.__taken = true), true));
+    await painted(page);
+    assert.equal(await heightOf(page, "#tree .page"), 26);
+    const touch = await fingerOf(page);
+    const at = await page.locator("#tree").boundingBox();
+    const [left, low] = [at.x + 60, at.y + 500];
+    await touch("touchStart", [left, low]);
+    for (let i = 1; i <= 20; i++) {
+      await touch("touchMove", [left, low - 20 * i]);
+      await painted(page);
+    }
+    assert.equal(await page.evaluate(() => window.__taken), true, "the browser scrolls");
+    await page.waitForTimeout(600);
+    assert.deepEqual([await heightOf(page, "#tree .page"), await heightOf(page, "#settings-button")], [26, 32], "the finger is still down");
+    await touch("touchEnd");
+    await page.waitForFunction(() => document.getElementById("settings-button").offsetHeight === 44);
+    assert.equal(await heightOf(page, "#tree .page"), 34);
+  },
+
   async "the tree leaves keys with Alt, Ctrl or Meta alone"(page) {
     await show(page, [section("a"), ...pagesOf("a", 5)]);
     await page.locator("#tree .heading").focus();
@@ -1241,6 +1309,19 @@ const cases = {
     assert.deepEqual(taken, []);
     assert.equal(await page.locator("#tree .page").count(), 5);
   },
+};
+
+const heightOf = (page, selector) => page.locator(selector).first().boundingBox().then((b) => Math.round(b.height));
+// as on a computer with a mouse and a screen for fingers
+const mouseFirst = (page) => page.evaluate(() => {
+  for (const [type, buttons] of [["pointerdown", 1], ["pointerup", 0]]) {
+    document.getElementById("title").dispatchEvent(
+      new PointerEvent(type, { pointerType: "mouse", pointerId: 1, buttons, bubbles: true }));
+  }
+});
+const fingerOf = async (page) => {
+  const cdp = await page.context().newCDPSession(page);
+  return (type, ...points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
 };
 
 // whether CASE=text asks for what has this name. smoke.js fails if it asked for nothing in any part that ran
