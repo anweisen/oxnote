@@ -3949,7 +3949,7 @@ fn narrow_settings_lie_over_the_page_and_a_side_dock() {
   let narrow = state(&mut c);
   assert_eq!(
     side(&narrow["canvas"], 2),
-    440.0 - 96.0,
+    440.0 - 40.0,
     "nothing takes the page its width"
   );
   assert_eq!(
@@ -5598,8 +5598,8 @@ fn a_notice_waits_for_a_pan_and_keeps_every_error() {
 fn side_tool(s: &Value, dock: &str, i: usize) -> (f32, f32) {
   let canvas = &s["canvas"];
   let x = match dock {
-    "left" => side(canvas, 0) - 48.0,
-    _ => side(canvas, 0) + side(canvas, 2) + 48.0,
+    "left" => side(canvas, 0) - 20.0,
+    _ => side(canvas, 0) + side(canvas, 2) + 20.0,
   };
   (x, side(canvas, 1) + 4.0 + 34.0 * i as f32 + 16.0)
 }

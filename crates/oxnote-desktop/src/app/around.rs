@@ -15,7 +15,7 @@ impl Viewer {
     let appearance = &self.settings_file.appearance;
     let touch = self.targets.touch();
     let text = self.text_scale();
-    let tools = chrome::dock_thickness(appearance.dock, touch, text);
+    let tools = chrome::dock_thickness(touch, text);
     let top = appearance.dock == Dock::Top;
     let more = self.more && layout::commands(width, text) == Labels::More;
     layout::Input {

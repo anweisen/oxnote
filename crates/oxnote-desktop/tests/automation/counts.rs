@@ -213,15 +213,12 @@ impl Run {
         let to = state(&mut self.c)["canvas"].clone();
         assert_eq!([&from[0], &from[1]], [&to[0], &to[1]], "the layout stays");
       }
-      // below 1280 the tools lose their names, up to 1120 the commands
+      // up to 1120 the commands lose their names
       "resize over" => {
-        let bars = |c: &mut Client| {
-          let s = state(c);
-          ["title_bar", "dock"].map(|bar| s[bar].as_str().unwrap().contains(": Icons"))
-        };
-        assert_eq!(bars(c), [false; 2]);
+        let icons = |c: &mut Client| state(c)["title_bar"].as_str().unwrap().contains(": Icons");
+        assert!(!icons(c));
         (1..=10).for_each(|i| self.width(1290.0 - 18.0 * i as f32));
-        assert_eq!(bars(&mut self.c), [true; 2], "the layout changes");
+        assert!(icons(&mut self.c), "the layout changes");
       }
       "resize to arrows" => {
         let arrows = |c: &mut Client| state(c)["dock"].as_str().unwrap().contains("scrolls: true");

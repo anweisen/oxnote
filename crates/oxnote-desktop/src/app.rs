@@ -4501,30 +4501,19 @@ impl Viewer {
       Some(Tool::Text) => "t-text",
     };
     let label = format::tool(s.lang, tool);
-    let compact = s.labels == Labels::Icons;
+    let temporary = tool == Some(Tool::Eraser) && s.shown != s.tool;
     let index = TOOLS.iter().position(|t| *t == tool).unwrap();
-    let scale = s.text_size.scale();
-    let button = Palette::new(s.light, s.finger, scale)
-      .toggle(
-        id,
-        if tool == Some(Tool::Eraser) && s.shown != s.tool {
-          if compact { "*" } else { msg::tool_temp(s.lang) }
-        } else if compact {
-          ""
-        } else {
-          label
-        },
-        s.shown == tool,
-      )
-      .aria_label(if tool == Some(Tool::Eraser) && s.shown != s.tool {
+    let p = Palette::new(s.light, s.finger, s.text_size.scale());
+    let button = p
+      .toggle(id, "", s.shown == tool)
+      .aria_label(if temporary {
         msg::temporary_eraser(s.lang)
       } else {
         label
       })
-      .when(tool == Some(Tool::Eraser), |d| {
-        d.w(px((if compact { 44. } else { 84. }) * scale))
-      })
-      .when(s.place != Dock::Top, |d| d.w(px(92. * scale)))
+      .size(px(p.target))
+      .px_0()
+      .when(temporary, |d| d.border_dashed().border_color(rgb(p.warning)))
       .track_focus(&self.strip.focus[index])
       .on_press(
         format_args!("{id}:0"),
@@ -4752,7 +4741,14 @@ impl Viewer {
           .into_any_element(),
         );
       }
-      items.push(
+      let mut sample = p.stroke_sample(chosen.color.color, chosen.width_mm);
+      items.push(if side {
+        // upright: the column has no room for the number, which the widths tell in their tooltips
+        let thick = sample.style().size.height;
+        let mut upright = sample.h(px(42. * scale));
+        upright.style().size.width = thick;
+        div().flex_none().py(px(6. * scale)).child(upright).into_any_element()
+      } else {
         div()
           .flex_none()
           .w(px(62. * scale))
@@ -4765,13 +4761,13 @@ impl Viewer {
               .h(px(chrome::SAMPLE_HEIGHT * scale))
               .flex()
               .items_center()
-              .child(p.stroke_sample(chosen.color.color, chosen.width_mm)),
+              .child(sample),
           )
           .child(format::width(s.lang, chosen.width_mm))
-          .into_any_element(),
-      );
+          .into_any_element()
+      });
     }
-    let gap = px(if s.labels == Labels::Named { 4. } else { 2. });
+    let gap = px(2.);
     let separator = || {
       let d = div().flex_none().bg(rgb(p.line));
       if side {
@@ -4884,7 +4880,7 @@ impl Viewer {
       })
       .child(strip)
       .child(told.absolute().size_0())
-      .child(self.strip.probe(side, s.labels, s.finger, s.text_size, cx))
+      .child(self.strip.probe(side, s.finger, s.text_size, cx))
       .when(s.scrolls, |d| {
         d.child(self.strip_arrow("previous", s, cx))
           .child(self.strip_arrow("next", s, cx))
@@ -5321,7 +5317,7 @@ impl Render for Viewer {
     } else {
       [panel, None]
     };
-    let tools = self.dock_state(plan.tools, window);
+    let tools = self.dock_state(window);
     let mut tools = Some(self.dock.show(tools, window));
     let mut place = |at| tools.take_if(|_| dock == at);
     let (top, left, right) = (place(Dock::Top), place(Dock::Left), place(Dock::Right));
@@ -5535,7 +5531,7 @@ impl Render for Viewer {
         let vh = f32::from(window.viewport_size().height);
         let keys = vh >= MENU_KEYS_MIN_HEIGHT * text_scale;
         let top_h = if dock == Dock::Top {
-          chrome::dock_thickness(dock, self.targets.touch(), text_scale)
+          chrome::dock_thickness(self.targets.touch(), text_scale)
         } else {
           0.
         };

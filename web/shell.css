@@ -189,7 +189,6 @@ main {
 #strip { flex: 1; overflow: auto; scrollbar-width: none; gap: 2px; overscroll-behavior: contain; }
 #strip, #pen-row { flex-direction: inherit; }
 #strip > button { color: var(--dim); }
-#strip .name { display: none; }
 #strip > button[aria-pressed="true"] { color: var(--on); }
 #strip #t-eraser.temporary { color: var(--warn); outline: 2px dashed currentColor; outline-offset: -3px; }
 #strip .sep { display: block; flex: none; width: 1px; height: 1.25rem; background: var(--line); margin: 0 4px; }
@@ -914,9 +913,6 @@ kbd {
 
 /* the widths are those of crates/oxnote-ui/src/layout.rs, whose tests compare them */
 #more { display: none; }
-@media (width >= 80rem) {
-  [data-dock="top"] #strip .name { display: inline; }
-}
 @media (width <= 70rem) {
   .commands label { font-size: 0; gap: 0; }
   #save span { display: none; }

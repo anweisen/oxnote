@@ -812,6 +812,19 @@ const cases = {
     assert.ok(["stage", "text-input"].includes((await focused(page)).id), JSON.stringify(await focused(page)));
   },
 
+  async "the tools are icons of one size in every window, and each has a name to read out"(page) {
+    for (const dock of ["top", "left"]) {
+      await page.evaluate((dock) => (document.documentElement.dataset.dock = dock), dock);
+      for (const width of [673, 1280, 1920]) {
+        await page.setViewportSize({ width, height: 800 });
+        await painted(page);
+        const tools = await page.$$eval('#strip > [id^="t-"]', (els) => els.map((el) =>
+          [el.offsetWidth === el.offsetHeight, el.textContent, !!el.getAttribute("aria-label"), !!el.dataset.hint]));
+        assert.deepEqual(tools, Array(7).fill([true, "", true, true]), `${dock}, ${width}`);
+      }
+    }
+  },
+
   async "the panel is beside the page, over it or in its place, and the list gives way to it first"(page, { pickFolder, notebook }) {
     await pickFolder(page, notebook);
     const list = () => page.isVisible("#tree");

@@ -216,8 +216,6 @@ pub(super) struct DockState {
   pub finger: bool,
   pub text_size: crate::settings::TextSize,
   pub place: Dock,
-  /// Of the tools.
-  pub labels: Labels,
   /// They do not fit and have the buttons that scroll them.
   pub scrolls: bool,
   /// Which of them has the focus, in the order of [`Strip::focus`].
@@ -245,7 +243,6 @@ pub(super) struct Strip {
 #[derive(Clone, Copy)]
 struct Measured {
   side: bool,
-  labels: Labels,
   text_size: crate::settings::TextSize,
   /// Of all of it, seen or not.
   length: Pixels,
@@ -278,16 +275,9 @@ impl Strip {
 
   /// Whether the row has to scroll in a window of this size. Known before it is drawn while only the size is new: to
   /// find out from the picture costs a second one.
-  fn scrolls(
-    &self,
-    side: bool,
-    labels: Labels,
-    touch: bool,
-    text_size: crate::settings::TextSize,
-    window: gpui::Size<Pixels>,
-  ) -> bool {
+  fn scrolls(&self, side: bool, touch: bool, text_size: crate::settings::TextSize, window: gpui::Size<Pixels>) -> bool {
     let measured = self.measured.get()[usize::from(touch)];
-    if let Some(m) = measured.filter(|m| (m.side, m.labels, m.text_size) == (side, labels, text_size)) {
+    if let Some(m) = measured.filter(|m| (m.side, m.text_size) == (side, text_size)) {
       let all = if side { window.height } else { window.width };
       self.scrolls.set(m.length > all - m.beside);
     }
@@ -299,7 +289,6 @@ impl Strip {
   pub fn probe(
     &self,
     side: bool,
-    labels: Labels,
     touch: bool,
     text_size: crate::settings::TextSize,
     cx: &Context<Viewer>,
@@ -321,7 +310,6 @@ impl Strip {
         let mut slots = measured.get();
         slots[usize::from(touch)] = Some(Measured {
           side,
-          labels,
           text_size,
           length,
           beside: all - room,
@@ -361,11 +349,8 @@ const CAPTION: [WindowControlArea; 4] = [
 ];
 
 /// Of the tools: their width beside the canvas, their height above it.
-pub(super) fn dock_thickness(place: Dock, touch: bool, text: f32) -> f32 {
-  match place {
-    Dock::Top => Targets::new(touch).dock_height_at(text),
-    _ => 96. * text,
-  }
+pub(super) fn dock_thickness(touch: bool, text: f32) -> f32 {
+  Targets::new(touch).dock_height_at(text)
 }
 
 impl PartState for TitleState {
@@ -385,7 +370,7 @@ impl PartState for TreeState {
 
 impl DockState {
   pub fn thickness(&self) -> f32 {
-    dock_thickness(self.place, self.finger, self.text_size.scale())
+    dock_thickness(self.finger, self.text_size.scale())
   }
 }
 
@@ -673,7 +658,7 @@ impl Viewer {
     }
   }
 
-  pub(super) fn dock_state(&mut self, labels: Labels, window: &Window) -> DockState {
+  pub(super) fn dock_state(&mut self, window: &Window) -> DockState {
     let focused = self.strip.focus.iter().position(|f| f.is_focused(window));
     if std::mem::replace(&mut self.strip.focused, focused) != focused
       && let Some(i) = focused
@@ -692,8 +677,6 @@ impl Viewer {
       let router = p.router.borrow();
       (router.touch_draws(), router.mode())
     });
-    // at a side there is always room for the names
-    let labels = if place == Dock::Top { labels } else { Labels::Named };
     let finger = self.targets.touch();
     let text_size = self.text_size();
     DockState {
@@ -702,10 +685,9 @@ impl Viewer {
       finger,
       text_size,
       place,
-      labels,
       scrolls: self
         .strip
-        .scrolls(place != Dock::Top, labels, finger, text_size, window.viewport_size()),
+        .scrolls(place != Dock::Top, finger, text_size, window.viewport_size()),
       focused,
       tool: self.tool,
       shown: self.shown_tool(),

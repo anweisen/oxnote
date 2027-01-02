@@ -801,7 +801,7 @@ export function shell(actions) {
     // another side for the tools leaves the panel another width
     if (!$("sync").hidden) arrange();
   });
-  // the names of the tools are as long as the language makes them
+  // the buttons grow with the text size and for fingers
   for (const el of [$("dock"), ...strip.children]) resize.observe(el);
   for (const [id, sign] of [["previous", -1], ["next", 1]]) {
     /** @ts-expect-error The second column is always a number. */

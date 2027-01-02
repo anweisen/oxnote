@@ -112,7 +112,8 @@ Open from this task:
 
 - Commands: names above 1120 px, icons above 672, below that under "More". Undo and Redo stay in the bar down to 360.
   The desktop went from names to "More" at 1140 before, the web wrapped into a second row.
-- Tools: one row on both hosts, names from 1280 on, icons below; what does not fit scrolls, with two arrows at the end.
+- Tools: one row on both hosts, names from 1280 on (gone since M25-4), icons below; what does not fit scrolls, with two
+  arrows at the end.
   The plan had 1050 (from the desktop, which wrapped into a second row below it). With names the row takes 1156 px on
   the web in English, 1181 in German and 1268 with a finger, so at 1050 it would have scrolled. Beside the page the
   desktop keeps its column with names, the web its column of icons (one place for both: M25-4).
@@ -274,6 +275,14 @@ Done: Undo and Redo are off, on desktop and web, while there is nothing to undo 
 - Fixed (user, 2027-01-02), web only: the entry with two lines in the menu of the touch switch had 8 px too much above and
   below its second line, because the rule for the hint of an empty window applied to every `small`. The desktop lays its
   row out by itself and never had it.
+
+- Done (user, 2027-01-02): the tools are icons only, at every size and place, on both hosts. Before, they had names from
+  1280 px on. Why: seven tools that one uses all the time are known by their picture and place; with names the row took
+  1181 px in German and its parts stood elsewhere in each window and language; the column at a side was 96 px wide on the
+  desktop, now 40 like on the web. The name is in the tooltip with its key, for a finger after a hold, and is read out.
+  The eraser that a pen's button lends has a dashed edge on both hosts. In the column of the desktop the sample of the
+  stroke stands upright without its number. The commands of the title bar keep their names in a wide window: they are
+  used rarely.
 
 ### M25-5 Field, list row, dialog
 

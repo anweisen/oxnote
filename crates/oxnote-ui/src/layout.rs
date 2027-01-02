@@ -29,9 +29,6 @@ pub const HISTORY_SHOWN: f32 = 360.;
 /// The same for fingers where the buttons of the window are in the bar too: the desktop. Without them there is room for
 /// both down to `HISTORY_SHOWN`.
 pub const HISTORY_SHOWN_TOUCH: f32 = 448.;
-/// From this width on the tools have their names. With the colours of a pen the row takes 1181 in German, 1268 with the
-/// larger buttons for fingers in English.
-pub const TOOLS_NAMED: f32 = 1280.;
 /// Up to this height, a phone on its side, Settings take the whole window, as in a narrow one. The web alone asks so far:
 /// the desktop shows them as a panel.
 pub const SETTINGS_WHOLE: f32 = 480.;
@@ -142,7 +139,6 @@ pub struct Plan {
   pub commands: Labels,
   /// Undo and Redo are in the bar while the other commands are under "More".
   pub history: bool,
-  pub tools: Labels,
   pub notices: Notices,
 }
 
@@ -203,11 +199,6 @@ pub fn plan(i: Input) -> Plan {
     panel,
     commands: commands(i.width, i.text),
     history: from(if i.touch { HISTORY_SHOWN_TOUCH } else { HISTORY_SHOWN }),
-    tools: if from(TOOLS_NAMED) {
-      Labels::Named
-    } else {
-      Labels::Icons
-    },
     notices: Notices {
       width: NOTICE_WIDTH * i.text,
       height: page.max(0.) * NOTICES_SHARE,
@@ -344,7 +335,7 @@ mod tests {
       };
       let (one, two) = (plan(i), plan(large));
       assert_eq!([twice(one.list), twice(one.panel)], [two.list, two.panel], "{i:?}");
-      assert_eq!([one.commands, one.tools], [two.commands, two.tools]);
+      assert_eq!(one.commands, two.commands);
       assert_eq!(one.history, two.history);
     }
   }
@@ -371,13 +362,11 @@ mod tests {
     assert_eq!(places(open(673., true)), [Beside(248.), Over(304.)]);
     assert_eq!(places(open(959., true)), [Beside(248.), Over(304.)]);
     assert_eq!(places(open(960., true)), [Beside(248.), Beside(304.)]);
-    let labels = |w| (plan(window(w, 800.)).commands, plan(window(w, 800.)).tools);
-    assert_eq!(labels(672.), (Labels::More, Labels::Icons));
-    assert_eq!(labels(673.), (Labels::Icons, Labels::Icons));
-    assert_eq!(labels(1120.), (Labels::Icons, Labels::Icons));
-    assert_eq!(labels(1121.), (Labels::Named, Labels::Icons));
-    assert_eq!(labels(1279.), (Labels::Named, Labels::Icons));
-    assert_eq!(labels(1280.), (Labels::Named, Labels::Named));
+    let labels = |w| plan(window(w, 800.)).commands;
+    assert_eq!(labels(672.), Labels::More);
+    assert_eq!(labels(673.), Labels::Icons);
+    assert_eq!(labels(1120.), Labels::Icons);
+    assert_eq!(labels(1121.), Labels::Named);
     let touch_history = |w| {
       plan(Input {
         touch: true,

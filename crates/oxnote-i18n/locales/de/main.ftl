@@ -194,7 +194,6 @@ tool-marker = Textmarker
 tool-eraser = Radierer
 tool-lasso = Lasso
 tool-text = Text
-tool-temp = Temporär
 temporary-eraser = Temporärer Radierer
 dismiss = Schließen
 close-lose = Änderungen verwerfen und schließen

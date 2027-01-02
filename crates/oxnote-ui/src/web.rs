@@ -246,10 +246,6 @@ mod tests {
     }
   }
 
-  fn from(width: f32) -> String {
-    format!("(width >= {})", rem(width))
-  }
-
   fn below(width: f32) -> String {
     format!("(width < {})", rem(width))
   }
@@ -264,7 +260,6 @@ mod tests {
       up_to(layout::LIST_BESIDE),
       up_to(layout::COMMANDS_NAMED),
       below(layout::HISTORY_SHOWN),
-      from(layout::TOOLS_NAMED),
     ];
     let queries = sheet
       .split("@media ")

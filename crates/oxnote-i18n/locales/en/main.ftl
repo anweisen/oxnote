@@ -187,7 +187,6 @@ tool-marker = Highlighter
 tool-eraser = Eraser
 tool-lasso = Lasso
 tool-text = Text
-tool-temp = Temp
 temporary-eraser = Temporary eraser
 dismiss = Dismiss
 close-lose = Close and lose them
