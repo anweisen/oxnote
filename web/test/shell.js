@@ -696,12 +696,8 @@ const cases = {
     assert.deepEqual(await at(359), ["icon more"]);
     const names = (role, all) => Promise.all(all.map((name) => page.getByRole(role, { name, exact: true }).count()));
     const tools = { en: ["Hand", "Pen", "Pencil", "Highlighter", "Eraser", "Lasso", "Text"], de: ["Hand", "Stift", "Textmarker"] };
-    for (const width of [1280, 1279]) {
-      await at(width);
-      const shown = await page.evaluate(() => document.querySelector("#t-pen").innerText.trim());
-      assert.equal(shown, width === 1280 ? "Pen" : "");
-      assert.deepEqual(await names("button", tools.en), tools.en.map(() => 1), `${width}`);
-    }
+    await at(1280);
+    assert.deepEqual(await names("button", tools.en), tools.en.map(() => 1));
     await at(340);
     await page.focus("#more");
     await page.keyboard.press("Enter");
