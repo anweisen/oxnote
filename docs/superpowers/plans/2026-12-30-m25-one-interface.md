@@ -332,11 +332,11 @@ gives the focus to the page.
 
 ### Task 15: Long titles and large text
 
-- [ ] A shortened title shows the whole one as a hint, on touch by a long press. Rows indent by 14 px up to the fourth
+- [x] A shortened title shows the whole one as a hint, on touch by a long press. Rows indent by 14 px up to the fourth
   level and by 4 px after it, and a title keeps at least 96 px, on both hosts.
-- [ ] Desktop: text of 100, 125, 150 and 200 % in the settings (the web has the browser's), controls grow with it,
+- [x] Desktop: text of 100, 125, 150 and 200 % in the settings (the web has the browser's), controls grow with it,
   nothing is cut off.
-- [ ] Commit `feat(ui): long titles can be read and large text fits (M25-3)`.
+- [x] Commit `feat(ui): long titles can be read and large text fits (M25-3)`.
 
 ## Closing step 3
 

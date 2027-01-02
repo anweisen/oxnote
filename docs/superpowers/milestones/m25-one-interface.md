@@ -243,10 +243,16 @@ they change for both hosts (`PointerTargets` on the web); `TARGET_TOUCH_WEB` is 
   desktop's `cut` entries (task 15).
 - Open: Windows, macOS and iOS real-device checks; touch target sizing for the list splitter edge (`#resize`).
 
-Still to decide once here:
+**Long titles and large text** (task 15, 2027-01-02), on web and desktop:
 
-- **Deep pages in a narrow list.** Desktop: each level moves the row in, in a window of 320 px nothing but 4 px is left of
-  the ninth. Web: the row keeps room for its title.
+- A title that is cut off shows all of it as a hint: in the page list, for the notebook and in the title bar. On touch the
+  menu of a long press begins with it. What is not cut off has no such hint.
+- Rows of the page list indent by 14 px up to the fourth level and by 4 px after it, and a title keeps at least 96 px
+  (`oxnote_ui::layout::row_indent`, used by both).
+- Desktop: text of 100, 125, 150 and 200 % in Settings; controls, bars and menus grow with it, the page does not. The web
+  has the browser's own text size.
+
+Open: on the desktop, at a width of 390 px and 200 % text, what is left of the title are two dots. It should go there.
 
 ### M25-4 Simple components and gallery
 
