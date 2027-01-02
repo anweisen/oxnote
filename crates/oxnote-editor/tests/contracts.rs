@@ -283,14 +283,16 @@ fn tool_keys() {
         assert!(!ed.in_gesture(), "{at}");
         (!is(e, "at_once")).then(|| keys.freed()).flatten()
       } else if e["stroke"] == "begins" {
+        let at = if is(e, "on_text") { 54. } else { 100. };
+        let inside = ed.typing_at(Point::new(at, at));
         let mut back = None;
-        if keys.has_picked() && !ed.typing_at(Point::new(100., 100.)) {
+        if keys.tool_for(selected, PointerKind::Pen, inside) != selected {
           ed.text_blur().unwrap();
           back = keys.freed();
           set(&mut ed, back.unwrap());
         }
         keys.used();
-        ed.pointer_down(PointerKind::Pen, Sample::new(100., 100., t)).unwrap();
+        ed.pointer_down(PointerKind::Pen, Sample::new(at, at, t)).unwrap();
         back
       } else {
         ed.pointer_move(&[Sample::new(160., 120., t)]).unwrap();

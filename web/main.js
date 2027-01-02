@@ -204,6 +204,9 @@ const pointersDown = contacts({
     if (!pointersDown.size && (takeLater || writeLater || deferred.length)) setTimeout(lifted);
   },
 });
+// the finger that edits were refused, until it lifts or another one joins it
+/** @type {number | null} */
+let refusedFinger = null;
 const steps = new MessageChannel();
 let stepping = false;
 // who waits for the page that is being opened
@@ -1050,7 +1053,8 @@ shell({
     redrawInput();
   },
   copy,
-  fingerPans: () => !!viewer && !inking && pointersDown.size === 0 && (selectedTool() === "hand" || !viewer.touch_draws()),
+  // at a place of the window
+  mayHold: (x, y) => !!viewer && !inking && pointersDown.size === 0 && viewer.holds_at(...inCanvas(x, y)),
   letGo: (id) => pointersDown.drop(id),
   closePanels: () => !$("sync").hidden && showSync(false),
   syncCard: (at) => openSyncCard(at),
@@ -2784,13 +2788,21 @@ function input() {
     const at = sample(e);
     const [x, y] = at;
     const ctrl = e.ctrlKey || e.metaKey;
+    const typing = viewer.editing_text();
     const route = viewer.route_down(e.pointerId, deviceOf(e), x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
     if (seen !== viewer.pen_seen()) saveSettings(true);
+    // the press closed the text box, whatever else it does
+    if (typing && !viewer.editing_text()) afterEdit();
+    if (route === GESTURE) refusedFinger = null;
     if (route === IGNORED) return;
     stage.setPointerCapture(e.pointerId);
     // a read-only notebook takes no edits (the pen does nothing there), but text in it can be selected
-    const draws = route !== GESTURE && route !== PANS && selected >= 0 &&
-      (viewer.selects_at(x, y) || (viewer.editable() && !paused()));
+    const edits = route !== GESTURE && route !== PANS && selected >= 0;
+    const reads = edits && viewer.selects_at(x, y);
+    // the first of two fingers only moves the page: why it cannot draw is told once it lifts alone
+    const waits = edits && !reads && viewer.editable() && e.pointerType === "touch" && !!pauseReason();
+    if (waits) refusedFinger = e.pointerId;
+    const draws = edits && (reads || (viewer.editable() && !waits && !paused()));
     pointersDown.begin(e, draws ? DRAWS : RESTS, at);
     if (route === GESTURE) afterEdit();
     if (!draws) return;
@@ -2807,6 +2819,7 @@ function input() {
     // a contact that grows into a palm stops drawing and panning
     if (e.pointerType === "touch" && viewer.touch_size(e.pointerId, e.width, e.height)) {
       pointersDown.grown(e.pointerId);
+      refusedFinger = null;
       afterEdit();
     }
     if (lifted && e.buttons) return pointersDown.near(e);
@@ -2846,6 +2859,10 @@ function input() {
   /** @param {PointerEvent} e */
   const up = (e) => {
     if (bars.release(e) || !viewer) return;
+    if (refusedFinger === e.pointerId) {
+      refusedFinger = null;
+      if (e.type === "pointerup") paused();
+    }
     const near = e.pointerType === "pen" && pointersDown.state(e.pointerId) === SILENT;
     const said = viewer.lift(e.pointerId, deviceOf(e), e.buttons, e.timeStamp);
     // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
@@ -2882,7 +2899,10 @@ function input() {
   window.addEventListener("blur", () => (ctrlHeld = false));
   // Shift and Ctrl change what the wheel does; any other key stops a glide or fling
   const modifiers = ["Shift", "Control", "Alt", "Meta"];
-  window.addEventListener("keydown", (e) => !e.repeat && !modifiers.includes(e.key) && viewer?.stop_scroll(), true);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") viewer?.text_ignore();
+    if (!e.repeat && !modifiers.includes(e.key)) viewer?.stop_scroll();
+  }, true);
   stage.addEventListener(
     "wheel",
     (e) => {

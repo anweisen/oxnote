@@ -2147,10 +2147,10 @@ impl Viewer {
     }
     let sample = self.sample(e.position, window);
     let p = oxnote_core::Point::new(sample.x, sample.y);
+    self.leave_picked(PointerKind::Mouse, p, cx);
     if button == Button::Secondary && !self.blank && !self.inking {
       return self.pick_text(p, cx);
     }
-    self.leave_picked(p, cx);
     let at = self.to_canvas(e.position, window);
     let press = Press {
       hand: self.tool.is_none(),
@@ -2399,9 +2399,10 @@ impl Viewer {
     }
   }
 
-  /// A press beside text that was picked closes its box: it is for the tool from before.
-  fn leave_picked(&mut self, p: oxnote_core::Point, cx: &mut Context<Self>) {
-    if !self.tool_keys.has_picked() || self.doc.as_mut().is_some_and(|d| d.editor.typing_at(p)) {
+  /// A press that is not for text that was picked closes its box: it is for the tool from before.
+  fn leave_picked(&mut self, kind: PointerKind, p: oxnote_core::Point, cx: &mut Context<Self>) {
+    let inside = self.doc.as_mut().is_some_and(|d| d.editor.typing_at(p));
+    if self.tool_keys.tool_for(self.tool, kind, inside) == self.tool {
       return;
     }
     self.edit(cx, |ed| ed.text_blur());
@@ -2430,9 +2431,10 @@ impl Viewer {
       if !self.text.is_held() {
         self.pen_state().silence_contact();
       }
-      self.text.cancel();
       self.inking = false;
     }
+    // also the press before, which is on another page or for another tool
+    self.text.cancel();
   }
 
   fn ignore_held_text(&mut self) {
@@ -2589,7 +2591,7 @@ impl Viewer {
         }
         // a stroke during a fling or zoom draws where it touched
         self.nav.stop();
-        self.leave_picked(oxnote_core::Point::new(sample.x, sample.y), cx);
+        self.leave_picked(kind, oxnote_core::Point::new(sample.x, sample.y), cx);
         if self.tool.is_none() && kind == PointerKind::Touch {
           // the hand came back with this press, which was routed as one of the text tool; a pen writes with it
           self.pen_state().forget_stroke();
@@ -5967,9 +5969,7 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
 /// The caret or the selection of the open text box.
 fn text_marks(caret: Option<&TextCaret>, canvas: &mut oxnote_canvas::Canvas, view: &View) -> Vec<Stroke> {
   let at = |p: TextPos| (p.item, p.offset);
-  caret.map_or_else(Vec::new, |c| {
-    canvas.text_marks(c.block, at(c.caret), c.anchor.map(at), view)
-  })
+  canvas.text_marks(caret.map(|c| (c.block, at(c.caret), c.anchor.map(at))), view)
 }
 
 struct DesktopCommandHost<'a, 'b, 'c> {

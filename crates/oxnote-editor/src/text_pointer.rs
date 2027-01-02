@@ -10,7 +10,7 @@ use crate::route::{TWO_FINGERS_MS, TWO_FINGERS_PX};
 
 /// Presses this close together in time (ms), from one going down to the next, belong together: the default of Windows.
 const AGAIN_MS: u32 = 500;
-/// Movement in canvas pixels that makes a quick swipe of a finger a selection and not a tap.
+/// Movement in screen pixels at 96 dpi that makes a quick swipe of a finger a selection and not a tap.
 const TEXT_DRAG_PX: f32 = 6.0;
 
 /// How close in space (screen pixels at 96 dpi, zoom included): a mouse rests, a finger lands beside itself.
@@ -60,6 +60,8 @@ enum Contact {
     since: u32,
     last: Point,
     far: bool,
+    /// Movement in points that makes it a drag.
+    drag: f32,
     dragged: bool,
   },
   Selects,
@@ -107,6 +109,7 @@ impl TextPointer {
         since: s.t_ms,
         last: at,
         far: false,
+        drag: TEXT_DRAG_PX * PT_PER_PX / zoom,
         dragged: false,
       });
       return TextSteps::default();
@@ -130,12 +133,14 @@ impl TextPointer {
         since,
         last,
         far,
+        drag,
         dragged,
       }) => {
         for s in real() {
-          let d = (s.x - press.at.x).hypot(s.y - press.at.y) * px_per_pt;
-          *far |= d > TWO_FINGERS_PX;
-          *dragged |= d > TEXT_DRAG_PX;
+          let d = (s.x - press.at.x).hypot(s.y - press.at.y);
+          // as the router counts it
+          *far |= d * px_per_pt > TWO_FINGERS_PX;
+          *dragged |= d > *drag;
         }
         *last = to;
         let held = end.t_ms.wrapping_sub(*since);
@@ -307,6 +312,21 @@ mod tests {
     p.moved(&[s(13.0, 2080)], 1.0);
     let up = p.up();
     assert_eq!((up.press, up.drag), (press(10.0, Char), None));
+  }
+
+  #[test]
+  fn how_far_a_drag_goes_is_measured_as_it_looks() {
+    // the same swipe of 5 and of 8 pixels at 96 dpi, on screens of 100 to 300 % and two zooms
+    for zoom in [1.0, 2.0] {
+      for scale in [1.0, 1.25, 3.0] {
+        for (px, drags) in [(5.0, false), (8.0, true)] {
+          let mut p = TextPointer::default();
+          p.down(Touch, &s(10.0, 0), false, zoom);
+          p.moved(&[s(10.0 + px * PT_PER_PX / zoom, 80)], zoom * scale / PT_PER_PX);
+          assert_eq!(p.up().drag.is_some(), drags, "{px} px at {scale} and zoom {zoom}");
+        }
+      }
+    }
   }
 
   #[test]

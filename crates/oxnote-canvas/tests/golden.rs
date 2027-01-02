@@ -9371,3 +9371,40 @@ fn a_pause_is_drawn_as_wide_as_the_pen_got() {
   )]);
   assert!(render(&gpu, &p, &nb, &store, v)[at].abs_diff(127) <= 2);
 }
+
+/// An old selection asks for no more marks: neither once its text box is closed nor on another page.
+#[test]
+fn marks_of_a_selection_end_with_it() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let pages = [0, 1].map(|_| {
+    page(vec![text_block(
+      10.0,
+      10.0,
+      200.0,
+      vec![TextItem::Paragraph(para(vec![TextRun::plain("one two")]))],
+    )])
+  });
+  let near = view((160, 100), 1.0, Point::ZERO);
+  let far = view((160, 100), 1.0, Point::new(0.0, 5000.0));
+  let mut canvas = Canvas::new(d, q, wgpu::TextureFormat::Rgba8Unorm);
+  let marked = |canvas: &mut Canvas| {
+    canvas.set_page(d, q, &pages[0], &nb, &store);
+    let text = (pages[0].blocks[0].id, (0, 3), Some((0, 0)));
+    assert_eq!(canvas.text_marks(Some(text), &near).len(), 1);
+    assert!(!canvas.text_marks_end(&near));
+    assert!(canvas.text_marks_end(&far));
+  };
+  marked(&mut canvas);
+  canvas.set_page(d, q, &pages[0], &nb, &store);
+  assert!(canvas.text_marks_end(&far), "the same page, laid out again");
+  canvas.set_page(d, q, &pages[1], &nb, &store);
+  assert!(!canvas.text_marks_end(&far), "another page");
+  marked(&mut canvas);
+  canvas.clear_page();
+  assert!(!canvas.text_marks_end(&far), "no page");
+  marked(&mut canvas);
+  assert!(canvas.text_marks(None, &near).is_empty());
+  assert!(!canvas.text_marks_end(&far), "the box is closed");
+}

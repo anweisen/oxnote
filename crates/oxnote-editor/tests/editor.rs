@@ -1662,6 +1662,8 @@ fn pen_tool_never_text() {
   assert_eq!(ed.pen_tool(), Tool::Pen);
   ed.set_tool(Tool::Lasso).unwrap();
   assert_eq!(ed.pen_tool(), Tool::Lasso);
+  ed.set_tool(Tool::Text).unwrap();
+  assert_eq!(ed.pen_tool(), Tool::Lasso, "what it wrote with before");
 }
 
 #[test]

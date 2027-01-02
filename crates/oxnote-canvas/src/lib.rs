@@ -133,6 +133,9 @@ pub const DEFAULT_UPLOAD_BUDGET: u64 = 8 * 1024 * 1024;
 /// Behind selected text, as translucent as a highlighter.
 const SELECTED_TEXT: Color = Color::rgb(70, 140, 255);
 
+/// A paragraph of a text block and how many characters are before the place in it.
+pub type TextPlace = (usize, usize);
+
 pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
@@ -461,6 +464,7 @@ impl Canvas {
     }
     if self.scene.as_ref().and_then(|s| s.page) != prepared.scene.page {
       self.renderer.pdf_tiles.trim_to_pages(pdf::PAGE_SWITCH_BUDGET);
+      self.marked = None;
     }
     self.plan = None;
     self.prepares += 1;
@@ -486,6 +490,7 @@ impl Canvas {
   /// Drop the current page; `render` then only clears to the background.
   pub fn clear_page(&mut self) {
     self.scene = None;
+    self.marked = None;
     self.added.clear();
     self.lifted.clear();
     self.lifted_strokes.clear();
@@ -583,15 +588,9 @@ impl Canvas {
   /// What shows the caret of an open text box, or the selection from `anchor` to it (paragraph and character offset
   /// each), for [`Canvas::set_wet`]. Of a selection only the lines on the screen of `view` and one screen around it:
   /// once [`Canvas::text_marks_end`] they have to be asked for again.
-  pub fn text_marks(
-    &mut self,
-    block: BlockId,
-    caret: (usize, usize),
-    anchor: Option<(usize, usize)>,
-    view: &View,
-  ) -> Vec<Stroke> {
+  pub fn text_marks(&mut self, text: Option<(BlockId, TextPlace, Option<TextPlace>)>, view: &View) -> Vec<Stroke> {
     self.marked = None;
-    let Some(scene) = &self.scene else {
+    let (Some(scene), Some((block, caret, anchor))) = (&self.scene, text) else {
       return Vec::new();
     };
     let mark = |tool, color, width, a: Point, b: Point| Stroke {

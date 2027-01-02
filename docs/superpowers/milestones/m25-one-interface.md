@@ -350,7 +350,13 @@ Done:
   reasons in `specs/2026-12-04-m4-editor-design.md` ("Selecting text with a pointer"). `TextTouch` is gone.
 - What is selected is drawn now, by the canvas for both hosts (`Canvas::text_marks`). The caret stood in the wrong line after
   a soft line break, and a click there missed: repaired (`caret_rect`, `text_hit`).
-- A press beside text that was picked for its menu closes the box and belongs to the tool from before: a pen draws with it.
+- A press beside text that was picked for its menu closes the box and belongs to the tool from before. A pen always writes,
+  also on that text, unless the text tool was chosen (`ToolKeys::tool_for`).
+- With the hand, a pen goes on with the tool it had before the text tool (`Editor::pen_tool`): also after text was picked,
+  a held T, or the text tool in the toolbar, where it was the pen until now.
+- Where a finger draws and the text tool is chosen, holding it on typed text opens the menu as well.
+- While edits are paused, the web says why a finger cannot draw once it lifts, not when it goes down: it can be the first
+  of two that move the page.
 - Speed: canvas bench `--matrix --quick` against the base, 195 cells, nothing slower. A move of a drag on the web takes
   0.2 ms (p95 0.3) in a text of 10 lines and of 3000.
 - Tests: `text_select.rs` and the contracts in `oxnote-editor`, `web/test/text.js` (part `overlays`),
@@ -360,7 +366,9 @@ Open:
 
 - Desktop: the right button selects the word, but there is no menu of a text box (the cards there hang on buttons). A
   finger that is held does nothing there, as no hold opens a menu on the page.
-- Desktop: a finger that only moves the page leaves a picked text box open; on the web it closes.
+- Desktop: a finger that only moves the page leaves a picked text box open; on the web it closes. With the hand and "Touch:
+  draw", a finger that drags beside picked text closes the box, but this one drag does not move the page: the window
+  procedure routes it before the box is known to be left. The next one does.
 - To check on a phone and a tablet: the screen keyboard stays away after a hold and comes with a tap (`inputmode`, tried in
   Chromium only).
 - To check on Windows with a pen and fingers.

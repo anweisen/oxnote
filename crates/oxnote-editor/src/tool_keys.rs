@@ -4,6 +4,8 @@
 //! The answers name the tool to select (`None` in them is the hand). A stroke in progress keeps the tool it began with:
 //! that is the editor's part ([`crate::Editor::set_tool`]).
 
+use oxnote_ink::PointerKind;
+
 use crate::Tool;
 
 /// A key down for longer than this (ms) was held, not tapped: the time after which Photoshop, too, gives the tool from
@@ -99,10 +101,14 @@ impl ToolKeys {
     Some(Tool::Text)
   }
 
-  /// Whether the text tool is there for picked text only: a press elsewhere closes the box and is for the tool from
-  /// before.
-  pub fn has_picked(&self) -> bool {
-    self.picked && self.later.is_some()
+  /// The tool that a press of `kind` is for; `inside`: in the open text box. Another one than `selected` if the text tool
+  /// is there for picked text only: then the box closes before the press. A pen always writes (M10-6), also on that text.
+  pub fn tool_for(&self, selected: Option<Tool>, kind: PointerKind, inside: bool) -> Option<Tool> {
+    let writes = matches!(kind, PointerKind::Pen | PointerKind::Eraser);
+    match self.later {
+      Some(back) if self.picked && (writes || !inside) => back,
+      _ => selected,
+    }
   }
 
   /// The text box is closed or the drag is over: the tool that waited for that.

@@ -618,11 +618,13 @@ export function shell(actions) {
   }
   menuInput({
     open: menuFor,
-    mayHold: (e) => !e.target.closest("#stage") || app.fingerPans(),
+    mayHold: (e) => !e.target.closest("#stage") || app.mayHold(e.clientX, e.clientY),
     held: (e) => {
       if (!e.target.closest("#stage")) return null;
+      // before its lift is told, which would be a tap of the text tool
+      const picked = app.pickText(e.clientX, e.clientY, true);
       app.letGo(e.pointerId);
-      return app.pickText(e.clientX, e.clientY, true) ? (e) => app.pickOn(e.clientX, e.clientY) : null;
+      return picked ? (e) => app.pickOn(e.clientX, e.clientY) : null;
     },
   });
   askButtons();

@@ -122,7 +122,7 @@ interface ShellApp {
   pickText(x: number, y: number, finger: boolean): boolean;
   pickOn(x: number, y: number): void;
   copy(text: string, done?: () => string): Promise<boolean>;
-  fingerPans(): boolean;
+  mayHold(x: number, y: number): boolean;
   letGo(id: number): void;
   closePanels(): void;
   syncCard(at?: {keyboard?: boolean}): void;

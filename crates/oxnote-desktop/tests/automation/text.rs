@@ -131,6 +131,13 @@ fn the_right_button_takes_the_word_with_any_tool_which_comes_back() {
   c.ok(json!({"cmd": "wait_idle"}));
   let s = state(&mut c);
   assert_eq!((&s["tool"], &s["text_caret"]), (&json!("pen"), &Value::Null));
+  // but it closes the box that is open
+  press(&mut c, (524.0, LINE), right.clone());
+  assert_eq!(state(&mut c)["tool"], "text");
+  press(&mut c, (700.0, 500.0), right.clone());
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!((&s["tool"], &s["text_caret"]), (&json!("pen"), &Value::Null));
   // the next press there draws
   press(&mut c, (524.0, LINE), right);
   button(&mut c, "down", (700.0, 500.0), json!({}));
@@ -210,5 +217,60 @@ fn while_edits_are_paused_text_is_selected_and_nothing_is_typed() {
   assert_eq!(selected(&mut c).as_deref(), Some("one two three"), "nothing is typed");
   let status = state(&mut c)["status"].clone();
   assert!(status.as_str().unwrap().contains("paused"), "{status}");
+  stop(app, c);
+}
+
+/// A pen always writes, unless the text tool was chosen: on the word, and where the box is empty.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pen_writes_on_picked_text() {
+  let (_dir, notebook, app, mut c) = with_words("text-pen", "one two three");
+  let before = strokes(&notebook);
+  c.ok(json!({"cmd": "tool", "name": "pencil"}));
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  for (x, tool) in [(524.0, "hand"), (600.0, "hand"), (524.0, "text")] {
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    press(&mut c, (524.0, LINE), json!({"button": "right"}));
+    assert_eq!(selected(&mut c).as_deref(), Some("one"));
+    for (phase, x) in [("down", x), ("move", x + 15.0), ("up", x + 15.0)] {
+      c.ok(pointer("pen", phase, &[(x, LINE)], json!({})));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    assert_eq!(s["tool"], tool);
+    assert_eq!(s["text_caret"].is_null(), tool == "hand", "{tool}");
+  }
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  assert_eq!(quit(app, c, &notebook), before + 2, "not with the text tool");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_press_on_another_page_is_a_first_one() {
+  let (dir, notebook, app, c) = with_words("text-page", "one two three");
+  stop(app, c);
+  {
+    let mut store = Store::open(FsStorage::new(&notebook), Uuid::parse_str(DEVICE).unwrap()).unwrap();
+    let section = store.notebook().sections()[0].1.id;
+    store.apply(vec![page_op(section, "Second", "z0")], 0).unwrap();
+  }
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let tap = |c: &mut Client, t: f64| {
+    for (phase, t) in [("down", t), ("up", t + 10.0)] {
+      c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": phase,
+        "samples": [{"x": 524.0, "y": LINE, "t_ms": t}]}));
+    }
+  };
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  tap(&mut c, 5000.0);
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "page", "index": 0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  tap(&mut c, 5300.0);
+  assert_eq!(selected(&mut c), None);
+  tap(&mut c, 5600.0);
+  assert_eq!(selected(&mut c).as_deref(), Some("one"));
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
   stop(app, c);
 }

@@ -5,14 +5,22 @@
 use oxnote_core::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::text;
+
 /// The segment (from, to) that character `at` of `p` is in, the last one behind the end.
 pub(crate) fn around(p: &Paragraph, at: usize) -> (usize, usize) {
+  let breaks = |at| p.runs.iter().flat_map(|r| r.text.chars()).nth(at) == Some('\n');
+  let at = at.min(text::len(p));
+  if breaks(at) || at == text::len(p) && at > 0 && breaks(at - 1) {
+    // an empty line beside a soft break
+    return (at, at);
+  }
   // no word goes over a space: a long paragraph is only looked at from the one before to the one behind
   let (mut from, mut near) = (0, String::new());
   for (i, c) in p.runs.iter().flat_map(|r| r.text.chars()).enumerate() {
     let space = c.is_whitespace();
-    // a row of spaces is one segment
-    if near.ends_with(|last: char| last.is_whitespace() != space) {
+    // a row of spaces is one segment, within its line
+    if c == '\n' || near.ends_with(|last: char| last == '\n' || last.is_whitespace() != space) {
       if i > at {
         break;
       }
@@ -79,6 +87,11 @@ mod tests {
       ("カタカナ語", 1, "カタカナ"),
       ("한국어 문장", 1, "한국어"),
       ("", 0, ""),
+      ("one\n\ntwo", 2, "one"),
+      ("one\n\ntwo", 4, ""),
+      ("one\n", 4, ""),
+      ("one \n two", 3, " "),
+      ("one \n two", 5, " "),
     ] {
       assert_eq!(word(&[text], at), expected, "{text} at {at}");
     }

@@ -26,6 +26,9 @@ const touches = async (page) => {
   return (type, ...points) => cdp.send("Input.dispatchTouchEvent",
     { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
 };
+const held = (page) => page.evaluate(() => document.activeElement?.id === "text-input");
+const pressed = (page) => page.$$eval("#strip [aria-pressed=true]",
+  (els) => els.map((el) => el.id).filter((id) => /^t-/.test(id)));
 const passes = (page, ms) => page.evaluate((ms) => new Promise((done) => setTimeout(done, ms)), ms);
 
 // a new page with these lines typed from (x, y) of the window on, its box still open
@@ -72,7 +75,152 @@ const words = async (page, x, y) => {
   return found;
 };
 
+// this device's log cannot be written any more: another program makes a format of the folder that is not known here
+const pauses = async (page) => {
+  await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const header = `${v.changed_files().find((f) => f.includes("/log/")).split("/log/")[0]}/oxnote.json`;
+    const notebook = "00000000-0000-4000-8000-0000000000aa";
+    v.news_file(header, new TextEncoder().encode(JSON.stringify({ format: 99, notebook })));
+    try {
+      v.follow(undefined);
+    } catch {
+      // that is the pause
+    }
+  });
+  await page.waitForFunction(() => window.oxnote.viewer().paused());
+};
+
 exports.cases = {
+  async "text: a press that leaves picked text puts the page right, whatever else it does"(page, tools) {
+    const [x, y] = await typed(page, tools, ["one two three"]);
+    const at = await words(page, x, y);
+    await choose(page, "hand");
+    const beside = [x + 60, y + 200];
+    const ways = {
+      left: () => page.mouse.click(...beside),
+      middle: () => page.mouse.click(...beside, { button: "middle" }),
+      right: () => page.mouse.click(...beside, { button: "right" }),
+      ctrl: async () => {
+        await page.keyboard.down("Control");
+        await page.mouse.click(...beside);
+        await page.keyboard.up("Control");
+      },
+    };
+    for (const [name, leave] of Object.entries(ways)) {
+      await page.mouse.click(...at.two.at, { button: "right" });
+      await page.waitForSelector("#menu");
+      await page.keyboard.press("Escape");
+      await painted(page);
+      assert.deepEqual([await pressed(page), await held(page)], [["t-text"], true], name);
+      await leave();
+      await painted(page);
+      assert.deepEqual([await typing(page), await pressed(page), await held(page)], [false, ["t-hand"], false], name);
+      await page.keyboard.press("Escape");
+    }
+  },
+
+  async "text: where a finger draws, holding it on typed text opens the menu with Copy"(page, tools) {
+    await page.evaluate(() => localStorage.setItem("oxnote-touch", "draw"));
+    const [x, y] = await typed(page, tools, ["one two three"]);
+    const at = await words(page, x, y);
+    const touch = await touches(page);
+    const count = await ops(page);
+    const hold = async (where) => {
+      await touch("touchStart", where);
+      await passes(page, 750);
+      await touch("touchEnd");
+      await passes(page, 100);
+    };
+    await hold(at.two.at);
+    await page.waitForSelector("#menu");
+    assert.deepEqual(await menu(page), ["Cut", "Copy", "Paste", "Select all"]);
+    await selects(page, "two");
+    assert.equal(await tool(page), "text");
+    await page.locator("#menu button", { hasText: "Select all" }).click();
+    await selects(page, "one two three");
+    await hold(at.two.at);
+    await page.waitForSelector("#menu");
+    await selects(page, "one two three", "what is selected stays");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // beside text it is a press of the tool, with a pen it draws
+    await hold([x + 60, y + 200]);
+    assert.deepEqual([await page.locator("#menu").count(), await typing(page)], [0, true]);
+    await page.keyboard.press("Escape");
+    // Escape: nothing comes of it
+    await apart(page);
+    await touch("touchStart", at.one.at);
+    await page.keyboard.press("Escape");
+    await touch("touchEnd");
+    await painted(page);
+    assert.equal(await typing(page), false);
+    assert.equal(await ops(page), count);
+  },
+
+  async "text: while edits are paused, two fingers move the page and one is told why it cannot draw"(page, tools) {
+    await page.evaluate(() => localStorage.setItem("oxnote-touch", "draw"));
+    const [x, y] = await typed(page, tools, ["one two three"]);
+    await page.keyboard.press("Escape");
+    await pauses(page);
+    const panel = () => page.isVisible("#sync");
+    const shut = () => page.evaluate(() => (document.getElementById("sync").hidden ||
+      document.getElementById("sync-button").click()));
+    await shut();
+    const touch = await touches(page);
+    const from = [x + 60, y + 150];
+    for (const name of ["text", "pen"]) {
+      await choose(page, name);
+      const zoom = await page.evaluate(() => window.oxnote.viewer().zoom());
+      const beside = [from[0] + 100, from[1]];
+      await touch("touchStart", from);
+      await passes(page, 50);
+      assert.equal(await panel(), false, `${name}: the first finger`);
+      await touch("touchStart", from, beside);
+      for (let i = 1; i <= 5; i++) await touch("touchMove", from, [beside[0] + i * 12, beside[1]]);
+      await touch("touchEnd");
+      await painted(page);
+      assert.equal(await panel(), false, name);
+      assert.notEqual(await page.evaluate(() => window.oxnote.viewer().zoom()), zoom, name);
+      await touch("touchStart", from);
+      await touch("touchEnd");
+      await painted(page);
+      assert.equal(await panel(), true, `${name}: one finger`);
+      await shut();
+    }
+  },
+
+  async "text: a press on another page is a first one"(page, tools) {
+    const [x, y] = await typed(page, tools, ["one two three"]);
+    const at = await words(page, x, y);
+    await apart(page);
+    await page.evaluate(([x, y]) => {
+      const stage = document.getElementById("stage");
+      stage.setPointerCapture = () => {};
+      window.tap = (ms) => {
+        for (const type of ["pointerdown", "pointerup"]) {
+          const e = new PointerEvent(type, { pointerId: 9, pointerType: "mouse", isPrimary: true, bubbles: true,
+            cancelable: true, clientX: x, clientY: y, buttons: type === "pointerdown" ? 1 : 0 });
+          Object.defineProperty(e, "timeStamp", { value: ms });
+          stage.dispatchEvent(e);
+        }
+      };
+      window.tap(100000);
+    }, at.two.at);
+    await page.keyboard.press("Escape");
+    const open = (i) => page.evaluate((i) => window.oxnote.viewer().show_page(i), i);
+    const here = await page.evaluate(() => Number(document.querySelector("#tree [aria-current]").dataset.page));
+    await open(here ? 0 : 1);
+    await page.waitForFunction(() => !window.oxnote.viewer().opening());
+    await open(here);
+    await page.waitForFunction(() => !window.oxnote.viewer().opening());
+    await page.evaluate(() => window.tap(100300));
+    await painted(page);
+    assert.deepEqual([await typing(page), await copied(page)], [true, null]);
+    await page.evaluate(() => window.tap(100500));
+    await selects(page, "two");
+  },
+
   async "text: a drag of the mouse selects"(page, tools) {
     const [x, y] = await typed(page, tools, ["one two three"]);
     await drag(page, [x + 1, y + 8], [x + 400, y + 8]);
@@ -233,19 +381,7 @@ exports.cases = {
       window.oxnote.viewer().text_select_all();
       return window.oxnote.viewer().text_copy();
     });
-    await page.evaluate(() => {
-      const v = window.oxnote.viewer();
-      // another program makes a format of the folder that is not known here
-      const header = `${v.changed_files().find((f) => f.includes("/log/")).split("/log/")[0]}/oxnote.json`;
-      const notebook = "00000000-0000-4000-8000-0000000000aa";
-      v.news_file(header, new TextEncoder().encode(JSON.stringify({ format: 99, notebook })));
-      try {
-        v.follow(undefined);
-      } catch {
-        // that is the pause
-      }
-    });
-    await page.waitForFunction(() => window.oxnote.viewer().paused());
+    await pauses(page);
     await page.mouse.dblclick(...at.two.at);
     await selects(page, "two");
     await page.keyboard.type("x");
@@ -269,6 +405,19 @@ exports.cases = {
       }
       return null;
     });
+    const empty = await page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const r = document.getElementById("canvas").getBoundingClientRect();
+      v.queue_text_key("Escape", 0, false);
+      window.oxnote.setTool("text");
+      for (let y = r.height - 30; y > 0; y -= 10) {
+        for (let x = r.width - 30; x > 0; x -= 10) {
+          const free = document.elementFromPoint(r.left + x, r.top + y)?.closest("#stage");
+          if (free && !v.selects_at(x * devicePixelRatio, y * devicePixelRatio)) return [r.left + x, r.top + y];
+        }
+      }
+      return null;
+    });
     assert.ok(word, "there is typed text");
     await page.keyboard.press("Escape");
     await page.mouse.click(...word.at, { button: "right" });
@@ -277,5 +426,21 @@ exports.cases = {
     const off = await page.$$eval("#menu button", (els) => els.filter((el) => el.ariaDisabled === "true" || el.disabled)
       .map((el) => el.querySelector(".text").textContent));
     assert.deepEqual(off, ["Cut", "Paste"]);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // with the text tool: a press beside the text closes it, and a finger that is held there has the menu of the page
+    await choose(page, "text");
+    await apart(page);
+    await page.mouse.click(...word.at);
+    assert.equal(await typing(page), true);
+    await page.mouse.click(...empty);
+    await painted(page);
+    assert.deepEqual([await typing(page), await held(page)], [false, false]);
+    await page.evaluate(() => window.oxnote.viewer().set_touch_mode("draw"));
+    const touch = await touches(page);
+    await touch("touchStart", empty);
+    await page.waitForSelector("#menu", { timeout: 3000 });
+    await touch("touchEnd");
+    assert.ok(!(await menu(page)).includes("Cut"));
   },
 };

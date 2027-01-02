@@ -1102,6 +1102,8 @@ impl Viewer {
       opened.editor.take_delta();
     }
     self.drop_preparing();
+    // a press on the page before is not the first of two here
+    self.text.cancel();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
@@ -1422,6 +1424,8 @@ impl Viewer {
       azimuth,
       t_ms,
     };
+    // one that is in contact without a press, as a pen with its button held comes
+    self.leave_picked(self.pointer_kind(device, buttons), Point::new(x, y));
     let kind = self.pointer_kind(device, buttons);
     self.keys.used();
     self.pen_draws = pen::device(device) == Device::Pen;
@@ -1857,14 +1861,38 @@ impl Viewer {
       Device::Pen if self.space => Device::Mouse,
       device => device,
     };
-    self.leave_picked(Point::new(x, y));
+    self.leave_picked(pen::kind(device), Point::new(x, y));
     let press = Press {
-      hand: self.space || self.tool.is_none() || !self.editable() && !self.selects_at(x, y),
+      hand: self.pans_at(self.tool, Point::new(x, y)),
       button,
       ctrl: ctrl && device != Device::Pen,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
     };
     self.route(id, device, (x, y), t_ms, press)
+  }
+
+  /// Whether a finger that is held at canvas pixel (`x`, `y`) asks for a menu: where it would only move the page, and with
+  /// the text tool on typed text. Elsewhere it draws, and holds still for a shape.
+  pub fn holds_at(&mut self, x: f32, y: f32) -> bool {
+    let (px, p) = (Point::new(x, y), self.view.to_page(Point::new(x, y)));
+    let inside = self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p));
+    let tool = self.keys.tool_for(self.tool, PointerKind::Touch, inside);
+    if !self.router.touch_draws() || self.pans_at(tool, px) {
+      return true;
+    }
+    let canvas = &self.canvas;
+    let picks = |o: &mut Opened| o.editor.text_picks(p, |block, p| canvas.text_hit(block, p));
+    tool == Some(Tool::Text) && !self.opening() && self.opened.as_mut().is_some_and(picks)
+  }
+
+  /// Whether a press at `px` moves the page with `tool`, where a mouse and a finger would draw.
+  fn pans_at(&mut self, tool: Option<Tool>, px: Point) -> bool {
+    self.space || tool.is_none() || !self.editable() && !(tool == Some(Tool::Text) && self.has_text_at(px))
+  }
+
+  fn has_text_at(&mut self, px: Point) -> bool {
+    let p = self.view.to_page(px);
+    !self.opening() && self.opened.as_mut().is_some_and(|o| o.editor.has_text_at(p))
   }
 
   /// `route_down` for a pointer whose stroke goes on ([`Viewer::pointer_on`]): it draws, whatever is selected by now.
@@ -2051,6 +2079,8 @@ impl Viewer {
       Ok(())
     });
     if picked {
+      // the finger is the menu's now
+      self.text.ignore();
       self.text_quiet = finger && (!typing || self.text_quiet);
       if let Some(text) = self.keys.picked(self.tool) {
         self.select(Some(text));
@@ -2074,8 +2104,14 @@ impl Viewer {
 
   /// A press of the text tool at canvas pixel (`x`, `y`) goes into text that is there: that needs no edit.
   pub fn selects_at(&mut self, x: f32, y: f32) -> bool {
-    let p = self.view.to_page(Point::new(x, y));
-    self.tool == Some(Tool::Text) && !self.opening() && self.opened.as_mut().is_some_and(|o| o.editor.has_text_at(p))
+    self.tool == Some(Tool::Text) && self.has_text_at(Point::new(x, y))
+  }
+
+  /// Escape: nothing comes of a finger that is down with the text tool and has not done anything yet.
+  pub fn text_ignore(&mut self) {
+    if self.text.is_held() {
+      self.text.ignore();
+    }
   }
 
   pub fn undo(&mut self) {
@@ -2158,7 +2194,10 @@ impl Viewer {
     };
     if self.opening() {
       let key = key.to_owned();
-      let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
+      let writes = !matches!(
+        k,
+        TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::SelectAll | TextKey::Blur
+      );
       return self.keep(writes, Some(k != TextKey::Blur), move |v| {
         v.queue_text_key(&key, held, repeat);
       });
@@ -2625,10 +2664,11 @@ impl Viewer {
       Kept::Tool(tool) => *tool,
       _ => None,
     });
-    match chosen.chain(self.opened.iter().map(|o| o.editor.tool())).next() {
-      None | Some(Tool::Text) => Tool::Pen,
-      Some(tool) => tool,
-    }
+    let chosen = chosen.filter(|tool| *tool != Tool::Text);
+    chosen
+      .chain(self.opened.iter().map(|o| o.editor.pen_tool()))
+      .next()
+      .unwrap_or(Tool::Pen)
   }
 
   /// Keeps what the user does for the page that is being opened; false: there is none, it is to be done now. `edits`:
@@ -3510,14 +3550,10 @@ impl Viewer {
     self.wet_due = false;
     let Some(opened) = &mut self.opened else { return };
     let mut wet = overlay(&mut opened.editor);
-    if let Some(c) = opened.editor.text_caret() {
-      let at = |p: TextPos| (p.item, p.offset);
-      wet.extend(
-        self
-          .canvas
-          .text_marks(c.block, at(c.caret), c.anchor.map(at), &self.view),
-      );
-    }
+    let at = |p: TextPos| (p.item, p.offset);
+    let caret = opened.editor.text_caret();
+    let marks = caret.map(|c| (c.block, at(c.caret), c.anchor.map(at)));
+    wet.extend(self.canvas.text_marks(marks, &self.view));
     self.canvas.set_wet(&self.device, &self.queue, &wet);
   }
 
@@ -3548,13 +3584,16 @@ impl Viewer {
     }
   }
 
-  /// A press at `px` beside text that was picked for a menu closes its box: it is for the tool from before.
-  fn leave_picked(&mut self, px: Point) {
-    if !self.keys.has_picked() || self.opening() {
+  /// A press at `px` that is not for text that was picked for a menu closes its box: it is for the tool from before. In a
+  /// notebook that can only be read, where a press beside the text opens no other box, the text tool closes it as well.
+  fn leave_picked(&mut self, kind: PointerKind, px: Point) {
+    if self.opening() || !self.editing_text() {
       return;
     }
     let p = self.view.to_page(px);
-    if self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p)) {
+    let inside = self.opened.as_mut().is_some_and(|o| o.editor.typing_at(p));
+    let stays = self.keys.tool_for(self.tool, kind, inside) == self.tool;
+    if stays && (self.editable() || self.has_text_at(px)) {
       return;
     }
     self.flush_commands(None);

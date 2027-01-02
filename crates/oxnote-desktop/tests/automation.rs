@@ -8589,8 +8589,12 @@ fn the_keys_of_the_tools_do_what_the_shared_cases_say() {
         c.ok(pointer("pen", "up", &[(620.0, 700.0)], json!({})));
       } else {
         let phase = if e["stroke"] == "begins" { "down" } else { "up" };
-        let x = if phase == "down" { 500.0 } else { 540.0 };
-        c.ok(pointer("pen", phase, &[(x, 700.0)], json!({})));
+        let at = match phase {
+          _ if e["on_text"] == true => (526.0, text::LINE),
+          "down" => (500.0, 700.0),
+          _ => (540.0, 700.0),
+        };
+        c.ok(pointer("pen", phase, &[at], json!({})));
       }
       if e["at_once"] == true {
         continue;

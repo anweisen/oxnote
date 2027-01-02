@@ -105,6 +105,7 @@ exports.cases = {
             if (e.selects) return point("down", 520, y, e.t), point("up", 520, y, e.t + 1);
             if (e.drag === "begins") return point("down", 520, y, e.t), point("move", 620, y, e.t + 1);
             if (e.drag) return point("up", 620, y, e.t);
+            if (e.on_text) return point("down", 806, 46, e.t);
             if (e.stroke === "begins") return point("down", 500, y, e.t);
             return point("move", 540, y, e.t), point("up", 540, y, e.t);
           };

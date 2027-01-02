@@ -255,6 +255,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   source: Source<S, C>,
   page: Option<PageId>,
   tool: Tool,
+  /// The last one that was not the text tool.
+  pen_tool: Tool,
   styles: HashMap<InkTool, InkStyle>,
   eraser_radius: f32,
   now: i64,
@@ -341,6 +343,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       source,
       page: None,
       tool: Tool::Pen,
+      pen_tool: Tool::Pen,
       styles: HashMap::new(),
       eraser_radius: 4.0,
       now: 0,
@@ -743,12 +746,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.tool
   }
 
-  /// The tool a pen uses: `Tool::Pen` when the editor's tool is `Tool::Text`, else the editor's tool.
+  /// The tool a pen uses with the hand: the last one that was not the text tool, which may only have been lent.
   pub fn pen_tool(&self) -> Tool {
-    match self.tool {
-      Tool::Text => Tool::Pen,
-      tool => tool,
-    }
+    self.pen_tool
   }
 
   /// Leaving the text tool writes and closes the text box; leaving lasso ends any active selection drag. The tool is
@@ -768,6 +768,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     // choosing a tool, also the one already set (the hand keeps the pen's tool), is the user's own action
     self.forget_palm();
     self.tool = tool;
+    if tool != Tool::Text {
+      self.pen_tool = tool;
+    }
     left
   }
 
@@ -2468,10 +2471,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if self.gesture.is_some() {
       return Ok(false);
     }
-    let Some(block) = self.text_shown_at(p) else {
-      return Ok(false);
-    };
-    let Some(hit) = hit(block, p).filter(|h| h.inside) else {
+    let Some((block, hit)) = self.picked_at(p, hit) else {
       return Ok(false);
     };
     if self.typing().is_none_or(|t| t.block != block) {
@@ -2479,6 +2479,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.with_text(|t| t.pick(hit))?;
     Ok(true)
+  }
+
+  /// Whether [`Editor::text_pick`] finds text at `p`.
+  pub fn text_picks(&mut self, p: Point, hit: impl FnOnce(BlockId, Point) -> Option<TextHit>) -> bool {
+    self.gesture.is_none() && self.picked_at(p, hit).is_some()
+  }
+
+  fn picked_at(&mut self, p: Point, hit: impl FnOnce(BlockId, Point) -> Option<TextHit>) -> Option<(BlockId, TextHit)> {
+    let block = self.text_shown_at(p)?;
+    hit(block, p).filter(|h| h.inside).map(|h| (block, h))
   }
 
   pub fn text_select_all(&mut self) -> Result<(), EditorError> {

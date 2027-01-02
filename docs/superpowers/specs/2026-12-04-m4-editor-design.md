@@ -194,8 +194,9 @@ reports.
   are there: two presses within 500 ms and 4 (mouse), 12 (pen) or 24 (finger) screen pixels take a word, three a
   paragraph, a drag goes on by what the press took, and a finger does nothing until a second one cannot join any more
   (300 ms and 16 px). `text_pick` is the right button or a held finger with any tool: it opens the box of the text that
-  shows there, and `ToolKeys::picked` lends the text tool until it closes. None of this writes, so it also works in a
-  notebook that is read-only or paused. Words are those of Unicode (UAX #29, `unicode-segmentation`, which
+  shows there, and `ToolKeys::picked` lends the text tool until it closes; `tool_for` says which tool a press is for
+  meanwhile (a pen always writes), and `Editor::pen_tool` keeps what a pen writes with. None of this writes, so it also
+  works in a notebook that is read-only or paused. Words are those of Unicode (UAX #29, `unicode-segmentation`, which
   cosmic-text has in the build anyway); there is no dictionary, so each Han or Hiragana character is its own.
   `Canvas::text_marks` draws the caret or the selection, of a long one only what is within a screen of the view.
 - Images: `insert_image(bytes, pixel_size, at, max_width, file_name)`: the host passes the pixel size (decoding stays

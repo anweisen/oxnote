@@ -494,7 +494,7 @@ impl Scene {
     let first = self.before(at).texts;
     let text = |t: &usize| &self.texts[first + t];
     let start = paragraphs.partition_point(|(item, t)| *item < from.0 || text(t).origin.y + text(t).size.height < y0);
-    let mut out = Vec::new();
+    let mut out: Vec<Rect> = Vec::new();
     for (item, t) in &paragraphs[start..] {
       let tb = text(t);
       if *item > to.0 || tb.origin.y > y1 {
@@ -519,28 +519,24 @@ impl Scene {
           let byte = |at: usize| byte_of(run.text, at.saturating_sub(before));
           bytes = (byte(a), byte(b));
         }
-        let mut add = |x: f32, w: f32, joins: bool| match out.last_mut() {
-          Some(last) if joins => {
-            let last: &mut Rect = last;
-            last.size.width = (x + w - last.origin.x).max(last.size.width);
+        let row = out.len();
+        let mut add = |x: f32, w: f32| match out[row..].last_mut() {
+          // on either side: the glyphs of Arabic or Hebrew come from right to left
+          Some(last) if (x - last.right()).abs() < 0.1 || (x + w - last.origin.x).abs() < 0.1 => {
+            let (from, to) = (last.origin.x.min(x), last.right().max(x + w));
+            *last = Rect::new(from, top, to - from, run.line_height);
           }
           _ => out.push(Rect::new(x, top, w, run.line_height)),
         };
-        let mut end: Option<f32> = None;
         for g in run.glyphs.iter().filter(|g| g.start < bytes.1 && g.end > bytes.0) {
           // text in two directions has gaps in what is selected
-          add(tb.origin.x + g.x, g.w, end.is_some_and(|e| (g.x - e).abs() < 0.1));
-          end = Some(g.x + g.w);
+          add(tb.origin.x + g.x, g.w);
         }
         let last = runs.peek().is_none_or(|next| next.line_i != line);
         let length = before + run.text.chars().count();
         if last && a <= length && b > length {
           let right = run.glyphs.iter().map(|g| g.x + g.w).fold(0.0, f32::max);
-          add(
-            tb.origin.x + right,
-            LINE_END * run.line_height,
-            end.is_some_and(|e| (right - e).abs() < 0.1),
-          );
+          add(tb.origin.x + right, LINE_END * run.line_height);
         }
       }
     }
@@ -2258,6 +2254,11 @@ mod tests {
       (c(0, 4).origin.y, c(0, 4).size.height)
     );
     assert!(range((0, 4), (0, 4)).is_empty());
+    let hebrew = text_block(10.0, 20.0, None, vec![para("שלום עולם")]);
+    let rtl = hebrew.id;
+    let scene_rtl = build(&page(vec![hebrew]), &Notebook::new("t"));
+    let marked = scene_rtl.text_range(rtl, (0, 0), (0, 9), all).unwrap();
+    assert_eq!(marked.len(), 1, "one piece, not one for each letter: {marked:?}");
     let whole = range((0, 0), (2, 7));
     let tops: std::collections::BTreeSet<i32> = whole.iter().map(|r| r.origin.y as i32).collect();
     assert_eq!(tops.len(), whole.len(), "one for each line: {whole:?}");
