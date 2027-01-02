@@ -2,7 +2,7 @@
 
 Status: open (user request 2026-12-28, repeated 2026-12-29). After M20.
 
-Spec: none.
+Spec: [design](../specs/2027-01-02-m22-dark-pages-design.md)
 Plan: none.
 
 Goal: an optional full dark mode in which the page itself is dark, with colours as close to the original as possible:

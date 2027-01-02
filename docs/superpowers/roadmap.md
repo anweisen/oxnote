@@ -57,7 +57,7 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M19 | Responsiveness | in progress | [m19](milestones/m19-responsiveness.md) | none | none |
 | M20 | UI redesign | in progress | [m20](milestones/m20-ui-redesign.md) | [spec](specs/2026-12-28-m20-ui-redesign-design.md) | [plan](plans/2026-12-28-m20-ui-redesign.md) |
 | M21 | Languages | in progress (desktop and web in German and English) | [m21](milestones/m21-languages.md) | [spec](specs/2026-12-29-m21-languages-design.md) | in the spec |
-| M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
+| M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | [spec](specs/2027-01-02-m22-dark-pages-design.md) | none |
 | M23 | First release | on hold, only when the user explicitly asks (after the design is final) | [m23](milestones/m23-first-release.md) | none | none |
 | M24 | Always saved | open (before the design is final) | [m24](milestones/m24-always-saved.md) | none | none |
 | M25 | One interface for all platforms | in progress | [m25](milestones/m25-one-interface.md) | [spec](specs/2026-12-30-m25-one-interface-design.md) | [plan](plans/2026-12-30-m25-one-interface.md) |
