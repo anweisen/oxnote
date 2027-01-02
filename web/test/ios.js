@@ -116,6 +116,8 @@ const states = [
   ["page after the settings", "", "#stage", ""],
   ["question", 'document.getElementById("ask").showModal();', "#ask[open]", 'document.getElementById("ask").close();'],
   ["page again", "", "#stage", ""],
+  ["settings again", click("settings-button"), "#settings[open]", click("close-settings")],
+  ["page at last", "", "#stage", ""],
 ];
 
 // a simulator that has just started may take longer than simctl waits
@@ -161,6 +163,7 @@ async function main() {
     return size;`);
   console.log(JSON.stringify(size));
   let failed = 0;
+  let first = null;
   for (const [name, show, what, hide] of states) {
     await run(show);
     await sleep(1500);
@@ -171,6 +174,12 @@ async function main() {
       console.log(`FAIL ${name}: there ${there}, the document is scrolled by ${scrolled}, menus ${menus}`);
     }
     const screen = picture(name.replaceAll(" ", "-"), size.scale);
+    // scripts may hear 0 while Safari shows the document scrolled: only the picture tells
+    const top = Array.from({ length: 30 }, (_, i) => screen.at(size.width - 5, 60 + 5 * i).join());
+    if (what === "#stage" && String(first ??= top) !== String(top)) {
+      failed++;
+      console.log(`FAIL ${name}: the bars are not where they were first`);
+    }
     for (const x of [5, size.width - 5]) {
       // above the floating bar, and at the end of the screen, where the bar throws a shadow: the same colour, darker
       const [above, end] = [screen.at(x, size.height - 110), screen.at(x, size.height - 5)];

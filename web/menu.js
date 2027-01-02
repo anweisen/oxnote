@@ -75,7 +75,6 @@ export function openMenu(items, { x, y, anchor = null, label, name, say = null, 
   renew = nextRenew ?? null;
   menu = document.createElement("div");
   menu.id = "menu";
-  menu.popover = "manual";
   menu.tabIndex = -1;
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", label);
@@ -115,7 +114,11 @@ export function openMenu(items, { x, y, anchor = null, label, name, say = null, 
   (dialog ?? document.body).append(menu);
   const mine = menu;
   dialog?.addEventListener("close", () => menu === mine && closeMenu(), { once: true });
-  menu.showPopover();
+  // above a dialog only this way; without one Safari fills the end of the screen behind its bar for a popover
+  if (dialog) {
+    menu.popover = "manual";
+    menu.showPopover();
+  }
   const { width, height } = menu.getBoundingClientRect();
   const inset = insets();
   const [minX, minY] = [inset.left + 8, inset.top + 8];

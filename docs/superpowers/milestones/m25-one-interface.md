@@ -258,13 +258,18 @@ Holding a finger down marked half of the interface as selected text (user, 2027-
 notices, the sync panel, questions, and the explanations and facts in Settings. The same in every browser. The desktop
 has no text that can be selected outside of fields.
 
-A menu took the page away behind the address bar again and left one colour there (user, 2027-01-01): Safari does that as
-soon as anything on the page is `position: fixed`. Menus, tooltips and dialogs are `absolute` now. That is the same place
-as long as the document is at its top, which it was not: the first pictures of the simulator showed the tools over the
-title after Settings had been open. The paper past the end of the window makes the document longer, and what gets the
-focus scrolled it. `shell.js` puts it back. Two tests keep it so: `web/test/shell.js` looks for anything that is fixed, and
-`web/test/ios.js` takes pictures of the whole screen in the Safari of an iPhone simulator (CI job `web-iphone`). The
-simulator does not show speed, the feel of scrolling or a real finger.
+A menu took the page away behind the address bar again and left one colour there (user, 2027-01-01). Found with variants in
+the Safari of the iPhone simulator (iOS 26.5): it does that while a popover without a backdrop is open, wherever it lies.
+Menus and tooltips are plain elements now, and popovers only above an open dialog. Making them `absolute` instead of
+`fixed` had changed nothing for the menu. Safari also laid the plain colour of the body over the end of the page, so that
+is an image now, which it leaves alone.
+
+The same pictures showed the tools over the title after Settings had been open. The paper past the end of the window
+makes the document longer, and the browser's own choice of what gets the focus in a dialog scrolled it. The dialog takes
+the focus first now. Set back to 0 while it still moved, the document stayed 40 px up on the screen and said 0, so
+`shell.js` waits until it rests. `web/test/ios.js` takes pictures of the whole screen in the Safari of an iPhone simulator
+(CI job `web-iphone`): the page behind the bar, and the bars where they were first. `web/test/shell.js` looks for popovers,
+for anything fixed and at what gets the focus. The simulator does not show speed, the feel of scrolling or a real finger.
 
 Cost of the taller paper, only where Safari shows it (software drawing, page 757 instead of 659 high, 4 rounds, p50): one
 page step 32.4 to 33.6 ms on a page with little on it and 343 to 380 ms with 20,000 strokes; a sample of the pen 19.4 to

@@ -582,8 +582,17 @@ export function shell(actions) {
       focusPage();
     });
   }
-  // in Safari the page past the end of the window makes the document longer: what gets the focus or the keyboard scrolls it
-  document.addEventListener("scroll", () => (scrollX || scrollY) && scrollTo(0, 0));
+  // In Safari the page past the end of the window makes the document longer: what gets the focus or the keyboard scrolls
+  // it. Set back while it still moves it stays where it is on the screen and says 0, and a 0 after that changes nothing.
+  let back = 0;
+  document.addEventListener("scroll", () => {
+    clearTimeout(back);
+    if (!scrollX && !scrollY) return;
+    back = setTimeout(() => {
+      scrollTo(0, scrollY === 1 ? 2 : 1);
+      requestAnimationFrame(() => scrollTo(0, 0));
+    }, 100);
+  });
   // On iOS the keyboard shrinks only the visual viewport. Keep the paper still while the controls move up.
   const viewport = window.visualViewport;
   if (viewport && CSS.supports("-webkit-touch-callout", "none")) {

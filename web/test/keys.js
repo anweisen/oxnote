@@ -44,7 +44,7 @@ const events = (page) => page.evaluate(() => {
     .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
 });
 const tooltip = (page) => page.evaluate(() => {
-  const el = document.querySelector("#tooltip:popover-open");
+  const el = document.querySelector("#tooltip:not([hidden])");
   if (!el) return null;
   return { name: el.firstElementChild.textContent, keys: [...el.querySelectorAll("kbd")].map((k) => k.textContent),
     box: el.getBoundingClientRect().toJSON() };
@@ -52,12 +52,12 @@ const tooltip = (page) => page.evaluate(() => {
 // rests on a control until its tooltip is there
 const point = async (page, selector) => {
   await page.mouse.move(...(await middle(page, selector)));
-  await page.waitForSelector("#tooltip:popover-open", { state: "attached" });
+  await page.waitForSelector("#tooltip:not([hidden])", { state: "attached" });
   return tooltip(page);
 };
 // waits until the tooltip has this name
 const named = (page, name) => page.waitForFunction((name) =>
-  document.querySelector("#tooltip:popover-open")?.firstElementChild.textContent === name, name, { timeout: 10000 });
+  document.querySelector("#tooltip:not([hidden])")?.firstElementChild.textContent === name, name, { timeout: 10000 });
 const away = async (page) => {
   await page.mouse.move(...(await middle(page, "#canvas")));
   await page.waitForTimeout(350);
@@ -467,7 +467,7 @@ exports.cases = {
     assert.deepEqual(await look("#shortcuts kbd"), cap, "and in the settings");
     const close = await point(page, "#close-settings");
     assert.equal(close.name, "Close settings");
-    assert.equal(await page.evaluate(() => document.getElementById("tooltip").matches(":popover-open")), true,
+    assert.equal(await page.evaluate(() => document.getElementById("tooltip").matches(":not([hidden])")), true,
       "tooltip is open in top layer");
     const overlap = await page.evaluate((tip) => {
       const dlg = document.getElementById("settings").getBoundingClientRect();
@@ -480,7 +480,7 @@ exports.cases = {
     assert.ok(overlap.width > 10 && overlap.height > 10, `tooltip overlaps settings (${JSON.stringify(overlap)})`);
     const withTip = await page.screenshot({ clip: overlap });
     await page.mouse.move(4, 4);
-    await page.waitForFunction(() => !document.querySelector("#tooltip:popover-open"));
+    await page.waitForFunction(() => !document.querySelector("#tooltip:not([hidden])"));
     assert.equal(await page.evaluate(() => document.getElementById("settings").open), true, "settings still open");
     const withoutTip = await page.screenshot({ clip: overlap });
     assert.ok(!withTip.equals(withoutTip), "tooltip pixels are visible above the open settings dialog");
@@ -546,7 +546,7 @@ exports.cases = {
     assert.ok(cut.box.width <= 320);
     // the wheel moves the list away under it
     await page.mouse.wheel(0, 10);
-    await page.waitForFunction(() => !document.querySelector("#tooltip:popover-open"));
+    await page.waitForFunction(() => !document.querySelector("#tooltip:not([hidden])"));
     assert.deepEqual(await page.$$eval("[title]", (els) => els.map((el) => el.outerHTML)), [], "the browser shows none");
     // names of controls do not depend on them
     const nameless = await page.$$eval("button, [role=button]", (els) => els.filter((el) =>

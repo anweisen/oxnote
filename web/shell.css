@@ -85,7 +85,7 @@ svg { flex: none; width: var(--icon); height: var(--icon); pointer-events: none;
 :is(button.on, button[aria-pressed="true"]) { color: var(--on); background: var(--sel); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .field input:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-#options:focus, #menu:focus, #stage:focus { outline: none; }
+#options:focus, #menu:focus, #stage:focus, dialog:focus { outline: none; }
 .plain, .danger { border-radius: var(--radius); padding-inline: 12px; }
 .plain { box-shadow: inset 0 0 0 1px var(--line); }
 .danger { background: var(--bad-fill); color: #fff; }
@@ -453,6 +453,8 @@ main {
     --beside-bar: calc((100lvh - 100dvh) * var(--bar, 1));
     --beyond: max(0px, var(--screen, 100lvh) - 100dvh);
   }
+  /* Safari lays a plain colour of the body over the end of the page, behind its bar; an image it leaves alone */
+  body { background: linear-gradient(var(--panel), var(--panel)); }
   /* Keep focus from zooming the page when the keyboard opens. */
   .field input, .entry input, #text-input { font-size: max(16px, var(--text)); }
   header { position: sticky; top: 0; }
@@ -625,7 +627,7 @@ aside h2 button { color: var(--dim); }
 #sync-lines > .ok { color: var(--dim); }
 
 /* dialogs */
-/* nothing here is `fixed`, in whose presence Safari fills the end of the screen behind its bar with one colour. The
+/* nothing here is `fixed`, which Safari cuts off at its window: the end of the screen behind its bar is past that. The
    document stays at its top (shell.js), so `absolute` is the same place */
 dialog, dialog::backdrop { position: absolute; }
 dialog {
@@ -777,6 +779,10 @@ kbd {
 }
 #tooltip {
   position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--hint-gap);
   inset: 0 auto auto 0;
   margin: 0;
   max-width: min(var(--hint-width), 100vw - 2 * var(--hint-margin));
@@ -793,7 +799,6 @@ kbd {
   -webkit-user-select: none;
   user-select: none;
 }
-#tooltip:popover-open { display: flex; align-items: center; gap: var(--hint-gap); }
 #shortcuts h3 { padding: 12px 14px 4px; color: var(--dim); }
 #shortcuts .about { padding: 0 14px 6px; color: var(--dim); font-size: .75rem; }
 #shortcuts .setting { padding-block: 7px; }
@@ -808,6 +813,7 @@ kbd {
 /* menus */
 #menu {
   position: absolute;
+  z-index: 4;
   inset: 0 auto auto 0;
   margin: 0;
   padding: 4px;

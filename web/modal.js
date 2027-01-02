@@ -55,6 +55,9 @@ export function showModal(dialog) {
   closeMenu();
   dismissHint();
   shown = [...shown.filter((d) => d.open && d !== dialog), dialog];
+  // the browser's own choice of what gets the focus scrolls the document in Safari
+  dialog.autofocus = true;
+  dialog.tabIndex = -1;
   dialog.showModal();
 }
 
@@ -99,7 +102,7 @@ export async function ask(title, text, action, { cancel = () => t.cancel, other 
   dialog.returnValue = "";
   showModal(dialog);
   mine.shown = true;
-  no.focus();
+  no.focus({ preventScroll: true });
   await new Promise(/** @param {(value?: unknown) => void} go */ (go) => {
     decide = go;
     // it comes in a task of its own, when the next question may be there already

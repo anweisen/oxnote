@@ -147,13 +147,27 @@ const cases = {
     assert.deepEqual(wrong, []);
   },
   // Safari on an iPhone stops drawing the page behind its bar then; the pictures of that are in ios.js
-  async "no menu, tooltip or dialog is fixed to the window"(page) {
+  // what Safari chooses itself it scrolls to, and leaves the whole page moved; Chromium gives it to a field even so
+  async "a dialog asks for the focus before something in it has it"(page) {
+    for (const [id, show] of [["settings", () => document.getElementById("settings-button").click()],
+      ["ask", async () => void (await import("./modal.js")).ask(() => "a", () => "b", () => "c")]]) {
+      await page.evaluate(show);
+      await page.waitForSelector(`#${id}[open]`);
+      assert.deepEqual(await page.$eval("#" + id, (el) => [el.autofocus, el.tabIndex]), [true, -1], id);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(`#${id}[open]`, { state: "detached" });
+    }
+  },
+  async "no menu, tooltip or dialog makes Safari cover the end of the page"(page) {
+    const above = () => page.evaluate(() => [...document.querySelectorAll(":popover-open")].map((el) => el.id));
+    await page.hover("#settings-button");
+    await page.waitForSelector("#tooltip:not(:empty)", { state: "visible" });
+    assert.deepEqual(await above(), [], "the tooltip");
     await page.click("#touch", { button: "right" });
     await page.waitForSelector("#menu");
+    assert.deepEqual(await above(), [], "the menu");
     const fixed = await page.evaluate(() => {
       for (const dialog of document.querySelectorAll("dialog")) dialog.showModal();
-      const tip = document.getElementById("tooltip") ?? Object.assign(document.createElement("div"), { id: "tooltip", popover: "manual" });
-      if (!tip.isConnected) document.body.append(tip);
       const found = [...document.querySelectorAll("*")].flatMap((el) => [null, "::before", "::after", "::backdrop"]
         .filter((part) => (part !== "::backdrop" || el.matches(":modal")) && getComputedStyle(el, part).position === "fixed")
         .map((part) => (el.id || el.tagName) + (part ?? "")));

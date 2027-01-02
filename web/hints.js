@@ -3,6 +3,7 @@
 // the desktop. Nothing here hears of a pointer that moves over the page.
 import { Tooltips, tooltip_place } from "./pkg/oxnote_web.js";
 import { capsOf, keysOf } from "./keys.js";
+import { modalOpen } from "./modal.js";
 import { MOTION } from "./pkg/values.js";
 
 const BY = { mouse: 0, pen: 1, touch: 2 };
@@ -48,7 +49,8 @@ function hide() {
   if (!shown) return;
   shown = false;
   watch.disconnect();
-  box.hidePopover();
+  box.hidden = true;
+  box.removeAttribute("popover");
 }
 
 // names of colours stand in the middle of sentences elsewhere
@@ -62,7 +64,12 @@ function draw(fade = false) {
   const opening = !shown;
   if (opening) {
     shown = true;
-    box.showPopover();
+    box.hidden = false;
+    // above a dialog only this way; without one Safari fills the end of the screen behind its bar for a popover
+    if (modalOpen()) {
+      box.popover = "manual";
+      box.showPopover();
+    }
     watch.observe(on, { attributeFilter: ["data-hint", "data-hint-cut", "data-action"] });
   }
   box.style.left = box.style.top = "0";
@@ -151,7 +158,7 @@ export function dismissHint() {
 export function hintsInput({ stage, drags }) {
   busy = drags;
   tips = new Tooltips();
-  box = Object.assign(document.createElement("div"), { id: "tooltip", popover: "manual" });
+  box = Object.assign(document.createElement("div"), { id: "tooltip", hidden: true });
   box.setAttribute("aria-hidden", "true");
   document.body.append(box);
   listens = false;

@@ -187,6 +187,8 @@ async function read({ controls, mayCover, hidden, states, before, profile, width
       const listed = ["rename", "hovered-page", "hovered-section", "here"].includes(state) && "list";
       if (!["plain", state.replace("-seen", ""), listed].includes(inState)) continue;
       if (named(hidden, state, id)) continue;
+      // where Settings have the whole window, nothing else is there
+      if (inState === "plain" && ["settings", "search"].includes(state) && getComputedStyle($("main")).visibility === "hidden") continue;
       const rows = $("#tree .rows");
       // all of them only where the list is scrolled to its end
       const wanted = id === "row" && state === "list" ? Math.round(rows.getBoundingClientRect().height / $("#row-size").offsetHeight)

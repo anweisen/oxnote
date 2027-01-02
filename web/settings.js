@@ -97,8 +97,8 @@ export function openSettings(to) {
   show();
   showModal(dialog);
   // a keyboard on the screen would cover half of what was opened
-  if (matchMedia("(pointer: coarse)").matches) $("options").focus();
-  else field.focus();
+  if (matchMedia("(pointer: coarse)").matches) $("options").focus({ preventScroll: true });
+  else field.focus({ preventScroll: true });
 }
 
 export const closeSettings = () => dialog.close();
