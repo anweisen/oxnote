@@ -354,8 +354,9 @@ fine. To repair before M25-3 reaches `main`:
   maximised. Alt+Space still works. Other platforms keep their own caption handling.
 - From the pen to the picture with 20,000 strokes: median 1.400 to 1.614 ms, p95 12.9 to 13.5 (1225 samples, 6 rounds, every
   round slower). The small page is the same (1.590 and 1.596). The pen may not get slower: find out why and repair it.
-- Resizing draws the canvas 10 times in the automation test that expects none, when the page list changes its place. Say
-  whether that is meant (the page gets another width) or repair it. `MoveWindow` itself took no longer.
+- Fixed on Windows (2027-01-02). Changing the window height changed the space for notices even with none on screen.
+  The page list stayed in place. The notice layout still updates, but the resize test now draws 0 canvas frames instead
+  of 10. The readback host on other platforms still needs to render when its image size changes.
 
 Open, in both builds: no Snap Layouts when the pointer rests on the maximise button. 18 automation tests fail on Windows,
 several because they call Unix commands: make them run there or skip them with the reason. Not checked: 100 and 150 %

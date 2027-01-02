@@ -1488,21 +1488,20 @@ impl Viewer {
     self.around_page = now;
     let plan = layout::plan(now);
     let a = &self.around;
-    if (
+    let changed = (
       a.notice.as_ref(),
       a.failure.as_ref(),
       a.close_error.as_ref(),
       a.trace_note.as_ref(),
       a.sync,
-      a.plan,
-    ) == (
+    ) != (
       self.notices.newest(),
       self.failures.newest(),
       self.close_error.as_ref().map(|t| t.at(self.lang)),
       self.trace_note.as_ref().map(|t| t.at(self.lang)),
       self.sync_open,
-      plan,
-    ) {
+    );
+    if !changed && a.plan == plan {
       return;
     }
     if self.touched() {
@@ -1516,7 +1515,7 @@ impl Viewer {
       sync: self.sync_open,
       plan,
     };
-    self.redraw = true;
+    self.redraw |= changed;
   }
 
   /// Runs `command`, which moves or resizes the canvas, once nothing touches the canvas any more.
